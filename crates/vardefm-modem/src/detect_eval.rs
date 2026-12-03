@@ -62,7 +62,7 @@
 
 use super::*;
 use crate::busy_eval::CTCSS_DEVIATION_HZ;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::f32::consts::PI;
 use std::io::Write;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -135,6 +135,11 @@ impl Link {
 
     fn matched(mode: &str) -> Self {
         Self::new(mode, "matched", 0.0)
+    }
+
+    /// The link's channel without noise.
+    fn clean(&self) -> FmChannelConfig {
+        FmChannelConfig { cnr_db: None, ..self.chan.clone() }
     }
 
     /// The link with a CTCSS tone of `deviation_hz`. Only where the receive audio
@@ -339,7 +344,7 @@ fn trial(link: &Link, cnr: f32, level: u8, ncw: usize, truth: usize, t: u32) -> 
             (first.is_some_and(|b| b.abs_diff(truth) <= tol), received_ok(r, &rx, &sent))
         })
         .collect();
-    let genie = header_at(m, &rx, truth).is_some_and(|h| burst_ok(m, &rx, truth, &h, &sent));
+    let genie = genie_ok(m, &rx, truth, &sent);
     Trial { det, genie }
 }
 
@@ -454,7 +459,7 @@ fn best_timing(m: &Modem, rxs: &[Vec<f32>], nominal: usize, h: &Header) -> Resul
 /// say nothing about detection. Strong TX tilts do that: -18 dB/octave in wide mode, +24
 /// in narrow mode (narrow mode at ±18 and wide mode at +18 are still measured).
 fn link_position(link: &Link, level: u8, ncw: usize) -> Result<(usize, Vec<Option<usize>>), String> {
-    let clean = FmChannelConfig { cnr_db: None, ..link.chan.clone() };
+    let clean = link.clean();
     let (truth, rx) = noiseless_position(&link.tx, &link.rx, &clean, level, ncw)?;
     let found = Detector::ALL.iter().map(|&d| link.rx.ofdm.detect_with(d, &rx, 0).at).collect();
     Ok((truth, found))
@@ -480,16 +485,17 @@ struct Knee {
     trials: u32,
     band: (f32, f32),
     steps: u32,
+    /// The first trials at a CNR, which tell whether it is anywhere near the knee: if
+    /// all of them decode, or none, the CNR is taken to lie on that side of the band
+    /// without running the rest. Enough of them that this is rare inside the band.
+    probe: u32,
 }
 
 /// The knee the true position is placed at: [`decode_centre`] counts decodes over
-/// these trials at each timing. Eight steps go down to an eighth of a dB.
-const PLACE_KNEE: Knee = Knee { trials: 32, band: (0.25, 0.75), steps: 8 };
-
-/// The first trials at a CNR, which tell whether it is anywhere near the knee.
-/// Six fail to tell one time in 32 at the middle of the knee; then the search goes on
-/// to a CNR a little off the middle, which serves as well.
-const KNEE_PROBE_TRIALS: u32 = 6;
+/// these trials at each timing. Eight steps go down to an eighth of a dB. Six trials
+/// all decode or all fail one time in 32 at the middle of the band; then the search
+/// goes on to a CNR a little off the middle, which serves as well.
+const PLACE_KNEE: Knee = Knee { trials: 32, band: (0.25, 0.75), steps: 8, probe: 6 };
 
 /// How many cyclic prefixes either side of where it starts [`decode_centre`] searches
 /// at most.
@@ -514,9 +520,9 @@ fn position_trial(tx: &Modem, clean: &FmChannelConfig, cnr: f32, level: u8, ncw:
 /// 83 %. If no CNR tried lands in the band, the one that came closest to its middle.
 /// `Err` if every CNR tried decodes all or none: the knee is outside the range.
 ///
-/// A CNR whose first [`KNEE_PROBE_TRIALS`] trials all decode, or all fail, is taken to
-/// lie on that side of the knee without running the rest: most of the CNRs tried are far
-/// from it.
+/// A CNR whose first `knee.probe` trials all decode, or all fail, is taken to lie on
+/// that side of the knee without running the rest: most of the CNRs tried are far from
+/// it.
 fn knee_trials(
     tx: &Modem,
     rx: &Modem,
@@ -529,6 +535,7 @@ fn knee_trials(
     let (mut lo, mut hi) = KNEE_RANGE_DB;
     let middle = (knee.band.0 + knee.band.1) / 2.0;
     let mut closest: Option<(f32, f32, Vec<Recording>)> = None;
+    let decoded = |trials: &[(bool, Recording)]| trials.iter().filter(|(ok, _)| *ok).count() as u32;
     for _ in 0..knee.steps {
         let cnr = (lo + hi) / 2.0;
         // Trials `from..to`: whether the genie decodes each, and the trial.
@@ -538,11 +545,14 @@ fn knee_trials(
                 (genie_ok(rx, &audio, at, &sent), (sent, audio))
             })
         };
-        let decoded = |trials: &[(bool, Recording)]| trials.iter().filter(|(ok, _)| *ok).count() as u32;
-        let mut trials = run(0, KNEE_PROBE_TRIALS);
+        let mut trials = run(0, knee.probe);
         let probe = decoded(&trials);
-        if probe > 0 && probe < KNEE_PROBE_TRIALS {
-            trials.extend(run(KNEE_PROBE_TRIALS, knee.trials));
+        let below = if probe == 0 {
+            true
+        } else if probe == knee.probe {
+            false
+        } else {
+            trials.extend(run(knee.probe, knee.trials));
             let share = decoded(&trials) as f32 / knee.trials as f32;
             let trials = trials.into_iter().map(|(_, trial)| trial).collect();
             if share >= knee.band.0 && share <= knee.band.1 {
@@ -552,12 +562,9 @@ fn knee_trials(
             if closest.as_ref().is_none_or(|(c, _, _)| off < *c) {
                 closest = Some((off, cnr, trials));
             }
-            if share < middle {
-                lo = cnr;
-            } else {
-                hi = cnr;
-            }
-        } else if probe == 0 {
+            share < middle
+        };
+        if below {
             lo = cnr;
         } else {
             hi = cnr;
@@ -590,17 +597,16 @@ fn decode_centre(m: &Modem, trials: &[Recording], around: usize) -> Result<usize
     let reach = CENTRE_REACH_NCP * PER_NCP;
     let timing = |k: isize| around as isize + k * step;
     let mut counts: BTreeMap<isize, usize> = BTreeMap::new();
-    let count = |counts: &mut BTreeMap<isize, usize>, ks: &[isize]| {
+    // Each timing of `ks` with how many trials decode from it.
+    let count = |ks: &[isize]| -> Vec<(isize, usize)> {
         let per_trial = on_every_core(trials.len() as u32, |t| {
             let (sent, rx) = &trials[t as usize];
-            ks.iter().map(|&k| timing(k) >= 0 && genie_ok(m, rx, timing(k) as usize, sent)).collect::<Vec<bool>>()
+            ks.iter().map(|&k| genie_ok(m, rx, timing(k) as usize, sent)).collect::<Vec<bool>>()
         });
-        for (i, &k) in ks.iter().enumerate() {
-            counts.insert(k, per_trial.iter().filter(|r| r[i]).count());
-        }
+        ks.iter().enumerate().map(|(i, &k)| (k, per_trial.iter().filter(|r| r[i]).count())).collect()
     };
     let (mut from, mut to) = (-PER_NCP, PER_NCP);
-    count(&mut counts, &(from..=to).step_by(STRIDE).collect::<Vec<_>>());
+    counts.extend(count(&(from..=to).step_by(STRIDE).collect::<Vec<_>>()));
     let (first, last, best) = loop {
         // Of equal counts the latest: they lie in one run unless the counts are too few
         // to tell, and the run, not the peak, gives the middle.
@@ -612,16 +618,16 @@ fn decode_centre(m: &Modem, trials: &[Recording], around: usize) -> Result<usize
         let mut more = Vec::new();
         if (few || first == from) && from > -reach {
             let old = from;
-            from = (from - PER_NCP / 2).max(-reach);
+            from -= PER_NCP / 2;
             more.extend((from..old).step_by(STRIDE));
         }
         if (few || last == to) && to < reach {
             let old = to;
-            to = (to + PER_NCP / 2).min(reach);
+            to += PER_NCP / 2;
             more.extend((old..=to).step_by(STRIDE).skip(1));
         }
         if !more.is_empty() {
-            count(&mut counts, &more);
+            counts.extend(count(&more));
             continue;
         }
         if few {
@@ -643,7 +649,7 @@ fn decode_centre(m: &Modem, trials: &[Recording], around: usize) -> Result<usize
         }
         break (first, last, best);
     };
-    count(&mut counts, &[first - 1, last + 1]);
+    counts.extend(count(&[first - 1, last + 1]));
     // Where the count crosses half the best going outwards (`out` is -1 or 1) from the
     // end `end` of the run: between the last timing that decodes at least half and
     // its neighbour.
@@ -680,12 +686,12 @@ fn noiseless_position(
     ncw: usize,
 ) -> Result<(usize, Vec<f32>), String> {
     type Placed = Arc<OnceLock<Result<(usize, Vec<f32>), String>>>;
-    static PLACED: OnceLock<Mutex<HashMap<String, Placed>>> = OnceLock::new();
+    static PLACED: Mutex<BTreeMap<String, Placed>> = Mutex::new(BTreeMap::new());
     assert_eq!(clean.cnr_db, None, "the true position is measured without noise");
     let key = format!("{:?} {:?} {:?} {clean:?} {level} {ncw}", tx.ofdm.p, tx.txdelay, rx.ofdm.p);
     // The map is held only to find the link's cell, so links are placed side by side
     // and a second caller of one link waits for the first.
-    let cell = PLACED.get_or_init(Default::default).lock().unwrap().entry(key).or_default().clone();
+    let cell = PLACED.lock().unwrap().entry(key).or_default().clone();
     cell.get_or_init(|| place(tx, rx, clean, level, ncw)).clone()
 }
 
@@ -970,7 +976,7 @@ fn ctcss_pass(
                 } else {
                     with_ctcss_on(&cfg, case.tap, &tx, Some(&toneless), f, dev, 0.7 * t as f32)
                 };
-                let genie = header_at(m, &rx, truth).is_some_and(|h| burst_ok(m, &rx, truth, &h, &sent));
+                let genie = genie_ok(m, &rx, truth, &sent);
                 receivers.iter().map(|r| received_ok(r, &rx, &sent)).chain([genie]).collect::<Vec<bool>>()
             })
             .collect::<Vec<_>>()
@@ -1264,7 +1270,7 @@ fn false_detections_counts_a_header_of_any_kind() {
     for mode in OfdmParams::all().map(|p| p.name) {
         let link = Link::matched(mode);
         let m = &*link.rx;
-        let clean = FmChannelConfig { cnr_db: None, ..link.chan.clone() };
+        let clean = link.clean();
         let sent = burst(1, 1, payload_seed(0));
         for (what, known, tx) in
             [("known", true, m.modulate(&sent)), ("unknown", false, m.modulate_with_kind(&sent, 5))]
@@ -1288,7 +1294,7 @@ fn best_timing_refuses_a_run_at_the_edge_of_the_search() {
     for mode in OfdmParams::all().map(|p| p.name) {
         let link = Link::matched(mode);
         let m = &*link.rx;
-        let clean = FmChannelConfig { cnr_db: None, ..link.chan.clone() };
+        let clean = link.clean();
         let sent = burst(1, 1, payload_seed(0));
         let rxs = vec![transmit(&clean, &link.tx.modulate(&sent))];
         let cleanest = best_timing(m, &rxs, nominal_position(&link.tx, &clean), &sent.header).unwrap();
@@ -1313,7 +1319,7 @@ fn best_timing_refuses_a_run_at_the_edge_of_the_search() {
 fn decode_centre_finds_the_run_from_either_side_and_refuses_one_out_of_reach() {
     let link = Link::matched("wide");
     let m = &*link.rx;
-    let clean = FmChannelConfig { cnr_db: None, ..link.chan.clone() };
+    let clean = link.clean();
     let (truth, _) = link_position(&link, 1, 1).unwrap();
     let ncp = m.ofdm.p.ncp;
     let (_, trials) = knee_trials(&link.tx, m, &clean, 1, 1, truth, &PLACE_KNEE).unwrap();
@@ -1334,7 +1340,7 @@ fn decode_centre_finds_the_run_from_either_side_and_refuses_one_out_of_reach() {
         let err = decode_centre(m, &trials, around).expect_err("centred a run out of reach");
         assert!(err.contains(why), "from {around}: {err}");
     }
-    let err = knee_trials(&link.tx, m, &clean, 1, 1, truth + 10 * ncp, &PLACE_KNEE)
+    let err = knee_trials(&link.tx, m, &clean, 1, 1, truth + 10 * ncp, &Knee { steps: 2, ..PLACE_KNEE })
         .expect_err("found a knee where nothing decodes");
     assert!(err.contains("no knee found"), "{err}");
 }
@@ -1379,7 +1385,7 @@ fn harness_sees_strong_bursts_and_no_false_headers() {
         let far = far_detections(truth, &found, m.ofdm.p.ncp / 2);
         assert!(far.is_empty(), "{mode}: {}", far.join("; "));
         let reference = Detector::ALL.iter().position(|&d| d == REFERENCE).unwrap();
-        let clean = FmChannelConfig { cnr_db: None, ..link.chan.clone() };
+        let clean = link.clean();
         for t in 1..4 {
             let tx = m.modulate(&burst(1, 1, payload_seed(t)));
             let at = m.ofdm.detect_with(REFERENCE, &transmit(&clean, &tx), 0).at;
@@ -1417,7 +1423,8 @@ const ROOM_SHARE: f32 = 0.85;
 /// The knee [`room_both_sides`] measures at: where the genie decodes about three
 /// quarters of the bursts from the true position. Ten steps go down to a 32nd of a dB,
 /// since an eighth of a dB can take a link from 60 % to 82 %.
-const ROOM_KNEE: Knee = Knee { trials: 96, band: (0.65, 0.85), steps: 10 };
+/// 24 trials all decode one time in 50 at the top of the band.
+const ROOM_KNEE: Knee = Knee { trials: 96, band: (0.65, 0.85), steps: 10, probe: 24 };
 
 /// Whether the true position of the link has room on both sides: at a CNR near its
 /// knee, over 400 noisy trials, the genie decodes at least [`ROOM_SHARE`] as many bursts
@@ -1436,7 +1443,7 @@ fn room_both_sides(mode: &str, chan: &str, tilt: f32) -> Result<(f32, f32), Stri
     let m = &*link.rx;
     let ncp = m.ofdm.p.ncp as isize;
     let (truth, _) = link_position(&link, 1, 1)?;
-    let clean = FmChannelConfig { cnr_db: None, ..link.chan.clone() };
+    let clean = link.clean();
     let (cnr, _) = knee_trials(&link.tx, m, &clean, 1, 1, truth, &ROOM_KNEE)?;
     let offsets: Vec<isize> = (-4..=4).map(|k| k * ncp / 8).collect();
     let res = on_every_core(TRIALS, |t| {
@@ -1444,19 +1451,16 @@ fn room_both_sides(mode: &str, chan: &str, tilt: f32) -> Result<(f32, f32), Stri
         let rx = transmit(&link.trial_channel(cnr, t), &link.tx.modulate(&sent));
         offsets.iter().map(|&o| genie_ok(m, &rx, (truth as isize + o) as usize, &sent)).collect::<Vec<bool>>()
     });
-    let count = |i: usize| res.iter().filter(|r| r[i]).count();
-    let counts: Vec<usize> = (0..offsets.len()).map(count).collect();
+    let counts: Vec<usize> = (0..offsets.len()).map(|i| res.iter().filter(|r| r[i]).count()).collect();
     let best = *counts.iter().max().unwrap();
     let what = format!("{mode} {chan} tilt {tilt} at {cnr} dB");
-    let shares: Vec<f32> = [-ncp / 4, 0, ncp / 4]
-        .iter()
-        .map(|o| counts[offsets.iter().position(|x| x == o).unwrap()] as f32 / best.max(1) as f32)
-        .collect();
+    // A quarter prefix early, the true position, a quarter prefix late: of `offsets`.
+    let shares = [2, 4, 6].map(|i| counts[i] as f32 / best.max(1) as f32);
     println!("{what}: true position {truth}, decoded {counts:?} at {offsets:?}, shares {shares:.3?}");
     if 2 * best < TRIALS as usize || 100 * best > 95 * TRIALS as usize {
         return Err(format!("{what}: the best timing decodes {best} of {TRIALS}, not near the knee"));
     }
-    let least = shares.iter().copied().fold(f32::INFINITY, f32::min);
+    let least = shares.into_iter().fold(f32::INFINITY, f32::min);
     if least < ROOM_SHARE {
         return Err(format!(
             "{what}: shares {shares:.3?} of the best count a quarter prefix early, at the true position and a quarter \
@@ -1499,12 +1503,17 @@ fn true_position_has_room_both_sides() {
 #[test]
 #[ignore]
 fn true_position_has_room_both_sides_on_every_link() {
-    let links = CHANNELS.iter().map(|&c| (c, 0.0)).chain([("matched", -6.0), ("matched", 6.0)]);
-    let short: Vec<String> = links
+    let short: Vec<String> = ci_links()
         .flat_map(|(chan, tilt)| OfdmParams::all().map(move |p| (p.name, chan, tilt)))
         .filter_map(|(mode, chan, tilt)| room_both_sides(mode, chan, tilt).err())
         .collect();
     assert!(short.is_empty(), "{}", short.join("\n"));
+}
+
+/// The links the CI tests place, in each mode: every radio response, and a TX tilt of
+/// ±6 dB/octave on the matched response, as (channel, TX tilt).
+fn ci_links() -> impl Iterator<Item = (&'static str, f32)> {
+    CHANNELS.iter().map(|&c| (c, 0.0)).chain([("matched", -6.0), ("matched", 6.0)])
 }
 
 /// Every radio response, and a TX tilt of ±6 dB/octave on the matched response, still
@@ -1514,8 +1523,7 @@ fn true_position_has_room_both_sides_on_every_link() {
 /// clip the top carriers.
 #[test]
 fn mismatched_links_still_carry_strong_bursts() {
-    let cases = CHANNELS.iter().map(|&c| (c, 0.0)).chain([("matched", -6.0), ("matched", 6.0)]);
-    for (chan, tilt) in cases {
+    for (chan, tilt) in ci_links() {
         for mode in OfdmParams::all().map(|p| p.name) {
             for r in run_trials(&Link::new(mode, chan, tilt), 25.0, 1, 1, 2) {
                 assert!(r.genie, "{mode} {chan} tilt {tilt}: genie failed on a strong signal");
