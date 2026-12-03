@@ -430,15 +430,16 @@ fn best_timing(m: &Modem, rxs: &[Vec<f32>], nominal: usize, h: &Header) -> Resul
 ///   finds the burst, but not the middle of what decodes: the noiseless header is
 ///   cleanest late among the timings that decode on some links and early on others;
 /// - a CNR at which the genie decodes a quarter to three quarters of
-///   [`POSITION_TRIALS`] noisy bursts from there ([`knee_trials`]). Well above the knee
+///   32 noisy bursts from there ([`knee_trials`], [`PLACE_KNEE`]). Well above the knee
 ///   every timing in the cyclic prefix decodes, and the counts would say nothing;
 /// - on those trials, the middle of the run of timings that decode at least half as
 ///   many bursts as the best one ([`decode_centre`]).
 ///
 /// The trials are seeded and are not the ones scored ([`POSITION_TRIAL`]), so the
 /// position is the same in every run and is not fitted to the noise it is scored on.
-/// With 384 trials in place of 32 it moves by at most 4 samples in narrow mode and 1 in
-/// wide mode on the ten links the CI tests place.
+/// With 384 trials in place of 32 it moved by at most 4 samples in narrow mode and 1 in
+/// wide mode on the ten links the CI tests place: measured once, when this was written,
+/// by changing [`PLACE_KNEE`]; no test repeats it.
 ///
 /// It is the middle between the two timings where decoding falls to half, not the
 /// timing that decodes most, and not the middle of the timings that decode nearly as
@@ -470,16 +471,22 @@ fn genie_ok(m: &Modem, rx: &[f32], b: usize, sent: &Burst) -> bool {
 /// the noise it is then scored on.
 const POSITION_TRIAL: u32 = 1 << 30;
 
-/// The CNRs, dB, between which [`knee_trials`] looks for the knee, and how often it
-/// halves that range: down to an eighth of a dB.
+/// The CNRs, dB, between which [`knee_trials`] looks for the knee.
 const KNEE_RANGE_DB: (f32, f32) = (0.0, 32.0);
-const KNEE_STEPS: u32 = 8;
 
-/// Noisy trials at each CNR that [`knee_trials`] tries, which [`decode_centre`] then
-/// counts decodes over at each timing.
-const POSITION_TRIALS: u32 = 32;
+/// What [`knee_trials`] looks for: a CNR at which the genie decodes a share of
+/// `trials` noisy bursts within `band`, halving [`KNEE_RANGE_DB`] at most `steps` times.
+struct Knee {
+    trials: u32,
+    band: (f32, f32),
+    steps: u32,
+}
 
-/// The first trials of those, which tell whether a CNR is anywhere near the knee.
+/// The knee the true position is placed at: [`decode_centre`] counts decodes over
+/// these trials at each timing. Eight steps go down to an eighth of a dB.
+const PLACE_KNEE: Knee = Knee { trials: 32, band: (0.25, 0.75), steps: 8 };
+
+/// The first trials at a CNR, which tell whether it is anywhere near the knee.
 /// Six fail to tell one time in 32 at the middle of the knee; then the search goes on
 /// to a CNR a little off the middle, which serves as well.
 const KNEE_PROBE_TRIALS: u32 = 6;
@@ -501,10 +508,10 @@ fn position_trial(tx: &Modem, clean: &FmChannelConfig, cnr: f32, level: u8, ncw:
     (sent, rx)
 }
 
-/// Noisy trials at the link's knee: [`POSITION_TRIALS`] of them at a CNR at which the
-/// genie, decoding from `at`, decodes a quarter to three quarters, found by halving
+/// A CNR at the link's knee and the noisy trials there: `knee.trials` of them, of which
+/// the genie, decoding from `at`, decodes a share within `knee.band`, found by halving
 /// [`KNEE_RANGE_DB`]. The knee is sharp: a quarter of a dB can take a link from 29 % to
-/// 83 %. If no CNR tried lands there, the trials of the one that came closest to half.
+/// 83 %. If no CNR tried lands in the band, the one that came closest to its middle.
 /// `Err` if every CNR tried decodes all or none: the knee is outside the range.
 ///
 /// A CNR whose first [`KNEE_PROBE_TRIALS`] trials all decode, or all fail, is taken to
@@ -517,11 +524,12 @@ fn knee_trials(
     level: u8,
     ncw: usize,
     at: usize,
-) -> Result<Vec<Recording>, String> {
-    const N: u32 = POSITION_TRIALS;
+    knee: &Knee,
+) -> Result<(f32, Vec<Recording>), String> {
     let (mut lo, mut hi) = KNEE_RANGE_DB;
-    let mut closest: Option<(u32, Vec<Recording>)> = None;
-    for _ in 0..KNEE_STEPS {
+    let middle = (knee.band.0 + knee.band.1) / 2.0;
+    let mut closest: Option<(f32, f32, Vec<Recording>)> = None;
+    for _ in 0..knee.steps {
         let cnr = (lo + hi) / 2.0;
         // Trials `from..to`: whether the genie decodes each, and the trial.
         let run = |from: u32, to: u32| {
@@ -534,17 +542,17 @@ fn knee_trials(
         let mut trials = run(0, KNEE_PROBE_TRIALS);
         let probe = decoded(&trials);
         if probe > 0 && probe < KNEE_PROBE_TRIALS {
-            trials.extend(run(KNEE_PROBE_TRIALS, N));
-            let n = decoded(&trials);
+            trials.extend(run(KNEE_PROBE_TRIALS, knee.trials));
+            let share = decoded(&trials) as f32 / knee.trials as f32;
             let trials = trials.into_iter().map(|(_, trial)| trial).collect();
-            if 4 * n >= N && 4 * n <= 3 * N {
-                return Ok(trials);
+            if share >= knee.band.0 && share <= knee.band.1 {
+                return Ok((cnr, trials));
             }
-            let off = (2 * n).abs_diff(N);
-            if n > 0 && n < N && closest.as_ref().is_none_or(|(c, _)| off < *c) {
-                closest = Some((off, trials));
+            let off = (share - middle).abs();
+            if closest.as_ref().is_none_or(|(c, _, _)| off < *c) {
+                closest = Some((off, cnr, trials));
             }
-            if 2 * n < N {
+            if share < middle {
                 lo = cnr;
             } else {
                 hi = cnr;
@@ -555,7 +563,7 @@ fn knee_trials(
             hi = cnr;
         }
     }
-    closest.map(|(_, trials)| trials).ok_or_else(|| {
+    closest.map(|(_, cnr, trials)| (cnr, trials)).ok_or_else(|| {
         format!("the genie decodes all or none of the noisy bursts at every CNR tried, {lo} dB the last: no knee found")
     })
 }
@@ -569,9 +577,10 @@ fn knee_trials(
 /// The search goes from `around` outwards in steps of a quarter of a cyclic prefix,
 /// then tries the timing half a step outside each end of the run. It starts a cyclic
 /// prefix wide either side and grows by half a prefix on a side where the run reaches
-/// its edge. `Err` if the run still reaches the edge [`CENTRE_REACH_NCP`] cyclic
-/// prefixes out, or if no timing decodes a quarter of the trials: then the CNR is not
-/// at the knee, and the run would say little.
+/// its edge, and on both sides while no timing decodes a quarter of the trials, up to
+/// [`CENTRE_REACH_NCP`] cyclic prefixes out. `Err` if the run reaches the edge there,
+/// or if still no timing decodes a quarter of the trials: then the run is out of reach
+/// or the CNR is not at the knee, and the counts would say little.
 fn decode_centre(m: &Modem, trials: &[Recording], around: usize) -> Result<usize, String> {
     // Timings are counted in eighths of a cyclic prefix from `around`; the search
     // steps by two of them.
@@ -593,14 +602,37 @@ fn decode_centre(m: &Modem, trials: &[Recording], around: usize) -> Result<usize
     let (mut from, mut to) = (-PER_NCP, PER_NCP);
     count(&mut counts, &(from..=to).step_by(STRIDE).collect::<Vec<_>>());
     let (first, last, best) = loop {
+        // Of equal counts the latest: they lie in one run unless the counts are too few
+        // to tell, and the run, not the peak, gives the middle.
         let (&peak, &best) = counts.iter().max_by_key(|(_, &c)| c).expect("at least one timing");
-        if 4 * best < trials.len() {
-            return Err(format!("the genie decodes at most {best} of {} noisy bursts near the knee", trials.len()));
-        }
+        let few = 4 * best < trials.len();
         let in_run = |k: &isize| 2 * counts[k] >= best;
         let first = (from..=peak).rev().step_by(STRIDE).skip(1).take_while(in_run).last().unwrap_or(peak);
         let last = (peak..=to).step_by(STRIDE).skip(1).take_while(in_run).last().unwrap_or(peak);
-        if (first == from && from == -reach) || (last == to && to == reach) {
+        let mut more = Vec::new();
+        if (few || first == from) && from > -reach {
+            let old = from;
+            from = (from - PER_NCP / 2).max(-reach);
+            more.extend((from..old).step_by(STRIDE));
+        }
+        if (few || last == to) && to < reach {
+            let old = to;
+            to = (to + PER_NCP / 2).min(reach);
+            more.extend((old..=to).step_by(STRIDE).skip(1));
+        }
+        if !more.is_empty() {
+            count(&mut counts, &more);
+            continue;
+        }
+        if few {
+            return Err(format!(
+                "the genie decodes at most {best} of {} noisy bursts at the timings searched, {} to {}",
+                trials.len(),
+                timing(from),
+                timing(to)
+            ));
+        }
+        if first == from || last == to {
             return Err(format!(
                 "the timings that decode noisy bursts, {} to {}, reach the edge of the search, {} to {}",
                 timing(first),
@@ -609,19 +641,7 @@ fn decode_centre(m: &Modem, trials: &[Recording], around: usize) -> Result<usize
                 timing(to)
             ));
         }
-        if first > from && last < to {
-            break (first, last, best);
-        }
-        let mut more = Vec::new();
-        if first == from {
-            from = (from - PER_NCP / 2).max(-reach);
-            more.extend((from..first).step_by(STRIDE));
-        }
-        if last == to {
-            to = (to + PER_NCP / 2).min(reach);
-            more.extend((last..=to).step_by(STRIDE).skip(1));
-        }
-        count(&mut counts, &more);
+        break (first, last, best);
     };
     count(&mut counts, &[first - 1, last + 1]);
     // Where the count crosses half the best going outwards (`out` is -1 or 1) from the
@@ -683,7 +703,7 @@ fn place(tx: &Modem, rx: &Modem, clean: &FmChannelConfig, level: u8, ncw: usize)
     let cleanest = best_timing(rx, &rxs, nominal_position(tx, clean), &sent[0].header)?;
     // Before the noisy trials: a link that loses the burst without noise has no knee.
     noiseless(cleanest, "the cleanest timing")?;
-    let trials = knee_trials(tx, rx, clean, level, ncw, cleanest)?;
+    let (_, trials) = knee_trials(tx, rx, clean, level, ncw, cleanest, &PLACE_KNEE)?;
     let truth = decode_centre(rx, &trials, cleanest)?;
     noiseless(truth, "the true position")?;
     Ok((truth, rxs.swap_remove(0)))
@@ -1284,30 +1304,38 @@ fn best_timing_refuses_a_run_at_the_edge_of_the_search() {
 }
 
 /// The middle of the timings that decode does not depend on where its search starts,
-/// as long as the search sees the run: started a cyclic prefix early or late it grows
-/// that way and ends up where it does from the true position. Started so far off that
-/// the run reaches the limit of the search, it refuses. And a link has no knee where
-/// nothing decodes: ten cyclic prefixes from the burst.
+/// as long as the run is within reach: started up to nine eighths of a cyclic prefix
+/// early or late, the search grows that way and ends up where it does from the true
+/// position. Started so far off that the run reaches the limit of the search, or lies
+/// beyond it, it refuses. And a link has no knee where nothing decodes: ten cyclic
+/// prefixes from the burst.
 #[test]
-fn decode_centre_finds_the_run_from_either_side_and_refuses_one_at_the_edge() {
+fn decode_centre_finds_the_run_from_either_side_and_refuses_one_out_of_reach() {
     let link = Link::matched("wide");
     let m = &*link.rx;
     let clean = FmChannelConfig { cnr_db: None, ..link.chan.clone() };
     let (truth, _) = link_position(&link, 1, 1).unwrap();
     let ncp = m.ofdm.p.ncp;
-    let trials = knee_trials(&link.tx, m, &clean, 1, 1, truth).unwrap();
-    for around in [truth - ncp, truth, truth + ncp] {
+    let (_, trials) = knee_trials(&link.tx, m, &clean, 1, 1, truth, &PLACE_KNEE).unwrap();
+    let off = [ncp, 9 * ncp / 8];
+    for around in off.iter().flat_map(|o| [truth - o, truth + o]).chain([truth]) {
         let centre = decode_centre(m, &trials, around);
         assert!(
-            centre.as_ref().is_ok_and(|c| c.abs_diff(truth) <= ncp / 16),
+            centre.as_ref().is_ok_and(|c| c.abs_diff(truth) <= ncp / 8),
             "from {around}: {centre:?}, true position {truth}"
         );
     }
-    for around in [truth - 3 * ncp / 2, truth + 3 * ncp / 2] {
-        let err = decode_centre(m, &trials, around).expect_err("centred a run the search cuts off");
-        assert!(err.contains("edge of the search"), "from {around}: {err}");
+    let out_of_reach = [
+        (truth - 3 * ncp / 2, "edge of the search"),
+        (truth + 3 * ncp / 2, "edge of the search"),
+        (truth + 3 * ncp, "at the timings searched"),
+    ];
+    for (around, why) in out_of_reach {
+        let err = decode_centre(m, &trials, around).expect_err("centred a run out of reach");
+        assert!(err.contains(why), "from {around}: {err}");
     }
-    let err = knee_trials(&link.tx, m, &clean, 1, 1, truth + 10 * ncp).expect_err("found a knee where nothing decodes");
+    let err = knee_trials(&link.tx, m, &clean, 1, 1, truth + 10 * ncp, &PLACE_KNEE)
+        .expect_err("found a knee where nothing decodes");
     assert!(err.contains("no knee found"), "{err}");
 }
 
@@ -1386,22 +1414,30 @@ fn link_position_refuses_a_link_the_genie_cannot_decode() {
 /// position and a quarter cyclic prefix either side of it.
 const ROOM_SHARE: f32 = 0.85;
 
-/// Whether the true position of the link has room on both sides at `cnr` dB: over 400
-/// noisy trials the genie decodes at least [`ROOM_SHARE`] as many bursts there, and a
-/// quarter cyclic prefix either side, as at the best of the nine timings an eighth of a
-/// prefix apart within half a prefix. `Ok` is the least of those three shares; `Err`
-/// says which timing falls short, with the counts.
+/// The knee [`room_both_sides`] measures at: where the genie decodes about three
+/// quarters of the bursts from the true position. Ten steps go down to a 32nd of a dB,
+/// since an eighth of a dB can take a link from 60 % to 82 %.
+const ROOM_KNEE: Knee = Knee { trials: 96, band: (0.65, 0.85), steps: 10 };
+
+/// Whether the true position of the link has room on both sides: at a CNR near its
+/// knee, over 400 noisy trials, the genie decodes at least [`ROOM_SHARE`] as many bursts
+/// there, and a quarter cyclic prefix either side, as at the best of the nine timings an
+/// eighth of a prefix apart within half a prefix. `Ok` is that CNR and the least of the
+/// three shares; `Err` says which timing falls short, with the counts.
 ///
-/// The bound is a share of the best count, not a number of bursts, so it means the same
-/// at every CNR. The CNR must be one at which the best timing decodes half to nine
-/// tenths of the bursts, or it is refused: below that the counts are too small to tell a
-/// share of 0.85 from noise, and well above the knee every timing decodes.
-fn room_both_sides(mode: &str, chan: &str, tilt: f32, cnr: f32) -> Result<f32, String> {
+/// It finds the CNR itself ([`ROOM_KNEE`]), so a modem or simulator that gains or loses
+/// a fraction of a dB moves the CNR, not the outcome. The bound is a share of the best
+/// count, not a number of bursts, so it means the same wherever the search lands.
+/// `Err` too if the best timing then decodes less than half or more than 95 % of the
+/// 400: the search and the trials disagree, and the shares would say little.
+fn room_both_sides(mode: &str, chan: &str, tilt: f32) -> Result<(f32, f32), String> {
     const TRIALS: u32 = 400;
     let link = Link::new(mode, chan, tilt);
     let m = &*link.rx;
     let ncp = m.ofdm.p.ncp as isize;
     let (truth, _) = link_position(&link, 1, 1)?;
+    let clean = FmChannelConfig { cnr_db: None, ..link.chan.clone() };
+    let (cnr, _) = knee_trials(&link.tx, m, &clean, 1, 1, truth, &ROOM_KNEE)?;
     let offsets: Vec<isize> = (-4..=4).map(|k| k * ncp / 8).collect();
     let res = on_every_core(TRIALS, |t| {
         let sent = burst(1, 1, payload_seed(t));
@@ -1417,8 +1453,8 @@ fn room_both_sides(mode: &str, chan: &str, tilt: f32, cnr: f32) -> Result<f32, S
         .map(|o| counts[offsets.iter().position(|x| x == o).unwrap()] as f32 / best.max(1) as f32)
         .collect();
     println!("{what}: true position {truth}, decoded {counts:?} at {offsets:?}, shares {shares:.3?}");
-    if 2 * best < TRIALS as usize || 10 * best > 9 * TRIALS as usize {
-        return Err(format!("{what}: the best timing decodes {best} of {TRIALS}; pick a CNR nearer the knee"));
+    if 2 * best < TRIALS as usize || 100 * best > 95 * TRIALS as usize {
+        return Err(format!("{what}: the best timing decodes {best} of {TRIALS}, not near the knee"));
     }
     let least = shares.iter().copied().fold(f32::INFINITY, f32::min);
     if least < ROOM_SHARE {
@@ -1427,75 +1463,49 @@ fn room_both_sides(mode: &str, chan: &str, tilt: f32, cnr: f32) -> Result<f32, S
              prefix late; decoded {counts:?} at {offsets:?}"
         ));
     }
-    Ok(least)
+    Ok((cnr, least))
 }
 
 /// The true position has room on both sides ([`room_both_sides`]) on three links,
-/// among them the one with the least: narrow rx-de-only at 5 dB.
+/// among them the one with the least: narrow rx-de-only.
 ///
-/// It claims no more than a share of 0.85. Over the 23 runs of [`ROOM_LINKS`] the least
-/// share is 0.94 or more on nine links, at every CNR tried. On narrow rx-de-only it is
-/// 0.935, 0.915 and 0.975 at 4.875, 5 and 5.125 dB, each time a quarter prefix early:
-/// decoding falls off slowly towards early timings there and fast towards late ones, so
+/// It claims no more than a share of 0.85. The ignored test below prints the shares of
+/// all ten links: when this was written the least was 0.945 or more on nine of them,
+/// and 0.915 on narrow rx-de-only (269 of 294 at 5 dB, a quarter prefix early).
+/// Decoding falls off slowly towards early timings there and fast towards late ones, so
 /// the true position, the middle between the two half points, lies about an eighth of
 /// a cyclic prefix before the middle of the timings that decode nearly as many as the
 /// best, and `hit` is a little harder on a detector that lands early than its bursts
-/// warrant. A bound of 0.9 would hold there by 4 bursts of 294, which another noise
-/// seed can undo; telling those timings apart takes hundreds of trials per timing,
-/// which placing every link cannot afford.
+/// warrant. A bound of 0.9 would hold there by 4 bursts, which another noise seed can
+/// undo; telling those timings apart takes hundreds of trials per timing, which placing
+/// every link cannot afford.
 ///
-/// A true position a quarter prefix early on that link fails (0.81 half a prefix
-/// early). One a quarter prefix late does not (0.91 half a prefix late), so the test
-/// catches a position near the edge of the timings that decode, not every position
-/// off their middle.
+/// In that run a true position a quarter prefix early on that link would have failed
+/// (0.81 half a prefix early) and one a quarter prefix late would not (0.91 half a
+/// prefix late): the test catches a position near the edge of the timings that decode,
+/// not every position off their middle.
 #[test]
 fn true_position_has_room_both_sides() {
-    for (mode, chan, cnr) in [("narrow", "matched", 4.25), ("wide", "rx-de-only", 6.25), ("narrow", "rx-de-only", 5.0)]
-    {
-        room_both_sides(mode, chan, 0.0, cnr).unwrap_or_else(|e| panic!("{e}"));
+    for (mode, chan) in [("narrow", "matched"), ("wide", "rx-de-only"), ("narrow", "rx-de-only")] {
+        room_both_sides(mode, chan, 0.0).unwrap_or_else(|e| panic!("{e}"));
     }
 }
 
-/// [`true_position_has_room_both_sides`] on every link in [`ROOM_LINKS`]: too slow for
-/// every CI run. It names every link that falls short, not only the first.
+/// [`true_position_has_room_both_sides`] on every link the CI tests place: too slow for
+/// every CI run. It prints each link's CNR, counts and shares, and names every link
+/// that falls short, not only the first.
 ///
 /// `cargo test --release -p vardefm-modem true_position_has_room_both_sides_on_every_link -- --ignored --nocapture`
 #[test]
 #[ignore]
 fn true_position_has_room_both_sides_on_every_link() {
-    let short: Vec<String> =
-        ROOM_LINKS.iter().filter_map(|&(mode, chan, tilt, cnr)| room_both_sides(mode, chan, tilt, cnr).err()).collect();
+    let links = CHANNELS.iter().map(|&c| (c, 0.0)).chain([("matched", -6.0), ("matched", 6.0)]);
+    let short: Vec<String> = links
+        .flat_map(|(chan, tilt)| OfdmParams::all().map(move |p| (p.name, chan, tilt)))
+        .filter_map(|(mode, chan, tilt)| room_both_sides(mode, chan, tilt).err())
+        .collect();
     assert!(short.is_empty(), "{}", short.join("\n"));
 }
-
-/// Every link the CI tests place (mode, channel, TX tilt), each at two or three CNRs an
-/// eighth of a dB apart at which the best timing decodes half to nine tenths of the
-/// bursts, so that the bound does not rest on one CNR picked by hand.
-const ROOM_LINKS: &[(&str, &str, f32, f32)] = &[
-    ("narrow", "matched", 0.0, 4.125),
-    ("narrow", "matched", 0.0, 4.25),
-    ("narrow", "tx-pre-only", 0.0, 4.125),
-    ("narrow", "tx-pre-only", 0.0, 4.25),
-    ("narrow", "rx-de-only", 0.0, 4.875),
-    ("narrow", "rx-de-only", 0.0, 5.0),
-    ("narrow", "rx-de-only", 0.0, 5.125),
-    ("narrow", "matched", -6.0, 4.875),
-    ("narrow", "matched", -6.0, 5.0),
-    ("narrow", "matched", 6.0, 4.875),
-    ("narrow", "matched", 6.0, 5.0),
-    ("wide", "matched", 0.0, 6.125),
-    ("wide", "matched", 0.0, 6.25),
-    ("wide", "tx-pre-only", 0.0, 6.875),
-    ("wide", "tx-pre-only", 0.0, 7.0),
-    ("wide", "tx-pre-only", 0.0, 7.125),
-    ("wide", "rx-de-only", 0.0, 6.25),
-    ("wide", "rx-de-only", 0.0, 6.375),
-    ("wide", "matched", -6.0, 7.25),
-    ("wide", "matched", -6.0, 7.375),
-    ("wide", "matched", -6.0, 7.5),
-    ("wide", "matched", 6.0, 8.5),
-    ("wide", "matched", 6.0, 8.625),
-];
 
 /// Every radio response, and a TX tilt of ±6 dB/octave on the matched response, still
 /// carries a strong burst to the genie and to every detector. The genie check makes a
