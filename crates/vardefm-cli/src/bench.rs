@@ -149,6 +149,9 @@ pub fn bench(modes: &[&str], threads: Option<usize>) -> Result<(), String> {
             // holds demodulation and a few-iteration decode); the later passes repeat
             // that part. A later pass decodes at least one codeword fewer, but the
             // threads take codewords in rounds, so it is not counted as cheaper.
+            // The decoder gives up on a codeword that stops making progress, which
+            // noise does early. A burst just below a level's threshold keeps making
+            // progress for longer and can take more time than this estimate.
             let ncw = b.payload.len();
             let failing_s = (worst.delay - clean.delay).max(0.0);
             let extra_s = (Modem::decode_passes(level) - 1) as f64 * failing_s;
