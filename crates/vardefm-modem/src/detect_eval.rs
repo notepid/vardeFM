@@ -489,13 +489,17 @@ struct Knee {
     /// all of them decode, or none, the CNR is taken to lie on that side of the band
     /// without running the rest. Enough of them that this is rare inside the band.
     probe: u32,
+    /// Whether, when no CNR tried lands in the band, the one that came closest to its
+    /// middle will do.
+    closest: bool,
 }
 
 /// The knee the true position is placed at: [`decode_centre`] counts decodes over
 /// these trials at each timing. Eight steps go down to an eighth of a dB. Six trials
 /// all decode or all fail one time in 32 at the middle of the band; then the search
 /// goes on to a CNR a little off the middle, which serves as well.
-const PLACE_KNEE: Knee = Knee { range_db: KNEE_RANGE_DB, trials: 32, band: (0.25, 0.75), steps: 8, probe: 6 };
+const PLACE_KNEE: Knee =
+    Knee { range_db: KNEE_RANGE_DB, trials: 32, band: (0.25, 0.75), steps: 8, probe: 6, closest: true };
 
 /// How many cyclic prefixes either side of where it starts [`decode_centre`] searches
 /// at most.
@@ -517,8 +521,9 @@ fn position_trial(tx: &Modem, clean: &FmChannelConfig, cnr: f32, level: u8, ncw:
 /// A CNR at the link's knee and the noisy trials there: `knee.trials` of them, of which
 /// the genie, decoding from `at`, decodes a share within `knee.band`, found by halving
 /// `knee.range_db`. The knee is sharp: a quarter of a dB can take a link from 29 % to
-/// 83 %. If no CNR tried lands in the band, the one that came closest to its middle.
-/// `Err` if every CNR tried decodes all or none: the knee is outside the range.
+/// 83 %. If no CNR tried lands in the band, the one that came closest to its middle
+/// where `knee.closest` allows it, else `Err`. `Err` too if every CNR tried decodes all
+/// or none: the knee is outside the range.
 ///
 /// A CNR whose first `knee.probe` trials all decode, or all fail, is taken to lie on
 /// that side of the knee without running the rest: most of the CNRs tried are far from
@@ -570,9 +575,15 @@ fn knee_trials(
             hi = cnr;
         }
     }
-    closest.map(|(_, cnr, trials)| (cnr, trials)).ok_or_else(|| {
-        format!("the genie decodes all or none of the noisy bursts at every CNR tried, {lo} dB the last: no knee found")
-    })
+    let Some((off, cnr, trials)) = closest else {
+        return Err(format!(
+            "the genie decodes all or none of the noisy bursts at every CNR tried, {lo} dB the last: no knee found"
+        ));
+    };
+    if !knee.closest {
+        return Err(format!("no CNR tried lands in the band: {cnr} dB comes closest, {off} from its middle"));
+    }
+    Ok((cnr, trials))
 }
 
 /// The middle of the timings from which the genie decodes the noisy recordings
@@ -1451,12 +1462,14 @@ const ROOM_SHARE: f32 = 0.85;
 /// quarters of the bursts from the true position. Ten steps take the whole range down
 /// to a 32nd of a dB, since an eighth of a dB can take a link from 60 % to 82 %.
 /// 24 trials all decode one time in 50 at the top of the band.
-const ROOM_KNEE: Knee = Knee { range_db: KNEE_RANGE_DB, trials: 96, band: (0.65, 0.85), steps: 10, probe: 24 };
+const ROOM_KNEE: Knee =
+    Knee { range_db: KNEE_RANGE_DB, trials: 96, band: (0.65, 0.85), steps: 10, probe: 24, closest: true };
 
 /// [`ROOM_KNEE`], looked for first within a dB of `placed_db`, the knee the link was
-/// placed at: six steps take those two dB down to a 32nd as well.
+/// placed at: six steps take those two dB down to a 32nd as well. Only a CNR in the
+/// band will do, so that a knee outside those two dB is looked for in the whole range.
 fn room_knee_near(placed_db: f32) -> Knee {
-    Knee { range_db: (placed_db - 1.0, placed_db + 1.0), steps: 6, ..ROOM_KNEE }
+    Knee { range_db: (placed_db - 1.0, placed_db + 1.0), steps: 6, closest: false, ..ROOM_KNEE }
 }
 
 /// Whether the true position of the link has room on both sides: at a CNR near its
@@ -1480,7 +1493,7 @@ fn room_both_sides(mode: &str, chan: &str, tilt: f32) -> Result<(f32, f32), Stri
     let placed = noiseless_position(&link.tx, m, &clean, 1, 1)?;
     let truth = placed.truth;
     // The knee from the true position is near the one from the cleanest timing, as a
-    // rule: where it is not, the whole range is searched.
+    // rule: where no CNR near it lands in the band, the whole range is searched.
     let knee = |knee: &Knee| knee_trials(&link.tx, m, &clean, 1, 1, truth, knee);
     let (cnr, _) = knee(&room_knee_near(placed.knee_db)).or_else(|_| knee(&ROOM_KNEE))?;
     let offsets: Vec<isize> = (-4..=4).map(|k| k * ncp / 8).collect();
