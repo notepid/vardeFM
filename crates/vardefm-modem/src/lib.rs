@@ -16,7 +16,7 @@ pub use receiver::{AudioLevel, Receiver, RxBurst};
 pub use vardefm_dsp::{Detector, OfdmParams};
 
 use vardefm_dsp::{Complex32, Frame, Modulation, Ofdm};
-use vardefm_fec::{bytes_to_bits, crc, permutation, scramble_bits, Ldpc};
+use vardefm_fec::{bytes_to_bits, crc, ldpc::Messages, permutation, scramble_bits, Ldpc};
 
 /// Bits per payload codeword.
 pub const CW_BITS: usize = 2400;
@@ -32,9 +32,11 @@ pub const MAX_PAYLOAD_SECONDS: f32 = 4.0;
 /// passes lower (20, or 10) lost rescues in `rescue_probe`, also when they continue
 /// from the previous pass.
 const DECODE_ITERS: usize = 50;
-/// Payload decodes give up after this many iterations without progress
-/// ([`Ldpc::decode`]'s `stall`).
-const STALL: Option<usize> = Some(vardefm_fec::ldpc::STALL_ITERS);
+/// Payload decodes give up after this many iterations without a new low in
+/// unsatisfied checks ([`Ldpc::decode`]'s `stall`). In `rescue_probe`, 10 lost about
+/// 5 % more codewords near each level's threshold than no limit, 15 about 1 %, and 15
+/// cut a payload that fails outright to about a third of the time.
+const STALL_ITERS: usize = 15;
 /// Most decoding passes over a burst's payload: the first, and up to two that decode
 /// failed codewords again with the bits of decoded ones known
 /// (`Modem::decode_payload_passes`). Near a level's threshold the third pass still
@@ -354,12 +356,13 @@ impl Modem {
         type Got = Option<(Option<Vec<u8>>, Vec<u8>)>;
         // Codeword `j` from its slot LLRs, if it decodes and passes the CRC: its data
         // bytes, and with `rescue` its scrambled information bits, to encode again.
-        // The decoder starts from the messages `msgs` (empty: from zero) and returns
-        // its own, for a later pass to continue from; none when it converged to a
-        // codeword that fails the CRC, so that the next pass does not start in it.
-        let decode = |slots: &[f32], j: usize, mut msgs: Vec<f32>| -> (Got, Vec<f32>) {
+        // The decoder starts from the messages `msgs` and returns its own when it did
+        // not converge, for a later pass to continue from. When it converged (to a
+        // codeword that passes the CRC or one that does not) it returns none, so that
+        // a later pass does not start in a wrong codeword.
+        let decode = |slots: &[f32], j: usize, mut msgs: Messages| -> (Got, Messages) {
             let llr: Vec<f32> = (0..CW_BITS).map(|i| slots[perm[j * CW_BITS + i]]).collect();
-            let Some(info) = code.decode_from(&llr, DECODE_ITERS, STALL, &mut msgs) else {
+            let Some(info) = code.decode_from(&llr, DECODE_ITERS, Some(STALL_ITERS), &mut msgs) else {
                 return (None, msgs);
             };
             let scramble = scramble_bits(SEED_SCRAMBLE + j as u32, code.k);
@@ -367,13 +370,12 @@ impl Modem {
             let bytes = vardefm_fec::bits_to_bytes(&bits);
             let (data, tail) = bytes.split_at(bytes.len() - 4);
             let got = (crc::crc32(data).to_be_bytes() == tail).then(|| (rescue.then_some(info), data.to_vec()));
-            (got, Vec::new())
+            (got, Messages::default())
         };
         let slots = Self::llrs(m, f, self.hdr_syms);
-        let first = self.on_decode_threads((0..ncw).collect(), |j| decode(&slots, j, Vec::new()));
+        let first = self.on_decode_threads((0..ncw).collect(), |j| decode(&slots, j, Messages::default()));
         // The decoder's messages of each failed codeword, kept for the next pass.
-        let (mut got, mut msgs): (Vec<Got>, Vec<Vec<f32>>) =
-            first.into_iter().map(|(g, ms)| if g.is_none() && rescue { (g, ms) } else { (g, Vec::new()) }).unzip();
+        let (mut got, mut msgs): (Vec<Got>, Vec<Messages>) = first.into_iter().unzip();
         let mut passes = 1;
         let mut known = vec![None; if rescue { total } else { 0 }];
         let mut new_ok: Vec<usize> = (0..ncw).filter(|&j| got[j].is_some()).collect();
@@ -396,11 +398,9 @@ impl Modem {
             new_ok.clear();
             for (&j, (r, ms)) in failed.iter().zip(again) {
                 if r.is_some() {
-                    got[j] = r;
                     new_ok.push(j);
-                } else {
-                    msgs[j] = ms;
                 }
+                (got[j], msgs[j]) = (r, ms);
             }
         }
         let data: Vec<Option<Vec<u8>>> = got.into_iter().map(|g| g.map(|(_, d)| d)).collect();

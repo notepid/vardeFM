@@ -16,11 +16,6 @@ use vardefm_dsp::prng::Prng;
 /// degree-2 parity chain, and runs of noisy parity bits would then never be corrected.
 const OFFSET: f32 = 0.5;
 const LLR_CLAMP: f32 = 40.0;
-/// Iterations without a new low in unsatisfied checks after which the modem's
-/// decodes give up ([`Ldpc::decode`]'s `stall`). In `rescue_probe` (vardefm-modem),
-/// 10 lost about 5 % more codewords near each level's threshold than no limit, 15
-/// about 1 %, and 15 cut a payload that fails outright to about a third of the time.
-pub const STALL_ITERS: usize = 15;
 /// Degree of the high-degree information bits.
 const HIGH_DEGREE: usize = 8;
 
@@ -34,6 +29,12 @@ pub struct Ldpc {
     check_ptr: Vec<usize>,
     check_vars: Vec<u32>,
 }
+
+/// The check-to-variable messages a decode leaves, for a later decode of the same
+/// codeword to continue from ([`Ldpc::decode_from`]). The default holds none: a
+/// decode from it starts from zero.
+#[derive(Clone, Debug, Default)]
+pub struct Messages(Vec<f32>);
 
 impl Ldpc {
     /// Build the (n, k) code from `seed`.
@@ -100,7 +101,7 @@ impl Ldpc {
     }
 
     /// The number of parity checks `bits` (length n) does not satisfy.
-    pub fn unsatisfied(&self, bits: &[u8]) -> usize {
+    fn unsatisfied(&self, bits: &[u8]) -> usize {
         (0..self.m()).filter(|&c| !self.satisfied(bits, c)).count()
     }
 
@@ -110,14 +111,13 @@ impl Ldpc {
     /// With `stall`, decoding gives up once the number of unsatisfied checks has not
     /// reached a new low for `stall` iterations in a row: a codeword that stops
     /// making progress rarely converges later, and failing codewords would
-    /// otherwise cost all `max_iter` iterations. [`STALL_ITERS`] is the modem's value.
+    /// otherwise cost all `max_iter` iterations.
     pub fn decode(&self, llr: &[f32], max_iter: usize, stall: Option<usize>) -> Option<Vec<u8>> {
-        self.decode_from(llr, max_iter, stall, &mut Vec::new())
+        self.decode_from(llr, max_iter, stall, &mut Messages::default())
     }
 
-    /// [`Ldpc::decode`], continuing from the check-to-variable messages `msgs` that
-    /// an earlier decode of the same codeword left, and leaving its own there. Empty
-    /// `msgs` start from zero, as [`Ldpc::decode`] does.
+    /// [`Ldpc::decode`], continuing from the messages `msgs` that an earlier decode of
+    /// the same codeword left, and leaving its own there.
     ///
     /// For a decode again with new channel LLRs (the receiver's later passes): most
     /// bits have settled already, so the decoder starts near where it stopped.
@@ -126,7 +126,7 @@ impl Ldpc {
         llr: &[f32],
         max_iter: usize,
         stall: Option<usize>,
-        msgs: &mut Vec<f32>,
+        msgs: &mut Messages,
     ) -> Option<Vec<u8>> {
         self.decode_iters(llr, max_iter, stall, msgs).0
     }
@@ -137,10 +137,11 @@ impl Ldpc {
         llr: &[f32],
         max_iter: usize,
         stall: Option<usize>,
-        r: &mut Vec<f32>,
+        msgs: &mut Messages,
     ) -> (Option<Vec<u8>>, usize) {
         assert_eq!(llr.len(), self.n);
         let mut total: Vec<f32> = llr.iter().map(|l| l.clamp(-LLR_CLAMP, LLR_CLAMP)).collect();
+        let r = &mut msgs.0;
         if r.is_empty() {
             r.resize(self.check_vars.len(), 0.0);
         } else {
@@ -184,22 +185,18 @@ impl Ldpc {
             for (h, t) in hard.iter_mut().zip(&total) {
                 *h = (*t < 0.0) as u8;
             }
-            let Some(stall) = stall else {
-                if self.check(&hard) {
-                    return (Some(hard[..self.k].to_vec()), iter);
-                }
-                continue;
-            };
-            let u = self.unsatisfied(&hard);
-            if u == 0 {
+            if self.check(&hard) {
                 return (Some(hard[..self.k].to_vec()), iter);
             }
-            if u < best {
-                (best, since) = (u, 0);
-            } else {
-                since += 1;
-                if since >= stall {
-                    return (None, iter);
+            if let Some(stall) = stall {
+                let u = self.unsatisfied(&hard);
+                if u < best {
+                    (best, since) = (u, 0);
+                } else {
+                    since += 1;
+                    if since >= stall {
+                        return (None, iter);
+                    }
                 }
             }
         }
@@ -394,7 +391,7 @@ mod tests {
             let info = Prng::new(100 + t).bits(1200);
             let cw = code.encode(&info);
             let llr = awgn_bpsk(&cw, 1.5 + 10.0 * 0.5f32.log10(), 7 + t);
-            if code.decode(&llr, 50, Some(STALL_ITERS)).as_deref() == Some(&info[..]) {
+            if code.decode(&llr, 50, Some(15)).as_deref() == Some(&info[..]) {
                 ok += 1;
             }
         }
@@ -408,10 +405,10 @@ mod tests {
         let code = Ldpc::new(2400, 1200, 0x1d9c_0000 + 1200);
         let info = Prng::new(300).bits(1200);
         let llr = awgn_bpsk(&code.encode(&info), 2.0 + 10.0 * 0.5f32.log10(), 31);
-        let (once, need) = code.decode_iters(&llr, 50, None, &mut Vec::new());
+        let (once, need) = code.decode_iters(&llr, 50, None, &mut Messages::default());
         assert_eq!(once.as_deref(), Some(&info[..]));
         assert!(need > 4, "converged in {need} iterations: too easy to split");
-        let mut msgs = Vec::new();
+        let mut msgs = Messages::default();
         assert_eq!(code.decode_from(&llr, need / 2, None, &mut msgs), None);
         let (twice, rest) = code.decode_iters(&llr, 50, None, &mut msgs);
         assert_eq!(twice.as_deref(), Some(&info[..]));
@@ -427,9 +424,9 @@ mod tests {
             let cw = code.encode(&Prng::new(200 + t).bits(1200));
             // Eb/N0 = -2 dB, 3.5 dB below the 1 % FER point.
             let llr = awgn_bpsk(&cw, -2.0 + 10.0 * 0.5f32.log10(), 30 + t);
-            let (got, iters) = code.decode_iters(&llr, 50, Some(STALL_ITERS), &mut Vec::new());
+            let (got, iters) = code.decode_iters(&llr, 50, Some(15), &mut Messages::default());
             assert!(got.is_none() && iters < 50, "trial {t}: {iters} iterations");
-            assert_eq!(code.decode_iters(&llr, 50, None, &mut Vec::new()).1, 50);
+            assert_eq!(code.decode_iters(&llr, 50, None, &mut Messages::default()).1, 50);
         }
     }
 
@@ -494,8 +491,7 @@ mod curve {
     use super::*;
     use std::time::Instant;
 
-    /// Frame error rate of `code` at `ebn0_db` (BPSK, AWGN, 50 iterations, stopping
-    /// after `STALL_ITERS` without progress as the modem does) over
+    /// Frame error rate of `code` at `ebn0_db` (BPSK, AWGN, 50 iterations) over
     /// trials `first..first + trials`. Trial `t` uses the same data and noise at
     /// every Eb/N0, so the points of a curve are correlated: the curve is smoother,
     /// and a gate's two points are paired. The gate starts at `GATE_FIRST_TRIAL`, so
@@ -523,7 +519,7 @@ mod curve {
                                     2.0 * y / (sigma * sigma)
                                 })
                                 .collect();
-                            if code.decode(&llr, 50, Some(STALL_ITERS)).as_deref() != Some(&info[..]) {
+                            if code.decode(&llr, 50, None).as_deref() != Some(&info[..]) {
                                 fail += 1;
                             }
                         }
@@ -763,7 +759,7 @@ mod curve {
             }
             let b = Baseline {
                 source: Source {
-                    what: "Eb/N0 at 1 % FER, BPSK over AWGN, layered offset min-sum, 50 iterations, stall stop".into(),
+                    what: "Eb/N0 at 1 % FER, BPSK over AWGN, layered offset min-sum, 50 iterations".into(),
                     commit,
                     command: format!(
                         "WRITE=1 TRIALS={trials} cargo test --release -p vardefm-fec fer_curve -- --ignored"
