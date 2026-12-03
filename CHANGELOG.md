@@ -40,7 +40,7 @@ to a busy frequency" below.
   without it interoperate. `level_gate` and the recorded points stay single-pass, so a
   loss in the first pass cannot hide behind the rescue; `rescue_probe` (ignored, by
   hand) measures the gain on full bursts. (#22, thanks @mustig)
-- **Faster decoding of codewords that fail.** The LDPC decoder gives up on a codeword
+- **Faster decoding of codewords that fail.** The LDPC decoder gives up on a payload codeword
   once its number of unsatisfied parity checks has not reached a new low for 15
   iterations, instead of always running all 50. A later decoding pass continues from
   where the previous pass stopped instead of starting from zero (new

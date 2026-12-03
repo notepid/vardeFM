@@ -550,7 +550,7 @@ mod curve {
     const GATE_FIRST_TRIAL: u32 = 1 << 20;
     /// Frames per point of the fine grid that `fer_curve` records.
     const RECORD_TRIALS: u32 = 4000;
-    /// Half-width of that grid in 0.05 dB steps: Â±0.4 dB, so that a coarse crossing
+    /// Half-width of that grid in 0.05 dB steps: ±0.4 dB, so that a coarse crossing
     /// one 0.25 dB step off at few frames still leaves the true one inside.
     const FINE_STEPS: i32 = 8;
     /// Times `fer_curve` may move its fine grid before it gives up.
@@ -850,7 +850,7 @@ mod curve {
     /// on a curve that never crosses, and counts its moves.
     #[test]
     fn fine_grid_moves_until_it_carries_the_gate() {
-        // `fer_curve`'s grid: 0.05 dB steps, Â±0.4 dB, the gate's margin inside.
+        // `fer_curve`'s grid: 0.05 dB steps, ±0.4 dB, the gate's margin inside.
         let (per_db, half, target, margin) = (20.0, FINE_STEPS, TARGET_FER, GATE_MARGIN_DB);
         let grid = |centre, margin, curve: &dyn Fn(f32) -> f32| fine_grid(centre, per_db, half, target, margin, curve);
         let x = |r: FineGrid| r.ok().map(|(_, _, x)| x);

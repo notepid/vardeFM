@@ -32,7 +32,7 @@ pub const MAX_PAYLOAD_SECONDS: f32 = 4.0;
 /// passes lower (20, or 10) lost rescues in `rescue_probe`, also when they continue
 /// from the previous pass.
 const DECODE_ITERS: usize = 50;
-/// Every decode gives up after this many iterations without progress
+/// Payload decodes give up after this many iterations without progress
 /// ([`Ldpc::decode`]'s `stall`).
 const STALL: Option<usize> = Some(vardefm_fec::ldpc::STALL_ITERS);
 /// Most decoding passes over a burst's payload: the first, and up to two that decode
@@ -140,7 +140,7 @@ impl Modem {
     /// The SNR (dB) the receiver would report on a burst at `to_level`, given `snr_db`
     /// measured on a burst at `from_level` over the same channel.
     ///
-    /// Model: `1/snr = 1/(channel Ã‚Â· driveÃ‚Â²) + 1/ceiling`. The channel part scales with
+    /// Model: `1/snr = 1/(channel · drive²) + 1/ceiling`. The channel part scales with
     /// the drive; the ceiling (`OfdmParams::level_snr_ceiling_db`) is the clipping
     /// floor of each level's drive. A measurement at or above its own ceiling says
     /// nothing about the channel, so it predicts the other level's ceiling.
@@ -313,7 +313,9 @@ impl Modem {
     fn decode_header(&self, f: &Frame) -> Option<Unpacked> {
         let slots = Self::llrs(Modulation::Bpsk, f, 0);
         let llr: Vec<f32> = (0..HDR_CODE_BITS).map(|j| slots[self.hdr_perm[j]]).collect();
-        let mut bits = self.hdr_code.decode(&llr, DECODE_ITERS, STALL)?;
+        // No stall stop: a lost header loses the whole burst, and the header code is
+        // short, so running every iteration costs little.
+        let mut bits = self.hdr_code.decode(&llr, DECODE_ITERS, None)?;
         for (b, s) in bits.iter_mut().zip(scramble_bits(SEED_HDR_SCRAMBLE, HDR_INFO_BITS)) {
             *b ^= s;
         }
@@ -352,11 +354,11 @@ impl Modem {
         type Got = Option<(Option<Vec<u8>>, Vec<u8>)>;
         // Codeword `j` from its slot LLRs, if it decodes and passes the CRC: its data
         // bytes, and with `rescue` its scrambled information bits, to encode again.
-        // The decoder starts from the messages `start` (empty: from zero) and returns
-        // its own, for a later pass to continue from.
-        let decode = |slots: &[f32], j: usize, start: &[f32]| -> (Got, Vec<f32>) {
+        // The decoder starts from the messages `msgs` (empty: from zero) and returns
+        // its own, for a later pass to continue from; none when it converged to a
+        // codeword that fails the CRC, so that the next pass does not start in it.
+        let decode = |slots: &[f32], j: usize, mut msgs: Vec<f32>| -> (Got, Vec<f32>) {
             let llr: Vec<f32> = (0..CW_BITS).map(|i| slots[perm[j * CW_BITS + i]]).collect();
-            let mut msgs = start.to_vec();
             let Some(info) = code.decode_from(&llr, DECODE_ITERS, STALL, &mut msgs) else {
                 return (None, msgs);
             };
@@ -364,10 +366,11 @@ impl Modem {
             let bits: Vec<u8> = info.iter().zip(scramble).map(|(b, s)| b ^ s).collect();
             let bytes = vardefm_fec::bits_to_bytes(&bits);
             let (data, tail) = bytes.split_at(bytes.len() - 4);
-            ((crc::crc32(data).to_be_bytes() == tail).then(|| (rescue.then_some(info), data.to_vec())), msgs)
+            let got = (crc::crc32(data).to_be_bytes() == tail).then(|| (rescue.then_some(info), data.to_vec()));
+            (got, Vec::new())
         };
         let slots = Self::llrs(m, f, self.hdr_syms);
-        let first = self.on_decode_threads(&(0..ncw).collect::<Vec<_>>(), |j| decode(&slots, j, &[]));
+        let first = self.on_decode_threads((0..ncw).collect(), |j| decode(&slots, j, Vec::new()));
         // The decoder's messages of each failed codeword, kept for the next pass.
         let (mut got, mut msgs): (Vec<Got>, Vec<Vec<f32>>) =
             first.into_iter().map(|(g, ms)| if g.is_none() && rescue { (g, ms) } else { (g, Vec::new()) }).unzip();
@@ -387,13 +390,13 @@ impl Modem {
                 }
             }
             let slots = Self::llrs_known(m, f, self.hdr_syms, &known);
-            let again = self.on_decode_threads(&failed, |j| decode(&slots, j, &msgs[j]));
+            let starts: Vec<_> = failed.iter().map(|&j| (j, std::mem::take(&mut msgs[j]))).collect();
+            let again = self.on_decode_threads(starts, |(j, ms)| decode(&slots, j, ms));
             passes += 1;
             new_ok.clear();
             for (&j, (r, ms)) in failed.iter().zip(again) {
                 if r.is_some() {
                     got[j] = r;
-                    msgs[j] = Vec::new();
                     new_ok.push(j);
                 } else {
                     msgs[j] = ms;
@@ -423,22 +426,25 @@ impl Modem {
         out
     }
 
-    /// `decode(j)` for every `j` of `items`, in order, spread over the decode threads.
-    fn on_decode_threads<R: Send>(&self, items: &[usize], decode: impl Fn(usize) -> R + Sync) -> Vec<R> {
+    /// `decode(item)` for every item of `items`, in order, spread over the decode threads.
+    fn on_decode_threads<T: Send, R: Send>(&self, items: Vec<T>, decode: impl Fn(T) -> R + Sync) -> Vec<R> {
         let n = items.len();
         let threads = self.decode_threads.clamp(1, n.max(1));
         if threads == 1 {
-            return items.iter().map(|&j| decode(j)).collect();
+            return items.into_iter().map(decode).collect();
         }
         // The whole burst is decoded after it ends, and the reply waits for it:
         // spread the codewords over the CPU cores (thread t takes t, t+threads, ...).
+        let mut dealt: Vec<Vec<(usize, T)>> = (0..threads).map(|_| Vec::new()).collect();
+        for (i, item) in items.into_iter().enumerate() {
+            dealt[i % threads].push((i, item));
+        }
         let decode = &decode;
         let mut out: Vec<Option<R>> = (0..n).map(|_| None).collect();
         std::thread::scope(|scope| {
-            let workers: Vec<_> = (0..threads)
-                .map(|t| {
-                    scope.spawn(move || (t..n).step_by(threads).map(|i| (i, decode(items[i]))).collect::<Vec<_>>())
-                })
+            let workers: Vec<_> = dealt
+                .into_iter()
+                .map(|mine| scope.spawn(move || mine.into_iter().map(|(i, x)| (i, decode(x))).collect::<Vec<_>>()))
                 .collect();
             for w in workers {
                 for (i, r) in w.join().expect("decoder thread panicked") {
