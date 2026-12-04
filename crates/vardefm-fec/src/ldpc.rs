@@ -30,6 +30,12 @@ pub struct Ldpc {
     check_vars: Vec<u32>,
 }
 
+/// The check-to-variable messages a decode leaves, for a later decode of the same
+/// codeword to continue from ([`Ldpc::decode_from`]). The default holds none: a
+/// decode from it starts from zero.
+#[derive(Clone, Debug, Default)]
+pub struct Messages(Vec<f32>);
+
 impl Ldpc {
     /// Build the (n, k) code from `seed`.
     ///
@@ -83,24 +89,73 @@ impl Ldpc {
         cw
     }
 
+    /// Parity of check `c` over `bits`: true if the check is satisfied.
+    fn satisfied(&self, bits: &[u8], c: usize) -> bool {
+        self.check_vars[self.check_ptr[c]..self.check_ptr[c + 1]].iter().fold(0u8, |acc, &v| acc ^ bits[v as usize])
+            == 0
+    }
+
     /// True if `bits` (length n) satisfies every parity check.
     pub fn check(&self, bits: &[u8]) -> bool {
-        (0..self.m()).all(|c| {
-            self.check_vars[self.check_ptr[c]..self.check_ptr[c + 1]].iter().fold(0u8, |acc, &v| acc ^ bits[v as usize])
-                == 0
-        })
+        (0..self.m()).all(|c| self.satisfied(bits, c))
+    }
+
+    /// The number of parity checks `bits` (length n) does not satisfy.
+    fn unsatisfied(&self, bits: &[u8]) -> usize {
+        (0..self.m()).filter(|&c| !self.satisfied(bits, c)).count()
     }
 
     /// Decode channel LLRs (positive = bit 0). Returns the `k` information bits
     /// if a valid codeword was found within `max_iter` iterations.
-    pub fn decode(&self, llr: &[f32], max_iter: usize) -> Option<Vec<u8>> {
+    ///
+    /// With `stall`, decoding gives up once the number of unsatisfied checks has not
+    /// reached a new low for `stall` iterations in a row: a codeword that stops
+    /// making progress rarely converges later, and failing codewords would
+    /// otherwise cost all `max_iter` iterations.
+    pub fn decode(&self, llr: &[f32], max_iter: usize, stall: Option<usize>) -> Option<Vec<u8>> {
+        self.decode_from(llr, max_iter, stall, &mut Messages::default())
+    }
+
+    /// [`Ldpc::decode`], continuing from the messages `msgs` that an earlier decode of
+    /// the same codeword left, and leaving its own there.
+    ///
+    /// For a decode again with new channel LLRs (the receiver's later passes): most
+    /// bits have settled already, so the decoder starts near where it stopped.
+    pub fn decode_from(
+        &self,
+        llr: &[f32],
+        max_iter: usize,
+        stall: Option<usize>,
+        msgs: &mut Messages,
+    ) -> Option<Vec<u8>> {
+        self.decode_iters(llr, max_iter, stall, msgs).0
+    }
+
+    /// [`Ldpc::decode_from`], and the number of iterations it ran.
+    fn decode_iters(
+        &self,
+        llr: &[f32],
+        max_iter: usize,
+        stall: Option<usize>,
+        msgs: &mut Messages,
+    ) -> (Option<Vec<u8>>, usize) {
         assert_eq!(llr.len(), self.n);
         let mut total: Vec<f32> = llr.iter().map(|l| l.clamp(-LLR_CLAMP, LLR_CLAMP)).collect();
-        let mut r = vec![0f32; self.check_vars.len()];
+        let r = &mut msgs.0;
+        if r.is_empty() {
+            r.resize(self.check_vars.len(), 0.0);
+        } else {
+            assert_eq!(r.len(), self.check_vars.len(), "messages of another code");
+            for (&v, &m) in self.check_vars.iter().zip(r.iter()) {
+                total[v as usize] += m;
+            }
+        }
         let mut q = Vec::with_capacity(64);
         let mut hard = vec![0u8; self.n];
+        // Fewest unsatisfied checks so far, and iterations since that fell.
+        let (mut best, mut since) = (usize::MAX, 0);
 
-        for _ in 0..max_iter {
+        for iter in 1..=max_iter {
             for c in 0..self.m() {
                 let (a, b) = (self.check_ptr[c], self.check_ptr[c + 1]);
                 q.clear();
@@ -131,10 +186,21 @@ impl Ldpc {
                 *h = (*t < 0.0) as u8;
             }
             if self.check(&hard) {
-                return Some(hard[..self.k].to_vec());
+                return (Some(hard[..self.k].to_vec()), iter);
+            }
+            if let Some(stall) = stall {
+                let u = self.unsatisfied(&hard);
+                if u < best {
+                    (best, since) = (u, 0);
+                } else {
+                    since += 1;
+                    if since >= stall {
+                        return (None, iter);
+                    }
+                }
             }
         }
-        None
+        (None, max_iter)
     }
 }
 
@@ -312,7 +378,7 @@ mod tests {
             let cw = code.encode(&info);
             assert!(code.check(&cw), "({n},{k})");
             let llr: Vec<f32> = cw.iter().map(|&b| if b == 0 { 4.0 } else { -4.0 }).collect();
-            assert_eq!(code.decode(&llr, 5).unwrap(), info);
+            assert_eq!(code.decode(&llr, 5, None).unwrap(), info);
         }
     }
 
@@ -325,11 +391,43 @@ mod tests {
             let info = Prng::new(100 + t).bits(1200);
             let cw = code.encode(&info);
             let llr = awgn_bpsk(&cw, 1.5 + 10.0 * 0.5f32.log10(), 7 + t);
-            if code.decode(&llr, 50).as_deref() == Some(&info[..]) {
+            if code.decode(&llr, 50, Some(15)).as_deref() == Some(&info[..]) {
                 ok += 1;
             }
         }
         assert!(ok >= 19, "decoded {ok}/20");
+    }
+
+    /// A decode continued from its own messages picks up where it stopped: with the
+    /// same LLRs, two short decodes do the work of one long one.
+    #[test]
+    fn decode_from_continues() {
+        let code = Ldpc::new(2400, 1200, 0x1d9c_0000 + 1200);
+        let info = Prng::new(300).bits(1200);
+        let llr = awgn_bpsk(&code.encode(&info), 2.0 + 10.0 * 0.5f32.log10(), 31);
+        let (once, need) = code.decode_iters(&llr, 50, None, &mut Messages::default());
+        assert_eq!(once.as_deref(), Some(&info[..]));
+        assert!(need > 4, "converged in {need} iterations: too easy to split");
+        let mut msgs = Messages::default();
+        assert_eq!(code.decode_from(&llr, need / 2, None, &mut msgs), None);
+        let (twice, rest) = code.decode_iters(&llr, 50, None, &mut msgs);
+        assert_eq!(twice.as_deref(), Some(&info[..]));
+        assert!(rest <= need - need / 2 + 1, "{rest} more iterations after {}, {need} at once", need / 2);
+    }
+
+    /// A codeword far below the threshold stops once it makes no progress, well
+    /// before the iteration limit; without `stall` it runs every iteration.
+    #[test]
+    fn stall_stops_hopeless_decodes() {
+        let code = Ldpc::new(2400, 1200, 0x1d9c_0000 + 1200);
+        for t in 0..5 {
+            let cw = code.encode(&Prng::new(200 + t).bits(1200));
+            // Eb/N0 = -2 dB, 3.5 dB below the 1 % FER point.
+            let llr = awgn_bpsk(&cw, -2.0 + 10.0 * 0.5f32.log10(), 30 + t);
+            let (got, iters) = code.decode_iters(&llr, 50, Some(15), &mut Messages::default());
+            assert!(got.is_none() && iters < 50, "trial {t}: {iters} iterations");
+            assert_eq!(code.decode_iters(&llr, 50, None, &mut Messages::default()).1, 50);
+        }
     }
 
     #[test]
@@ -421,7 +519,7 @@ mod curve {
                                     2.0 * y / (sigma * sigma)
                                 })
                                 .collect();
-                            if code.decode(&llr, 50).as_deref() != Some(&info[..]) {
+                            if code.decode(&llr, 50, None).as_deref() != Some(&info[..]) {
                                 fail += 1;
                             }
                         }
