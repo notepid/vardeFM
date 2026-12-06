@@ -40,6 +40,15 @@ to a busy frequency" below.
   without it interoperate. `level_gate` and the recorded points stay single-pass, so a
   loss in the first pass cannot hide behind the rescue; `rescue_probe` (ignored, by
   hand) measures the gain on full bursts. (#22, thanks @mustig)
+- **Faster decoding of codewords that fail.** The LDPC decoder gives up on a payload codeword
+  once its number of unsatisfied parity checks has not reached a new low for 15
+  iterations, instead of always running all 50. A later decoding pass continues from
+  where the previous pass stopped instead of starting from zero (new
+  `Ldpc::decode_from`). In `vardefm bench` the worst-case decode delay falls to about a
+  third (wide 16QAM 1/2 on one thread: 313 to 104 ms). Near each level's threshold,
+  decoding takes about a quarter less time and loses about 1 % more codewords after
+  the rescue passes (`rescue_probe`). `Ldpc::decode` takes a `stall` argument
+  (`None`: run every iteration, as before). Receive-only: on-air compatible.
 - **License.** VardeFM is now dual licensed under MIT OR Apache-2.0, at your option, so it
   can be embedded as a library in any application, including closed-source ones.
   Releases up to and including 0.3.2 remain available under GPL-3.0-or-later. (#19, #48)

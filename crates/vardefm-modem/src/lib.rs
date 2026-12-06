@@ -16,7 +16,7 @@ pub use receiver::{AudioLevel, Receiver, RxBurst};
 pub use vardefm_dsp::{Detector, OfdmParams};
 
 use vardefm_dsp::{Complex32, Frame, Modulation, Ofdm};
-use vardefm_fec::{bytes_to_bits, crc, permutation, scramble_bits, Ldpc};
+use vardefm_fec::{bytes_to_bits, crc, ldpc::Messages, permutation, scramble_bits, Ldpc};
 
 /// Bits per payload codeword.
 pub const CW_BITS: usize = 2400;
@@ -28,7 +28,15 @@ pub const HDR_CODE_BITS: usize = 400;
 pub const MAX_NCW: usize = 24;
 /// Payload airtime limit per burst. Keeps clock drift inside the cyclic-prefix slack.
 pub const MAX_PAYLOAD_SECONDS: f32 = 4.0;
+/// Iteration limit of every decode, the later passes' included. Capping the later
+/// passes lower (20, or 10) lost rescues in `rescue_probe`, also when they continue
+/// from the previous pass.
 const DECODE_ITERS: usize = 50;
+/// Payload decodes give up after this many iterations without a new low in
+/// unsatisfied checks ([`Ldpc::decode`]'s `stall`). In `rescue_probe`, 10 lost about
+/// 5 % more codewords near each level's threshold than no limit, 15 about 1 %, and 15
+/// cut a payload that fails outright to about a third of the time.
+const STALL_ITERS: usize = 15;
 /// Most decoding passes over a burst's payload: the first, and up to two that decode
 /// failed codewords again with the bits of decoded ones known
 /// (`Modem::decode_payload_passes`). Near a level's threshold the third pass still
@@ -307,7 +315,9 @@ impl Modem {
     fn decode_header(&self, f: &Frame) -> Option<Unpacked> {
         let slots = Self::llrs(Modulation::Bpsk, f, 0);
         let llr: Vec<f32> = (0..HDR_CODE_BITS).map(|j| slots[self.hdr_perm[j]]).collect();
-        let mut bits = self.hdr_code.decode(&llr, DECODE_ITERS)?;
+        // No stall stop: a lost header loses the whole burst, and the header code is
+        // short, so running every iteration costs little.
+        let mut bits = self.hdr_code.decode(&llr, DECODE_ITERS, None)?;
         for (b, s) in bits.iter_mut().zip(scramble_bits(SEED_HDR_SCRAMBLE, HDR_INFO_BITS)) {
             *b ^= s;
         }
@@ -328,7 +338,10 @@ impl Modem {
     /// codeword has passed its CRC its coded bits are known, and the failed
     /// codewords' bits that share an axis with them are demapped again against only
     /// the points that remain possible. That repeats while a pass rescues a codeword,
-    /// up to that limit.
+    /// up to that limit. A failed codeword's decode continues from the messages its
+    /// previous decode left ([`Ldpc::decode_from`]) instead of starting from zero:
+    /// most of its bits have settled already. In `rescue_probe` that rescued slightly
+    /// more codewords than a fresh start, in less time.
     fn decode_payload_passes(&self, h: &Header, f: &Frame, max_passes: usize) -> Decoded {
         // Only an axis of two or more bits can share them: one pass at BPSK and QPSK.
         let max_passes = max_passes.min(Self::decode_passes(h.level));
@@ -343,17 +356,26 @@ impl Modem {
         type Got = Option<(Option<Vec<u8>>, Vec<u8>)>;
         // Codeword `j` from its slot LLRs, if it decodes and passes the CRC: its data
         // bytes, and with `rescue` its scrambled information bits, to encode again.
-        let decode = |slots: &[f32], j: usize| -> Got {
+        // The decoder starts from the messages `msgs` and returns its own when it did
+        // not converge, for a later pass to continue from. When it converged (to a
+        // codeword that passes the CRC or one that does not) it returns none, so that
+        // a later pass does not start in a wrong codeword.
+        let decode = |slots: &[f32], j: usize, mut msgs: Messages| -> (Got, Messages) {
             let llr: Vec<f32> = (0..CW_BITS).map(|i| slots[perm[j * CW_BITS + i]]).collect();
-            let info = code.decode(&llr, DECODE_ITERS)?;
+            let Some(info) = code.decode_from(&llr, DECODE_ITERS, Some(STALL_ITERS), &mut msgs) else {
+                return (None, msgs);
+            };
             let scramble = scramble_bits(SEED_SCRAMBLE + j as u32, code.k);
             let bits: Vec<u8> = info.iter().zip(scramble).map(|(b, s)| b ^ s).collect();
             let bytes = vardefm_fec::bits_to_bytes(&bits);
             let (data, tail) = bytes.split_at(bytes.len() - 4);
-            (crc::crc32(data).to_be_bytes() == tail).then(|| (rescue.then_some(info), data.to_vec()))
+            let got = (crc::crc32(data).to_be_bytes() == tail).then(|| (rescue.then_some(info), data.to_vec()));
+            (got, Messages::default())
         };
         let slots = Self::llrs(m, f, self.hdr_syms);
-        let mut got: Vec<Got> = self.on_decode_threads(&(0..ncw).collect::<Vec<_>>(), |j| decode(&slots, j));
+        let first = self.on_decode_threads((0..ncw).collect(), |j| decode(&slots, j, Messages::default()));
+        // The decoder's messages of each failed codeword, kept for the next pass.
+        let (mut got, mut msgs): (Vec<Got>, Vec<Messages>) = first.into_iter().unzip();
         let mut passes = 1;
         let mut known = vec![None; if rescue { total } else { 0 }];
         let mut new_ok: Vec<usize> = (0..ncw).filter(|&j| got[j].is_some()).collect();
@@ -370,14 +392,15 @@ impl Modem {
                 }
             }
             let slots = Self::llrs_known(m, f, self.hdr_syms, &known);
-            let again = self.on_decode_threads(&failed, |j| decode(&slots, j));
+            let starts: Vec<_> = failed.iter().map(|&j| (j, std::mem::take(&mut msgs[j]))).collect();
+            let again = self.on_decode_threads(starts, |(j, ms)| decode(&slots, j, ms));
             passes += 1;
             new_ok.clear();
-            for (&j, r) in failed.iter().zip(again) {
+            for (&j, (r, ms)) in failed.iter().zip(again) {
                 if r.is_some() {
-                    got[j] = r;
                     new_ok.push(j);
                 }
+                (got[j], msgs[j]) = (r, ms);
             }
         }
         let data: Vec<Option<Vec<u8>>> = got.into_iter().map(|g| g.map(|(_, d)| d)).collect();
@@ -403,22 +426,25 @@ impl Modem {
         out
     }
 
-    /// `decode(j)` for every `j` of `items`, in order, spread over the decode threads.
-    fn on_decode_threads<R: Send>(&self, items: &[usize], decode: impl Fn(usize) -> R + Sync) -> Vec<R> {
+    /// `decode(item)` for every item of `items`, in order, spread over the decode threads.
+    fn on_decode_threads<T: Send, R: Send>(&self, items: Vec<T>, decode: impl Fn(T) -> R + Sync) -> Vec<R> {
         let n = items.len();
         let threads = self.decode_threads.clamp(1, n.max(1));
         if threads == 1 {
-            return items.iter().map(|&j| decode(j)).collect();
+            return items.into_iter().map(decode).collect();
         }
         // The whole burst is decoded after it ends, and the reply waits for it:
         // spread the codewords over the CPU cores (thread t takes t, t+threads, ...).
+        let mut dealt: Vec<Vec<(usize, T)>> = (0..threads).map(|_| Vec::new()).collect();
+        for (i, item) in items.into_iter().enumerate() {
+            dealt[i % threads].push((i, item));
+        }
         let decode = &decode;
         let mut out: Vec<Option<R>> = (0..n).map(|_| None).collect();
         std::thread::scope(|scope| {
-            let workers: Vec<_> = (0..threads)
-                .map(|t| {
-                    scope.spawn(move || (t..n).step_by(threads).map(|i| (i, decode(items[i]))).collect::<Vec<_>>())
-                })
+            let workers: Vec<_> = dealt
+                .into_iter()
+                .map(|mine| scope.spawn(move || mine.into_iter().map(|(i, x)| (i, decode(x))).collect::<Vec<_>>()))
                 .collect();
             for w in workers {
                 for (i, r) in w.join().expect("decoder thread panicked") {
