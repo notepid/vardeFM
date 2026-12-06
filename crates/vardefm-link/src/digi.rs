@@ -14,7 +14,8 @@
 //! end: a codeword the digipeater could not decode goes out as a void segment, which
 //! the far end counts as failed, so the sender resends it.
 
-use super::{norm_call, parse_calls_payload, void_codeword};
+use super::norm_call;
+use super::wire::{parse_calls_payload, void_codeword};
 use std::collections::HashMap;
 use vardefm_modem::{Burst, Kind, RxBurst};
 
@@ -185,7 +186,8 @@ impl Digipeater {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{calls_payload, Link, LinkConfig, CONNECT_JITTER_S, MAX_HOP_MARGIN_S, RETRY_BACKOFF_S};
+    use crate::wire::calls_payload;
+    use crate::{Link, LinkConfig, CONNECT_JITTER_S, MAX_HOP_MARGIN_S, RETRY_BACKOFF_S};
     use std::sync::Arc;
     use vardefm_modem::{AudioLevel, Header, Modem, OfdmParams, FLAG_UP, MAX_DIGIS};
 

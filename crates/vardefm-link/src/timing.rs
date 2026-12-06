@@ -1,0 +1,118 @@
+//! How long the link waits: a random time, answer and retry waits, keepalives, and the
+//! busy and abort deadlines.
+
+use super::{Link, Route, BUSY_RECHECK_S, CONNECT_JITTER_S, MAX_DISC_TRIES, RETRY_BACKOFF_S};
+
+impl Link {
+    pub(crate) fn rand_s(&mut self, max: f64) -> f64 {
+        (self.rng.next_u32() as f64 / u32::MAX as f64) * max
+    }
+
+    /// Extra time an answer takes through `hops` digipeaters: each repeats our burst
+    /// (`own_s`) and then the answer (at most `reply_s`), after its turnaround.
+    pub(crate) fn relay_s(&self, hops: u8, own_s: f64, reply_s: f64) -> f64 {
+        hops as f64 * (own_s + reply_s + 2.0 * self.cfg.turnaround_s + self.cfg.hop_margin_s)
+    }
+
+    /// Longest time a caller keeps retrying its ConnectReq through `hops` digipeaters:
+    /// `connect_attempts` periods of a connect burst, the wait after it and the jitter,
+    /// plus the time one of our longest bursts can hold the retry back: the burst, the
+    /// busy detector's hang time after it (taken as at most one recheck) and the recheck.
+    /// Assumes the caller uses our `connect_attempts` and `response_timeout_s`. If the
+    /// window ends too soon, the caller's next ConnectReq is still answered.
+    pub(crate) fn connect_window_s(&self, hops: u8) -> f64 {
+        let held_back = self.max_burst_s + 2.0 * BUSY_RECHECK_S;
+        let period = self.connect_s() + self.connect_wait_s(hops) + CONNECT_JITTER_S + held_back;
+        self.cfg.connect_attempts as f64 * period
+    }
+
+    /// Airtime of a ConnectReq or ConnectAck.
+    pub(crate) fn connect_s(&self) -> f64 {
+        self.modem.burst_seconds(0, 1) as f64
+    }
+
+    /// Wait after a ConnectReq through `hops` digipeaters before retrying it, not counting
+    /// the jitter.
+    pub(crate) fn connect_wait_s(&self, hops: u8) -> f64 {
+        let connect_s = self.connect_s();
+        self.cfg.response_timeout_s + self.relay_s(hops, connect_s, connect_s)
+    }
+
+    /// Wait after our burst of `own_s` before retrying.
+    pub(crate) fn response_wait(&self, hops: u8, own_s: f64) -> f64 {
+        self.cfg.response_timeout_s + self.relay_s(hops, own_s, self.max_burst_s)
+    }
+
+    /// Retries are spread by a random 0..RETRY_BACKOFF_S s times this. Through
+    /// digipeaters a retry has further to go, so the spread is wider.
+    pub(crate) fn retry_spread(hops: u8) -> f64 {
+        1.0 + 2.0 * hops as f64
+    }
+
+    /// Wait before resending a burst of `own_s` that we started ourselves (not an answer
+    /// to the peer), or a retry. On a routed session the two ends do not hear each other:
+    /// if both send at once, both bursts can be lost at a digipeater, and with equal
+    /// timers every retry would meet there again. So the called station waits out the
+    /// caller's longest retry period (counted from the start of a burst, with its random
+    /// spread), plus the time the caller's retry takes to reach it through every
+    /// digipeater. After each such collision the called station's next burst starts at
+    /// least that reach later, relative to the caller's, than its last one did, so it soon
+    /// hears the caller's retry coming through and answers it.
+    pub(crate) fn retry_wait(&self, hops: u8, caller: bool, own_s: f64) -> f64 {
+        if hops == 0 || caller {
+            return self.response_wait(hops, own_s);
+        }
+        let caller_period =
+            self.max_burst_s + self.response_wait(hops, self.max_burst_s) + RETRY_BACKOFF_S * Self::retry_spread(hops);
+        let reach = hops as f64 * (self.max_burst_s + self.cfg.turnaround_s + self.cfg.hop_margin_s);
+        caller_period - own_s + reach
+    }
+
+    /// Keepalive interval: on a routed session, long enough that a probe never goes
+    /// out while an answer may still be on its way, even the called station's retry
+    /// after its longest wait.
+    pub(crate) fn keepalive_s(&self, hops: u8) -> f64 {
+        if hops == 0 {
+            self.cfg.keepalive_s
+        } else {
+            self.cfg.keepalive_s.max(2.0 * self.retry_wait(hops, false, 0.0))
+        }
+    }
+
+    /// How long an abort may last from the ABORT: the busy timeout for its route, or the
+    /// longest an unanswered abort takes on a clear channel if that is longer. That
+    /// clear-channel case is the rest of our longest burst and its answer wait, then
+    /// `MAX_DISC_TRIES` Discs, each after a backoff and followed by its wait for a
+    /// DiscAck. With the busy timeout turned off, the abort still ends, at the
+    /// clear-channel case (the host already has its DISCONNECTED, so only our Disc is
+    /// left, and that must not wait forever). The route's floor stands in for an infinite
+    /// busy timeout only as a guard: with today's timing the clear-channel case is always
+    /// longer (`with_the_busy_timeout_off_the_abort_deadline_is_the_clear_channel_case`).
+    pub(crate) fn abort_s(&self, route: &Route) -> f64 {
+        let hops = route.hops();
+        let answer =
+            self.response_wait(hops, self.max_burst_s).max(self.retry_wait(hops, route.caller, self.max_burst_s));
+        let disc = self.modem.burst_seconds(0, 0) as f64;
+        let backoff = RETRY_BACKOFF_S * Self::retry_spread(hops);
+        let clear =
+            self.max_burst_s + answer + MAX_DISC_TRIES as f64 * (backoff + disc + self.response_wait(hops, disc));
+        let busy = self.busy_timeout_s(hops);
+        let busy = if busy.is_finite() { busy } else { self.busy_floor_s(hops) };
+        busy.max(clear)
+    }
+
+    /// How long a busy channel may hold back a burst we want to start before we give up:
+    /// the configured value, but at least `busy_floor_s`. `f64::INFINITY` turns the drop
+    /// off.
+    pub(crate) fn busy_timeout_s(&self, hops: u8) -> f64 {
+        self.cfg.busy_timeout_s.max(self.busy_floor_s(hops))
+    }
+
+    /// The least busy timeout through `hops` digipeaters: the peer's longest burst plus
+    /// two of the called station's longest retry waits, a floor chosen to cover the
+    /// channel staying busy from our burst's repeats through the peer's answer and its
+    /// repeats before we decode the answer.
+    pub(crate) fn busy_floor_s(&self, hops: u8) -> f64 {
+        self.max_burst_s + 2.0 * self.retry_wait(hops, false, 0.0)
+    }
+}

@@ -3,8 +3,9 @@
 //! and can lose whole bursts or single codewords. Stations may hear only some of
 //! the others, and may run a digipeater.
 
+use super::wire::{calls_payload, parse_calls_payload};
 use super::*;
-use vardefm_modem::OfdmParams;
+use vardefm_modem::{OfdmParams, RxBurst, FLAG_POLL, MAX_DIGIS};
 
 const DT: f64 = 0.01;
 
