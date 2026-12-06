@@ -1,0 +1,268 @@
+//! Transmit: which burst goes out when, and what follows once it has been sent.
+
+use super::wire::calls_payload;
+use super::{Link, Phase, Route, State, TxInfo, BUSY_RECHECK_S, CONNECT_JITTER_S, MAX_DISC_TRIES, RETRY_BACKOFF_S};
+use vardefm_modem::{Burst, Header, Kind, FLAG_POLL};
+
+impl Link {
+    /// True if there is a burst we would start ourselves as soon as the channel is quiet
+    /// (or once its time comes): a connect request, a retry, data, a keepalive or a
+    /// Disc. Answers to the peer go out whether the channel is busy or not. A wait with
+    /// no retry pending ends in `Phase::Idle`, so it holds back what `Idle` would start.
+    fn wants_to_send(&self, now: f64, keepalive: f64) -> bool {
+        match &self.state {
+            State::Idle => false,
+            State::Connecting { sending, .. } => !sending,
+            State::Connected(s) | State::Aborting(s) => match s.phase {
+                Phase::Sending { .. } => false,
+                Phase::Wait { retry: true, .. } => true,
+                Phase::Respond { initiated, .. } => initiated,
+                Phase::Wait { retry: false, .. } | Phase::Idle => {
+                    s.closing.is_some() || s.has_data() || s.keepalive_due(now, keepalive)
+                }
+            },
+        }
+    }
+
+    /// Called regularly while not transmitting. Returns a burst to transmit now.
+    pub(crate) fn poll(&mut self, now: f64, busy: bool) -> Option<Burst> {
+        // A new session, or a Disc too late to send, drops the parting Disc.
+        if !self.is_idle() || self.parting.as_ref().is_some_and(|&(until, _)| now > until) {
+            self.parting = None;
+        }
+        let quiet_parting = || if busy { None } else { self.parting.take().map(|(_, b)| b) };
+        if let Some(b) = self.oneshot.take().or_else(quiet_parting) {
+            self.last_tx = TxInfo { kind: b.header.kind, ..TxInfo::default() };
+            self.stats.bursts_sent += 1;
+            return Some(b);
+        }
+        let cfg = self.cfg.clone();
+        let backoff = self.rand_s(RETRY_BACKOFF_S);
+        let (keepalive, busy_timeout) = match &self.state {
+            State::Connected(s) | State::Aborting(s) => {
+                (self.keepalive_s(s.route.hops()), self.busy_timeout_s(s.route.hops()))
+            }
+            State::Connecting { digis, .. } => (cfg.keepalive_s, self.busy_timeout_s(digis.len() as u8)),
+            State::Idle => (cfg.keepalive_s, f64::INFINITY),
+        };
+        if !self.wants_to_send(now, keepalive) {
+            self.held_since = None;
+        } else if busy {
+            self.held_since.get_or_insert(now);
+        }
+        // A busy channel holds back everything we would start ourselves: a connect
+        // request, retries, data, keepalives, a pending Disc. If it has held something
+        // back this long with no progress, give up rather than wait for the channel
+        // forever. A peer we hear but cannot decode is no progress. An aborted session has
+        // its own deadline instead (see `abort_s`).
+        let timed_out = match &self.state {
+            State::Aborting(s) => now > s.abort_until,
+            _ => self.held_since.is_some_and(|t| now - t > busy_timeout),
+        };
+        if timed_out {
+            // Tell the peer, in case it is there but we cannot decode it under the carrier.
+            // An aborted session gets that Disc only if none of its own has gone out. A
+            // CONNECT that waited for the abort starts now, and that drops it (as any new
+            // session does). The Disc is too late after the busy timeout, or, if that is
+            // turned off, after the abort's own deadline again: either way, not so late
+            // that it could end a later session that got the same id.
+            let window = match &self.state {
+                State::Aborting(s) if !busy_timeout.is_finite() => self.abort_s(&s.route),
+                _ => busy_timeout,
+            };
+            self.parting = self.disc_burst().map(|b| (now + window, b));
+            self.close(now);
+            return None;
+        }
+        let aborting = matches!(self.state, State::Aborting(_));
+        match &mut self.state {
+            State::Idle => None,
+            State::Connecting { session, mycall, target, digis, attempts, next_tx, sending } => {
+                if *sending {
+                    return None;
+                }
+                if busy {
+                    *next_tx = next_tx.max(now + BUSY_RECHECK_S);
+                    return None;
+                }
+                if now < *next_tx {
+                    return None;
+                }
+                if *attempts >= cfg.connect_attempts {
+                    self.close(now);
+                    return None;
+                }
+                *attempts += 1;
+                *sending = true;
+                let flags = Route { digis: digis.clone(), caller: true }.out_flags();
+                let burst = Burst {
+                    header: Header {
+                        kind: Kind::ConnectReq,
+                        session: *session,
+                        level: 0,
+                        ncw: 1,
+                        req_level: cfg.start_level,
+                        flags,
+                        ..Header::default()
+                    },
+                    payload: vec![calls_payload(mycall, target, digis)],
+                };
+                self.last_tx = TxInfo { kind: Kind::ConnectReq, ncw: 1, retry: *attempts - 1, ..TxInfo::default() };
+                self.stats.bursts_sent += 1;
+                Some(burst)
+            }
+            State::Connected(s) | State::Aborting(s) => {
+                // Advance timers.
+                match s.phase {
+                    Phase::Sending { .. } => return None,
+                    Phase::Wait { deadline, retry } => {
+                        if busy {
+                            s.phase = Phase::Wait { deadline: deadline.max(now + BUSY_RECHECK_S), retry };
+                            return None;
+                        }
+                        if now < deadline {
+                            return None;
+                        }
+                        if retry {
+                            s.retries += 1;
+                            self.stats.retries += 1;
+                            if s.retries > cfg.max_retries || (s.closing.is_some() && s.disc_tries >= MAX_DISC_TRIES) {
+                                self.close(now);
+                                return None;
+                            }
+                            // Unanswered: the peer may not have decoded us. Step down.
+                            s.peer_level = s.peer_level.saturating_sub(1);
+                            // A called station not yet answered sends its ConnectAck again: the
+                            // caller takes nothing else as the answer to its request.
+                            let kind = if aborting || s.closing.is_some() && s.disc_tries > 0 {
+                                Kind::Disc
+                            } else if now < s.ack_until {
+                                Kind::ConnectAck
+                            } else {
+                                Kind::Data
+                            };
+                            // Through digipeaters, both ends may retry while a repeat is
+                            // on the air; a wider spread keeps them from colliding again.
+                            // On any route, a busy channel is most likely the peer's burst
+                            // (its retry, or coming through a digipeater), so the retry
+                            // gives way to it and answers it instead. Without that, two ends
+                            // that retry together collide on every retry: their waits
+                            // differ by less than a burst.
+                            let hops = s.route.hops();
+                            let at = now + backoff * Self::retry_spread(hops);
+                            s.phase = Phase::Respond { at, kind, initiated: true };
+                        } else {
+                            s.phase = Phase::Idle;
+                        }
+                        return None;
+                    }
+                    Phase::Respond { at, .. } if now < at => return None,
+                    Phase::Respond { .. } => {}
+                    Phase::Idle => {
+                        if busy {
+                            return None;
+                        }
+                        let ready_to_close =
+                            s.closing.is_some_and(|t| now >= t + cfg.disconnect_grace_s) && s.tx_buf.is_empty();
+                        if ready_to_close {
+                            s.phase = Phase::Respond { at: now, kind: Kind::Disc, initiated: true };
+                        } else if s.has_data() || s.keepalive_due(now, keepalive) {
+                            // Start a burst on a quiet channel, after a short random wait.
+                            s.phase =
+                                Phase::Respond { at: now + 0.05 + backoff * 0.5, kind: Kind::Data, initiated: true };
+                        }
+                        return None;
+                    }
+                }
+                let Phase::Respond { kind, initiated, .. } = s.phase else { return None };
+                // Aborted: the only burst left is the Disc, or a DiscAck if the peer sent
+                // its own Disc.
+                let kind = if aborting && kind != Kind::DiscAck { Kind::Disc } else { kind };
+                // Every Disc counts, the ones in an answer slot too: after the last one,
+                // the abort ends instead.
+                if aborting && kind == Kind::Disc && s.disc_tries >= MAX_DISC_TRIES {
+                    self.close(now);
+                    return None;
+                }
+                if busy && initiated {
+                    // Someone else started talking; go back to listening.
+                    s.phase = Phase::Idle;
+                    return None;
+                }
+                let retry = s.retries;
+                let (burst, info) = s.build(kind, &self.modem, now, keepalive);
+                s.last_tx_s = self.modem.burst_seconds(burst.header.level, burst.payload.len()) as f64;
+                let needs_reply = matches!(kind, Kind::Disc)
+                    || burst.header.ncw > 0 && kind == Kind::Data
+                    || burst.header.flags & FLAG_POLL != 0;
+                if kind == Kind::Disc {
+                    s.disc_tries += 1;
+                }
+                s.answered = true;
+                s.phase = Phase::Sending { kind, retry: needs_reply, initiated };
+                self.stats.bursts_sent += 1;
+                self.stats.payload_bytes_sent += info.bytes as u64;
+                self.stats.bytes_resent += info.resent_bytes as u64;
+                self.last_tx = TxInfo { retry, ..info };
+                Some(burst)
+            }
+        }
+    }
+
+    /// Called when the burst returned by `poll` has finished transmitting.
+    pub(crate) fn tx_done(&mut self, now: f64) {
+        self.held_since = None;
+        let timeout = self.cfg.response_timeout_s;
+        let connect_s = self.connect_s();
+        // Draw the retry jitter only while connecting, as before digipeating, so direct
+        // sessions keep their random sequence.
+        let jitter = if matches!(self.state, State::Connecting { .. }) { self.rand_s(CONNECT_JITTER_S) } else { 0.0 };
+        let (wait, echo) = match &self.state {
+            State::Connecting { digis, .. } => (self.connect_wait_s(digis.len() as u8), 0.0),
+            State::Connected(s) | State::Aborting(s) => {
+                // Time for every digipeater to repeat our ConnectAck.
+                let hops = s.route.hops() as f64;
+                let echo = hops * (connect_s + self.cfg.turnaround_s + self.cfg.hop_margin_s);
+                // A burst we started ourselves, or a retry, may have met one of the peer's.
+                // Not a Disc: the digipeaters forget a session soon after its DiscAck, so
+                // a Disc resent much later would no longer be repeated. A Disc and the
+                // peer's burst can still meet, but the Disc is tried only 4 times.
+                let started = matches!(s.phase, Phase::Sending { retry: true, initiated: true, kind }
+                    if kind != Kind::Disc);
+                let wait = if started {
+                    self.retry_wait(s.route.hops(), s.route.caller, s.last_tx_s)
+                } else {
+                    self.response_wait(s.route.hops(), s.last_tx_s)
+                };
+                (wait, echo)
+            }
+            State::Idle => (timeout, 0.0),
+        };
+        match &mut self.state {
+            State::Connecting { next_tx, sending, .. } => {
+                *sending = false;
+                *next_tx = now + wait + jitter;
+            }
+            State::Connected(s) | State::Aborting(s) => {
+                if let Phase::Sending { kind, retry, .. } = s.phase {
+                    match kind {
+                        Kind::DiscAck => {
+                            self.close(now);
+                        }
+                        Kind::ConnectAck => {
+                            // We may speak first. Through digipeaters, only once they have
+                            // repeated the ConnectAck: our burst would collide with a repeat.
+                            s.phase = if echo > 0.0 {
+                                Phase::Wait { deadline: now + echo, retry: false }
+                            } else {
+                                Phase::Idle
+                            };
+                        }
+                        _ => s.phase = Phase::Wait { deadline: now + wait, retry },
+                    }
+                }
+            }
+            State::Idle => {}
+        }
+    }
+}

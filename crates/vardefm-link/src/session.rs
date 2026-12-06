@@ -1,0 +1,112 @@
+//! One session: when its keepalive is due, what is still to send, and building a burst
+//! from it.
+
+use super::wire::calls_payload;
+use super::{Session, TxInfo, OFFSET_MOD, SEGMENT_HEADER};
+use vardefm_modem::{Burst, Header, Kind, Modem, FLAG_POLL};
+
+impl Session {
+    /// True once the peer has been quiet long enough for a keepalive (half as long
+    /// again on the called side).
+    pub(crate) fn keepalive_due(&self, now: f64, keepalive: f64) -> bool {
+        now - self.last_heard > keepalive * if self.route.caller { 1.0 } else { 1.5 }
+    }
+
+    /// True if there are bytes the peer has not received.
+    pub(crate) fn has_data(&self) -> bool {
+        let covered: u64 = self.delivered.iter().map(|(a, b)| b - a.max(&self.tx_base)).sum();
+        (self.tx_buf.len() as u64) > covered
+    }
+
+    /// Byte ranges to send, in order, skipping ranges the peer already has.
+    fn pending_ranges(&self) -> Vec<(u64, u64)> {
+        let mut out = Vec::new();
+        let mut pos = self.tx_base;
+        let end = self.tx_base + self.tx_buf.len() as u64;
+        let mut d = self.delivered.clone();
+        d.sort_unstable();
+        for (a, b) in d {
+            if a > pos {
+                out.push((pos, a.min(end)));
+            }
+            pos = pos.max(b);
+        }
+        if pos < end {
+            out.push((pos, end));
+        }
+        out
+    }
+
+    pub(crate) fn build(&mut self, kind: Kind, modem: &Modem, now: f64, keepalive: f64) -> (Burst, TxInfo) {
+        self.burst_id = (self.burst_id + 1) % 8;
+        let level = if kind == Kind::ConnectAck { 0 } else { self.peer_level };
+        let mut payload = Vec::new();
+        if kind == Kind::ConnectAck {
+            payload.push(calls_payload(&self.remote, &self.local, &self.route.digis));
+        }
+        let mut info = TxInfo { kind, level, ..TxInfo::default() };
+        self.in_flight.clear();
+        if kind == Kind::Data {
+            let cw_bytes = Modem::payload_bytes(level);
+            let cap = cw_bytes - SEGMENT_HEADER;
+            let max = modem.max_ncw(level);
+            'outer: for (a, b) in self.pending_ranges() {
+                let mut pos = a;
+                while pos < b {
+                    if payload.len() >= max {
+                        break 'outer;
+                    }
+                    let len = ((b - pos) as usize).min(cap);
+                    let off = (pos % OFFSET_MOD) as u32;
+                    let mut cw = Vec::with_capacity(cw_bytes);
+                    cw.extend_from_slice(&off.to_be_bytes()[1..]);
+                    cw.push(len as u8);
+                    let i = (pos - self.tx_base) as usize;
+                    cw.extend(self.tx_buf.range(i..i + len));
+                    cw.resize(cw_bytes, 0);
+                    payload.push(cw);
+                    self.in_flight.push((pos, pos + len as u64));
+                    info.bytes += len;
+                    info.resent_bytes += (self.sent_high.min(pos + len as u64)).saturating_sub(pos) as usize;
+                    self.sent_high = self.sent_high.max(pos + len as u64);
+                    pos += len as u64;
+                }
+            }
+        }
+        info.ncw = payload.len();
+        let poll = kind == Kind::Data && payload.is_empty() && now - self.last_heard > keepalive;
+        let header = Header {
+            kind,
+            session: self.id,
+            level: if payload.is_empty() { 0 } else { level },
+            ncw: payload.len() as u8,
+            req_level: self.req_level,
+            burst_id: self.burst_id,
+            ack_burst: self.ack_burst,
+            ack_offset: (self.rx_next % OFFSET_MOD) as u32,
+            bitmap: self.ack_bitmap,
+            flags: (if poll { FLAG_POLL } else { 0 }) | self.route.out_flags(),
+        };
+        (Burst { header, payload }, info)
+    }
+}
+
+/// Sort and merge overlapping or touching ranges.
+pub(crate) fn merge(mut r: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
+    r.sort_unstable();
+    let mut out: Vec<(u64, u64)> = Vec::with_capacity(r.len());
+    for (a, b) in r {
+        match out.last_mut() {
+            Some(last) if a <= last.1 => last.1 = last.1.max(b),
+            _ => out.push((a, b)),
+        }
+    }
+    out
+}
+
+/// Expand a 24-bit wrapped offset to the 64-bit value closest to `near`.
+pub(crate) fn expand(off: u32, near: u64) -> u64 {
+    let base = near - near % OFFSET_MOD;
+    let cands = [base.wrapping_sub(OFFSET_MOD), base, base + OFFSET_MOD];
+    cands.into_iter().map(|c| c.wrapping_add(off as u64)).min_by_key(|&c| c.abs_diff(near)).unwrap()
+}

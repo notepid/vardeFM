@@ -79,7 +79,8 @@ impl Node {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{calls_payload, LinkConfig};
+    use crate::wire::calls_payload;
+    use crate::LinkConfig;
     use std::sync::Arc;
     use vardefm_modem::{Header, Kind, Modem, OfdmParams};
 

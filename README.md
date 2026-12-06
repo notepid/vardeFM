@@ -142,7 +142,7 @@ Useful options: `--txdelay` (leader length; it must exceed the radio's key-up ti
 - `crates/vardefm-cli/tests/audio.rs`: generates modem audio and decodes it: direct
   loopback, level and polarity changes, WAV round trips, false alarms, noisy simulated
   links, clock offset, key-up time, many frames in one recording.
-- `crates/vardefm-link/src/tests.rs`: the ARQ link over a fake lossy channel.
+- `crates/vardefm-link/src/tests/`: the ARQ link over a fake lossy channel.
 - `crates/vardefm-tnc/src/radio/tests.rs`: the real-radio engine with fake sound cards
   and PTT. It checks that audio only plays while keyed, the PTT tail, and the watchdog.
 - `crates/vardefm-ffi/tests/session.rs`: the C ABI: a session between two modems, and
