@@ -447,11 +447,14 @@ impl Net {
     }
 
     /// Data from station `at`'s host. `Link::send_data` returns nothing, so whether the
-    /// link takes the data is read from its state first.
+    /// link took the data is read from what it did: it marks a BUFFER report due for
+    /// every write it takes, an empty one too. A report already due is put back after.
     fn write(&mut self, at: usize, bytes: &[u8]) {
         self.host_input(at, HostInput::Data(bytes.to_vec()), |link, _| {
-            let accepted = matches!(&link.state, State::Connected(s) if s.disc_tries == 0);
+            let due = std::mem::take(&mut link.force_buffer);
             link.send_data(bytes);
+            let accepted = link.force_buffer;
+            link.force_buffer |= due;
             ((), accepted)
         });
     }

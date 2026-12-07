@@ -51,8 +51,9 @@ fn abort_after_the_peers_burst(digis: &[&str], seed: u32) {
     net.abort(A);
     // In order: the host hears at once, and the Disc goes out as A's answer, in its slot.
     net.expect(1.0, |e| matches!(e, Event::HostIn { at: A, input: HostInput::Abort, .. }));
-    let told = net.expect_next(1.0, host(A, LinkEvent::Disconnected));
-    assert!(told.t() <= t0 + DT + 1e-9, "via {digis:?}: A's host told {:.2} s after the ABORT", told.t() - t0);
+    // Host events are logged right after the call that caused them, so DISCONNECTED as
+    // the very next event is the check that A's host was told by the ABORT itself.
+    net.expect_next(1.0, host(A, LinkEvent::Disconnected));
     let disc = net.expect_next(1.0, keyed(A, Kind::Disc));
     assert!(matches!(disc, Event::Keyed { initiated: false, .. }), "via {digis:?}: the Disc was not A's answer");
     assert!(
