@@ -39,36 +39,30 @@ fn overlaps(a: (f64, f64), b: (f64, f64)) -> bool {
 fn abort_after_the_peers_burst(digis: &[&str], seed: u32) {
     let mut net = quiet_session(seed, digis);
     let b = net.b();
-    net.nodes[b].node.link.send_data(&data(100, seed));
-    let owes_answer = |n: &Net| {
-        matches!(&n.nodes[A].node.link.state,
-            State::Connected(s) if matches!(s.phase, Phase::Respond { initiated: false, .. }))
-    };
-    net.run_until(120.0, owes_answer);
-    let State::Connected(s) = &net.nodes[A].node.link.state else { unreachable!() };
-    let Phase::Respond { at: slot, .. } = s.phase else { unreachable!() };
-    let t0 = net.now;
-    net.nodes[A].node.link.abort(t0);
-    net.step();
-    assert_eq!(disconnects(&net, A), 1, "via {digis:?}: A's host not told at once");
-    let t = net.run_until(30.0, |n| n.has(b, &LinkEvent::Disconnected));
-    let discs = sent_by(&net, A, Kind::Disc, t0);
-    assert!(!discs.is_empty(), "via {digis:?}: no Disc");
-    assert!(
-        (discs[0].0 - slot).abs() <= 2.0 * DT,
-        "via {digis:?}: Disc at {:.2}, A's answer slot at {slot:.2} (ABORT at {t0:.2})",
-        discs[0].0
-    );
-    assert_eq!(discs.len(), 1, "via {digis:?}: A's Discs {discs:?}, but B answered the first");
-    assert!(t < 10.0, "via {digis:?}: B took {t:.1} s to close");
+    net.write(b, &data(100, seed));
+    // B's data reaches A (through the digipeaters' repeats). A now owes an answer.
+    net.expect(120.0, heard(A, Kind::Data));
+    let owes_answer = matches!(&net.nodes[A].node.link.state,
+        State::Connected(s) if matches!(s.phase, Phase::Respond { initiated: false, .. }));
+    assert!(owes_answer, "via {digis:?}: A does not owe B an answer");
+    net.abort(A);
+    // In order: the host hears at once, and the Disc goes out as A's answer, in its slot.
+    net.expect(1.0, |e| matches!(e, Event::HostIn { at: A, input: HostInput::Abort, .. }));
+    net.expect_next(1.0, host(A, LinkEvent::Disconnected));
+    let disc = net.expect_next(1.0, keyed(A, Kind::Disc));
+    assert!(matches!(disc, Event::Keyed { initiated: false, .. }), "via {digis:?}: the Disc was not A's answer");
+    net.expect(10.0, host(b, LinkEvent::Disconnected));
+    let discs = net.log.iter().filter(|e| keyed(A, Kind::Disc)(e)).count();
+    assert_eq!(discs, 1, "via {digis:?}: A sent {discs} Discs, but B answered the first");
     // Settle, then a second ABORT and a DISCONNECT: no second DISCONNECTED, nothing sent.
     let settled = net.now + 30.0;
     net.run_until(60.0, |n| n.now >= settled);
     let t1 = net.now;
-    net.nodes[A].node.link.abort(t1);
-    net.nodes[A].node.link.disconnect(t1);
+    net.abort(A);
+    net.disconnect(A);
     net.run_until(30.0, |n| n.now >= t1 + 20.0);
-    assert!(!net.sent.iter().any(|s| s.0 == A && s.1 >= t1), "via {digis:?}: A sent after a second ABORT");
+    let sent = net.log.iter().any(|e| matches!(e, Event::Keyed { from: A, t, .. } if *t >= t1));
+    assert!(!sent, "via {digis:?}: A sent after a second ABORT");
     assert_eq!(disconnects(&net, A), 1, "via {digis:?}: A's host told DISCONNECTED twice");
     assert_eq!(disconnects(&net, b), 1, "via {digis:?}");
     assert!(!net.nodes[A].node.link.is_connected() && !net.nodes[b].node.link.is_connected());

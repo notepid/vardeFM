@@ -13,6 +13,7 @@ mod abort_refused;
 mod busy;
 mod connect;
 mod direct;
+mod events;
 mod routed;
 mod timing;
 
@@ -51,9 +52,97 @@ struct Net {
     lose_next: Option<(usize, usize)>,
     /// The header of each burst in `sent`: (from, start, header).
     sent_headers: Vec<(usize, f64, Header)>,
+    /// Everything that happened on the air and at the hosts, in time order.
+    log: Vec<Event>,
+    /// Events before this index have been handed out by `next_event` and its kin, or
+    /// were passed by stepping the clock by other means.
+    cursor: usize,
 }
 
 const A: usize = 0;
+
+/// What the event log records. Within one 10 ms step the order is fixed: transmissions
+/// ending, deliveries, transmissions starting, host events; by station index within
+/// each. An `AbortEnded` follows the call during which the abort ended.
+#[derive(Clone, Debug)]
+enum Event {
+    /// A station keyed up. `repeat`: a digipeater repeat. `initiated`: the link started
+    /// the burst itself, as opposed to answering the peer. `busy`: what `Net` passed to
+    /// `Node::poll`. `info`: the link's `TxInfo`, `None` for a repeat.
+    Keyed {
+        t: f64,
+        from: usize,
+        header: Header,
+        repeat: bool,
+        initiated: bool,
+        busy: bool,
+        info: Option<TxInfo>,
+        end: f64,
+    },
+    /// A station occupies the channel with nothing that decodes (`net.carrier`). `t` is
+    /// when it starts, which may be before the moment it was logged.
+    Carrier { t: f64, from: usize, end: f64 },
+    /// Its burst ended.
+    Unkeyed { t: f64, from: usize },
+    /// A burst was handed to a station's `Node::on_burst`. `injected`: by `net.inject`,
+    /// not from the air; `from` is then the station the test names as its sender.
+    Heard { t: f64, to: usize, from: usize, header: Header, codewords_ok: usize, injected: bool },
+    /// A burst on its way to a station did not get there.
+    Lost { t: f64, to: usize, from: usize, header: Header, why: Lost },
+    /// The link told its host something. `session`: on `Connected`, the session id.
+    Host { t: f64, at: usize, event: LinkEvent, session: Option<u8> },
+    /// The test, as host, told the link something, and whether the link took it.
+    HostIn { t: f64, at: usize, input: HostInput, accepted: bool },
+    /// An aborted session's Disc exchange is over (the link left `State::Aborting`).
+    AbortEnded { t: f64, at: usize },
+}
+
+/// Why a burst did not get to a station, in the order the checks run.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Lost {
+    Scripted,
+    Off,
+    Collision,
+    Random,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum HostInput {
+    Connect { target: String, via: Vec<String> },
+    Data(Vec<u8>),
+    Disconnect,
+    Abort,
+}
+
+impl Event {
+    fn t(&self) -> f64 {
+        match *self {
+            Event::Keyed { t, .. }
+            | Event::Carrier { t, .. }
+            | Event::Unkeyed { t, .. }
+            | Event::Heard { t, .. }
+            | Event::Lost { t, .. }
+            | Event::Host { t, .. }
+            | Event::HostIn { t, .. }
+            | Event::AbortEnded { t, .. } => t,
+        }
+    }
+}
+
+/// A station keyed up a burst of `kind` (its own or a repeat).
+fn keyed(from: usize, kind: Kind) -> impl Fn(&Event) -> bool {
+    move |e| matches!(e, Event::Keyed { from: f, header, .. } if *f == from && header.kind == kind)
+}
+
+/// A burst of `kind` was handed to station `to`.
+fn heard(to: usize, kind: Kind) -> impl Fn(&Event) -> bool {
+    move |e| matches!(e, Event::Heard { to: t, header, .. } if *t == to && header.kind == kind)
+}
+
+/// Station `at`'s link told its host `event`.
+fn host(at: usize, event: LinkEvent) -> impl Fn(&Event) -> bool {
+    move |e| matches!(e, Event::Host { at: a, event: ev, .. } if *a == at && *ev == event)
+}
 
 impl Net {
     /// Two stations that hear each other: A (LA1AAA) and B (LA2BBB-1, listening).
@@ -105,6 +194,8 @@ impl Net {
             sent: Vec::new(),
             lose_next: None,
             sent_headers: Vec::new(),
+            log: Vec::new(),
+            cursor: 0,
         }
     }
 
@@ -131,15 +222,55 @@ impl Net {
         std::env::var("LINK_TRACE").is_ok()
     }
 
+    /// Advance the clock one step. Events of the steps passed this way are not handed
+    /// out by `next_event` and its kin.
     fn step(&mut self) {
+        self.tick();
+        self.cursor = self.log.len();
+    }
+
+    fn aborting(&self, i: usize) -> bool {
+        matches!(self.nodes[i].node.link.state, State::Aborting(_))
+    }
+
+    /// Logs `AbortEnded` if station `i` was aborting before a call and is not now.
+    fn abort_check(&mut self, i: usize, was: bool) {
+        if was && !self.aborting(i) {
+            self.log.push(Event::AbortEnded { t: self.now, at: i });
+        }
+    }
+
+    /// Whether station `i` started the burst it just keyed up itself: from the burst
+    /// first, then from its link's state after `poll`.
+    fn initiated(&self, i: usize, header: &Header, repeat: bool) -> bool {
+        if repeat {
+            return false;
+        }
+        if header.kind == Kind::ConnectReq {
+            return true;
+        }
+        match &self.nodes[i].node.link.state {
+            // A burst from `oneshot` or `parting`.
+            State::Idle | State::Connecting { .. } => header.kind != Kind::DiscAck,
+            State::Connected(s) | State::Aborting(s) => match s.phase {
+                Phase::Sending { initiated, .. } => initiated,
+                _ => header.kind != Kind::DiscAck,
+            },
+        }
+    }
+
+    fn tick(&mut self) {
         self.now += DT;
         let now = self.now;
         // Finish transmissions.
         for i in 0..self.nodes.len() {
             if self.nodes[i].tx.as_ref().is_some_and(|t| now >= t.1) {
                 let (start, end, ..) = self.nodes[i].tx.take().unwrap();
+                let was = self.aborting(i);
                 self.nodes[i].node.tx_done(now);
                 self.airtime += end - start;
+                self.log.push(Event::Unkeyed { t: now, from: i });
+                self.abort_check(i, was);
             }
         }
         // Deliver.
@@ -153,14 +284,28 @@ impl Net {
             }
         });
         for (_, to, burst, start, end, from) in arrived {
-            let lost = self.lose_next == Some((from, to));
-            if lost {
+            let scripted = self.lose_next == Some((from, to));
+            if scripted {
                 self.lose_next = None;
             }
-            if lost || self.nodes[to].dead || self.collided(to, from, start, end) || self.chance(self.burst_loss) {
+            // In this order, each checked only if the ones before did not decide: the
+            // random draw is made only then, as before the log existed.
+            let why = if scripted {
+                Some(Lost::Scripted)
+            } else if self.nodes[to].dead {
+                Some(Lost::Off)
+            } else if self.collided(to, from, start, end) {
+                Some(Lost::Collision)
+            } else if self.chance(self.burst_loss) {
+                Some(Lost::Random)
+            } else {
+                None
+            };
+            if let Some(why) = why {
                 if self.trace() {
                     eprintln!("{now:7.2} lost burst {}->{}", self.nodes[from].name, self.nodes[to].name);
                 }
+                self.log.push(Event::Lost { t: now, to, from, header: burst.header, why });
                 continue;
             }
             let payload = burst
@@ -169,7 +314,7 @@ impl Net {
                 .map(|cw| if self.chance(self.cw_loss) { None } else { Some(cw.clone()) })
                 .collect();
             let rx = RxBurst { header: burst.header, payload, snr_db: 30.0, end_sample: 0, level: Default::default() };
-            self.nodes[to].node.on_burst(now, &rx);
+            self.hand_over(to, from, &rx, false);
         }
         self.history.retain(|&(_, _, e)| e + 30.0 > now);
         // Poll for new transmissions.
@@ -178,7 +323,10 @@ impl Net {
                 continue;
             }
             let busy = self.busy(i);
-            let Some((b, digi)) = self.nodes[i].node.poll(now, busy) else { continue };
+            let was = self.aborting(i);
+            let polled = self.nodes[i].node.poll(now, busy);
+            self.abort_check(i, was);
+            let Some((b, digi)) = polled else { continue };
             let dur = self.modem.burst_seconds(b.header.level, b.header.ncw as usize) as f64;
             if self.trace() {
                 eprintln!(
@@ -207,15 +355,180 @@ impl Net {
                 self.sent.push((i, now, end, b.header.kind));
                 self.sent_headers.push((i, now, b.header));
             }
+            let initiated = self.initiated(i, &b.header, digi);
+            let info = (!digi).then(|| self.nodes[i].node.link.last_tx().clone());
+            self.log.push(Event::Keyed { t: now, from: i, header: b.header, repeat: digi, initiated, busy, info, end });
             self.nodes[i].tx = Some((now, end, b, digi));
         }
-        for n in &mut self.nodes {
+        for (at, n) in self.nodes.iter_mut().enumerate() {
             for e in n.node.link.take_events() {
                 if let LinkEvent::Data(d) = &e {
                     n.host_rx.extend_from_slice(d);
                 }
+                let session = match (&e, &n.node.link.state) {
+                    (LinkEvent::Connected { .. }, State::Connected(s) | State::Aborting(s)) => Some(s.id),
+                    _ => None,
+                };
+                self.log.push(Event::Host { t: now, at, event: e.clone(), session });
                 n.events.push(e);
             }
+        }
+    }
+
+    /// Hands `rx` to station `to`'s node and logs it as heard from `from`.
+    fn hand_over(&mut self, to: usize, from: usize, rx: &RxBurst, injected: bool) {
+        let was = self.aborting(to);
+        self.nodes[to].node.on_burst(self.now, rx);
+        let codewords_ok = rx.payload.iter().filter(|c| c.is_some()).count();
+        self.log.push(Event::Heard { t: self.now, to, from, header: rx.header, codewords_ok, injected });
+        self.abort_check(to, was);
+    }
+
+    /// Hands a burst straight to station `to`, past the air, as if from `from`.
+    fn inject(&mut self, to: usize, from: usize, rx: &RxBurst) {
+        self.hand_over(to, from, rx, true);
+    }
+
+    /// Station `from` occupies the channel from `start` to `end` with nothing that
+    /// decodes: it counts for busy and for collisions.
+    fn carrier(&mut self, from: usize, start: f64, end: f64) {
+        self.history.push((from, start, end));
+        self.log.push(Event::Carrier { t: start, from, end });
+    }
+
+    /// Runs `f` on station `at`'s link as its host, and logs `input`. `f` returns its
+    /// result and whether the link took the input.
+    fn host_input<R>(&mut self, at: usize, input: HostInput, f: impl FnOnce(&mut Link, f64) -> (R, bool)) -> R {
+        let was = self.aborting(at);
+        let now = self.now;
+        let (r, accepted) = f(&mut self.nodes[at].node.link, now);
+        self.log.push(Event::HostIn { t: now, at, input, accepted });
+        self.abort_check(at, was);
+        r
+    }
+
+    /// CONNECT from station `at`'s host.
+    fn connect(&mut self, at: usize, mycall: &str, target: &str, digis: &[&str]) -> Result<(), ()> {
+        let input = HostInput::Connect { target: target.into(), via: via(digis) };
+        self.host_input(at, input, |link, now| {
+            let r = link.connect(now, mycall, target, &via(digis));
+            (r, r.is_ok())
+        })
+    }
+
+    /// Data from station `at`'s host. `Link::send_data` returns nothing, so whether the
+    /// link takes the data is read from its state first.
+    fn write(&mut self, at: usize, bytes: &[u8]) {
+        self.host_input(at, HostInput::Data(bytes.to_vec()), |link, _| {
+            let accepted = matches!(&link.state, State::Connected(s) if s.disc_tries == 0);
+            link.send_data(bytes);
+            ((), accepted)
+        });
+    }
+
+    /// DISCONNECT from station `at`'s host.
+    fn disconnect(&mut self, at: usize) {
+        self.host_input(at, HostInput::Disconnect, |link, now| (link.disconnect(now), true));
+    }
+
+    /// ABORT from station `at`'s host.
+    fn abort(&mut self, at: usize) {
+        self.host_input(at, HostInput::Abort, |link, now| (link.abort(now), true));
+    }
+
+    /// The next event not yet handed out, stepping the clock while there is none.
+    /// Panics after `limit` seconds without one.
+    fn next_event(&mut self, limit: f64) -> Event {
+        let start = self.now;
+        while self.cursor == self.log.len() {
+            assert!(self.now - start < limit, "no event within {limit} s, at t={:.2}", self.now);
+            self.tick();
+        }
+        self.cursor += 1;
+        self.log[self.cursor - 1].clone()
+    }
+
+    /// The next event, which must satisfy `pred`.
+    fn expect_next(&mut self, limit: f64, pred: impl Fn(&Event) -> bool) -> Event {
+        let e = self.next_event(limit);
+        if !pred(&e) {
+            let from = self.cursor.saturating_sub(9);
+            panic!("unexpected event:\n{}", self.describe(from..self.cursor));
+        }
+        e
+    }
+
+    /// The first event from here on that satisfies `pred`, within `limit` seconds. The
+    /// events passed on the way stay in the log, and are printed if none comes.
+    fn expect(&mut self, limit: f64, pred: impl Fn(&Event) -> bool) -> Event {
+        let (start, from) = (self.now, self.cursor);
+        loop {
+            if self.cursor < self.log.len() {
+                self.cursor += 1;
+                if pred(&self.log[self.cursor - 1]) {
+                    return self.log[self.cursor - 1].clone();
+                }
+            } else if self.now - start >= limit {
+                let from = from.max(self.log.len().saturating_sub(40));
+                panic!("no such event within {limit} s, at t={:.2}; since then:\n{}", self.now, self.describe(from..));
+            } else {
+                self.tick();
+            }
+        }
+    }
+
+    /// The events in `range`, one per line, with station names.
+    fn describe(&self, range: impl std::slice::SliceIndex<[Event], Output = [Event]>) -> String {
+        let name = |i: usize| self.nodes[i].name.as_str();
+        let burst = |h: &Header| format!("{:?} s={} ncw={} lvl={} hop={}", h.kind, h.session, h.ncw, h.level, h.hop());
+        let line = |e: &Event| -> String {
+            let what = match e {
+                Event::Keyed { from, header, repeat, initiated, busy, info, end, .. } => format!(
+                    "{} keyed {} until {end:.2}{}{}{}{}",
+                    name(*from),
+                    burst(header),
+                    if *repeat { " repeat" } else { "" },
+                    if *initiated { " initiated" } else { "" },
+                    if *busy { " busy" } else { "" },
+                    info.as_ref().map_or(String::new(), |i| format!(" retry={}", i.retry))
+                ),
+                Event::Carrier { from, end, .. } => format!("{} carrier until {end:.2}", name(*from)),
+                Event::Unkeyed { from, .. } => format!("{} unkeyed", name(*from)),
+                Event::Heard { to, from, header, codewords_ok, injected, .. } => format!(
+                    "{} heard {} from {} ({codewords_ok} ok){}",
+                    name(*to),
+                    burst(header),
+                    name(*from),
+                    if *injected { " injected" } else { "" }
+                ),
+                Event::Lost { to, from, header, why, .. } => {
+                    format!("{} lost {} from {}: {why:?}", name(*to), burst(header), name(*from))
+                }
+                Event::Host { at, event, session, .. } => match event {
+                    LinkEvent::Data(d) => format!("{} host <- Data({} bytes)", name(*at), d.len()),
+                    _ => format!(
+                        "{} host <- {event:?}{}",
+                        name(*at),
+                        session.map_or(String::new(), |s| format!(" s={s}"))
+                    ),
+                },
+                Event::HostIn { at, input, accepted, .. } => {
+                    let input = match input {
+                        HostInput::Data(d) => format!("Data({} bytes)", d.len()),
+                        HostInput::Connect { target, via } => format!("Connect {target} via {via:?}"),
+                        other => format!("{other:?}"),
+                    };
+                    format!("{} host -> {input}{}", name(*at), if *accepted { "" } else { " (refused)" })
+                }
+                Event::AbortEnded { at, .. } => format!("{} abort ended", name(*at)),
+            };
+            format!("{:8.2} {what}", e.t())
+        };
+        let lines: Vec<String> = self.log[range].iter().map(line).collect();
+        if lines.is_empty() {
+            "(no events)".into()
+        } else {
+            lines.join("\n")
         }
     }
 
@@ -226,6 +539,7 @@ impl Net {
             assert!(self.now - start < limit, "timed out after {limit} s at t={:.1}", self.now);
             self.step();
         }
+        self.cursor = self.log.len();
         self.now - start
     }
 
