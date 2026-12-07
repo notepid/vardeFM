@@ -60,7 +60,8 @@ fn abort_after_the_peers_burst(digis: &[&str], seed: u32) {
         "via {digis:?}: Disc at {:.2}, A's answer slot at {slot:.2} (ABORT at {t0:.2})",
         disc.t()
     );
-    net.expect(10.0, host(b, LinkEvent::Disconnected));
+    let closed = net.expect(10.0, host(b, LinkEvent::Disconnected));
+    assert!(closed.t() - t0 < 10.0, "via {digis:?}: B took {:.1} s to close", closed.t() - t0);
     let discs = net.log.iter().filter(|e| keyed(A, Kind::Disc)(e)).count();
     assert_eq!(discs, 1, "via {digis:?}: A sent {discs} Discs, but B answered the first");
     // Settle, then a second ABORT and a DISCONNECT: no second DISCONNECTED, nothing sent.

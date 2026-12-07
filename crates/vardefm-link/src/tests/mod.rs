@@ -3,7 +3,7 @@
 //! and can lose whole bursts or single codewords. Stations may hear only some of
 //! the others, and may run a digipeater.
 
-use super::wire::{calls_payload, parse_calls_payload};
+use super::wire::{calls_payload, has_void, parse_calls_payload, without_voids};
 use super::*;
 use vardefm_modem::{OfdmParams, RxBurst, FLAG_POLL, MAX_DIGIS};
 
@@ -62,8 +62,11 @@ struct Net {
 const A: usize = 0;
 
 /// What the event log records. Within one 10 ms step the order is fixed: transmissions
-/// ending, deliveries, transmissions starting, host events; by station index within
-/// each. An `AbortEnded` follows the call during which the abort ended.
+/// ending, by station index; deliveries, in the order the bursts arrive (the random
+/// draws follow that order, so it stays); transmissions starting, by station index;
+/// then the BUFFER reports. Each call `Net` makes on a station (or the test makes
+/// through `Net`) is followed at once by an `AbortEnded` if the abort ended in it, then
+/// by the host events the call produced.
 #[derive(Clone, Debug)]
 enum Event {
     /// A station keyed up. `repeat`: a digipeater repeat. `initiated`: the link started
@@ -84,8 +87,10 @@ enum Event {
     Carrier { t: f64, from: usize, start: f64, end: f64 },
     /// Its burst ended.
     Unkeyed { t: f64, from: usize },
-    /// A burst was handed to a station's `Node::on_burst`. `injected`: by `net.inject`,
-    /// not from the air; `from` is then the station the test names as its sender.
+    /// A burst was handed to a station's `Node::on_burst`. `codewords_ok`: those the link
+    /// can use (a digipeater's void codewords count as failed, as the link counts them).
+    /// `injected`: by `net.inject`, not from the air; `from` is then the station the
+    /// test names as its sender.
     Heard { t: f64, to: usize, from: usize, header: Header, codewords_ok: usize, injected: bool },
     /// A burst on its way to a station did not get there.
     Lost { t: f64, to: usize, from: usize, header: Header, why: Lost },
@@ -233,10 +238,30 @@ impl Net {
         matches!(self.nodes[i].node.link.state, State::Aborting(_))
     }
 
-    /// Logs `AbortEnded` if station `i` was aborting before a call and is not now.
-    fn abort_check(&mut self, i: usize, was: bool) {
+    /// After a call on station `i`'s node: logs `AbortEnded` if it was aborting before
+    /// the call (`was`) and is not now, then the host events the call produced, so that
+    /// they are in order and `Host.session` is read from the state they left.
+    fn after_call(&mut self, i: usize, was: bool) {
         if was && !self.aborting(i) {
             self.log.push(Event::AbortEnded { t: self.now, at: i });
+        }
+        let events = std::mem::take(&mut self.nodes[i].node.link.events);
+        self.log_host(i, events);
+    }
+
+    /// Hands host events to station `at`'s host and logs them.
+    fn log_host(&mut self, at: usize, events: Vec<LinkEvent>) {
+        let n = &mut self.nodes[at];
+        for e in events {
+            if let LinkEvent::Data(d) = &e {
+                n.host_rx.extend_from_slice(d);
+            }
+            let session = match (&e, &n.node.link.state) {
+                (LinkEvent::Connected { .. }, State::Connected(s) | State::Aborting(s)) => Some(s.id),
+                _ => None,
+            };
+            self.log.push(Event::Host { t: self.now, at, event: e.clone(), session });
+            n.events.push(e);
         }
     }
 
@@ -276,7 +301,7 @@ impl Net {
                 self.nodes[i].node.tx_done(now);
                 self.airtime += end - start;
                 self.log.push(Event::Unkeyed { t: now, from: i });
-                self.abort_check(i, was);
+                self.after_call(i, was);
             }
         }
         // Deliver.
@@ -331,8 +356,10 @@ impl Net {
             let busy = self.busy(i);
             let was = self.aborting(i);
             let polled = self.nodes[i].node.poll(now, busy);
-            self.abort_check(i, was);
-            let Some((b, digi)) = polled else { continue };
+            let Some((b, digi)) = polled else {
+                self.after_call(i, was);
+                continue;
+            };
             let dur = self.modem.burst_seconds(b.header.level, b.header.ncw as usize) as f64;
             if self.trace() {
                 eprintln!(
@@ -365,19 +392,12 @@ impl Net {
             let info = (!digi).then(|| self.nodes[i].node.link.last_tx().clone());
             self.log.push(Event::Keyed { t: now, from: i, header: b.header, repeat: digi, initiated, busy, info, end });
             self.nodes[i].tx = Some((now, end, b, digi));
+            self.after_call(i, was);
         }
-        for (at, n) in self.nodes.iter_mut().enumerate() {
-            for e in n.node.link.take_events() {
-                if let LinkEvent::Data(d) = &e {
-                    n.host_rx.extend_from_slice(d);
-                }
-                let session = match (&e, &n.node.link.state) {
-                    (LinkEvent::Connected { .. }, State::Connected(s) | State::Aborting(s)) => Some(s.id),
-                    _ => None,
-                };
-                self.log.push(Event::Host { t: now, at, event: e.clone(), session });
-                n.events.push(e);
-            }
+        // What is left: the BUFFER reports, which `take_events` makes.
+        for at in 0..self.nodes.len() {
+            let events = self.nodes[at].node.link.take_events();
+            self.log_host(at, events);
         }
     }
 
@@ -385,9 +405,10 @@ impl Net {
     fn hand_over(&mut self, to: usize, from: usize, rx: &RxBurst, injected: bool) {
         let was = self.aborting(to);
         self.nodes[to].node.on_burst(self.now, rx);
-        let codewords_ok = rx.payload.iter().filter(|c| c.is_some()).count();
+        let usable = if has_void(rx) { without_voids(rx).payload } else { rx.payload.clone() };
+        let codewords_ok = usable.iter().filter(|c| c.is_some()).count();
         self.log.push(Event::Heard { t: self.now, to, from, header: rx.header, codewords_ok, injected });
-        self.abort_check(to, was);
+        self.after_call(to, was);
     }
 
     /// Hands a burst straight to station `to`, past the air, as if from `from`.
@@ -409,7 +430,7 @@ impl Net {
         let now = self.now;
         let (r, accepted) = f(&mut self.nodes[at].node.link, now);
         self.log.push(Event::HostIn { t: now, at, input, accepted });
-        self.abort_check(at, was);
+        self.after_call(at, was);
         r
     }
 
