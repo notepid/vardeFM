@@ -121,8 +121,9 @@ fn injected_bursts_and_carriers_are_logged() {
 
     let (start, end) = (net.now + 5.0, net.now + 6.0);
     net.carrier(A, start, end);
-    let e = net.expect(5.0, |e| matches!(e, Event::Carrier { .. }));
-    assert!(matches!(e, Event::Carrier { t, from: A, end: e, .. } if t == start && e == end));
+    let now = net.now;
+    let e = net.expect(1.0, |e| matches!(e, Event::Carrier { .. }));
+    assert!(matches!(e, Event::Carrier { t, from: A, start: s, end: e } if t == now && s == start && e == end));
 }
 
 /// Stepping the clock by other means than `next_event` and its kin passes the events
@@ -203,7 +204,9 @@ fn a_lost_burst_is_logged_with_the_first_reason_that_applies() {
             net.carrier(b, net.now, net.now + 0.5);
         }
         assert_eq!(why(&mut net), want, "seed {seed}");
-        assert_eq!(net.lose_next, None, "seed {seed}: a scripted loss is used once");
+        if scripted {
+            assert_eq!(net.lose_next, None, "seed {seed}: a scripted loss is used once");
+        }
     }
 }
 
@@ -241,7 +244,7 @@ fn retries_are_numbered_in_the_log() {
     assert_eq!(retries(&net, A, Kind::Data), (0..=cfg.max_retries).collect::<Vec<_>>());
 }
 
-/// An unanswered abort ends once its Discs are used up. The link's `poll` ends it, and
+/// An unanswered abort ends once its Discs are used up: after the last of them, and
 /// the host hears nothing more.
 #[test]
 fn abort_ended_is_logged_when_the_discs_are_used_up() {
@@ -253,6 +256,9 @@ fn abort_ended_is_logged_when_the_discs_are_used_up() {
     net.expect(60.0, |e| matches!(e, Event::AbortEnded { at: A, .. }));
     let discs = net.log[from..].iter().filter(|e| keyed(A, Kind::Disc)(e)).count();
     assert_eq!(discs, MAX_DISC_TRIES as usize);
+    let last_disc = net.log[from..].iter().rposition(|e| keyed(A, Kind::Disc)(e)).unwrap();
+    let ended = net.log[from..].iter().position(|e| matches!(e, Event::AbortEnded { .. })).unwrap();
+    assert!(last_disc < ended, "the abort ended before its last Disc");
     assert!(net.nodes[A].node.link.is_idle());
     let t = net.now;
     net.run_until(10.0, |n| n.now > t + 5.0);

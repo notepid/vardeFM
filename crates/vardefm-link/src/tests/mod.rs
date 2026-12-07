@@ -79,9 +79,9 @@ enum Event {
         info: Option<TxInfo>,
         end: f64,
     },
-    /// A station occupies the channel with nothing that decodes (`net.carrier`). `t` is
-    /// when it starts, which may be before the moment it was logged.
-    Carrier { t: f64, from: usize, end: f64 },
+    /// A station occupies the channel from `start` to `end` with nothing that decodes
+    /// (`net.carrier`). `t` is when the test asked for it; `start` may be before or after.
+    Carrier { t: f64, from: usize, start: f64, end: f64 },
     /// Its burst ended.
     Unkeyed { t: f64, from: usize },
     /// A burst was handed to a station's `Node::on_burst`. `injected`: by `net.inject`,
@@ -241,7 +241,10 @@ impl Net {
     }
 
     /// Whether station `i` started the burst it just keyed up itself: from the burst
-    /// first, then from its link's state after `poll`.
+    /// first, then from its link's state after `poll`. A burst sent while the link is
+    /// not `Sending` is a one-off: a parting `Disc` (only from an idle link), or a
+    /// `DiscAck` to a closed session's repeated Disc, still owed when a CONNECT or the
+    /// peer's ConnectReq has put the link in a new session. Anything else panics.
     fn initiated(&self, i: usize, header: &Header, repeat: bool) -> bool {
         if repeat {
             return false;
@@ -249,13 +252,16 @@ impl Net {
         if header.kind == Kind::ConnectReq {
             return true;
         }
-        match &self.nodes[i].node.link.state {
-            // A burst from `oneshot` or `parting`.
-            State::Idle | State::Connecting { .. } => header.kind != Kind::DiscAck,
-            State::Connected(s) | State::Aborting(s) => match s.phase {
-                Phase::Sending { initiated, .. } => initiated,
-                _ => header.kind != Kind::DiscAck,
-            },
+        let state = &self.nodes[i].node.link.state;
+        if let State::Connected(s) | State::Aborting(s) = state {
+            if let Phase::Sending { initiated, .. } = s.phase {
+                return initiated;
+            }
+        }
+        match (header.kind, state) {
+            (Kind::DiscAck, _) => false,
+            (Kind::Disc, State::Idle) => true,
+            (kind, _) => panic!("{} sent a {kind:?} while not sending", self.nodes[i].name),
         }
     }
 
@@ -393,7 +399,7 @@ impl Net {
     /// decodes: it counts for busy and for collisions.
     fn carrier(&mut self, from: usize, start: f64, end: f64) {
         self.history.push((from, start, end));
-        self.log.push(Event::Carrier { t: start, from, end });
+        self.log.push(Event::Carrier { t: self.now, from, start, end });
     }
 
     /// Runs `f` on station `at`'s link as its host, and logs `input`. `f` returns its
@@ -492,7 +498,9 @@ impl Net {
                     if *busy { " busy" } else { "" },
                     info.as_ref().map_or(String::new(), |i| format!(" retry={}", i.retry))
                 ),
-                Event::Carrier { from, end, .. } => format!("{} carrier until {end:.2}", name(*from)),
+                Event::Carrier { from, start, end, .. } => {
+                    format!("{} carrier from {start:.2} until {end:.2}", name(*from))
+                }
                 Event::Unkeyed { from, .. } => format!("{} unkeyed", name(*from)),
                 Event::Heard { to, from, header, codewords_ok, injected, .. } => format!(
                     "{} heard {} from {} ({codewords_ok} ok){}",

@@ -45,12 +45,21 @@ fn abort_after_the_peers_burst(digis: &[&str], seed: u32) {
     let owes_answer = matches!(&net.nodes[A].node.link.state,
         State::Connected(s) if matches!(s.phase, Phase::Respond { initiated: false, .. }));
     assert!(owes_answer, "via {digis:?}: A does not owe B an answer");
+    let State::Connected(s) = &net.nodes[A].node.link.state else { unreachable!() };
+    let Phase::Respond { at: slot, .. } = s.phase else { unreachable!() };
+    let t0 = net.now;
     net.abort(A);
     // In order: the host hears at once, and the Disc goes out as A's answer, in its slot.
     net.expect(1.0, |e| matches!(e, Event::HostIn { at: A, input: HostInput::Abort, .. }));
-    net.expect_next(1.0, host(A, LinkEvent::Disconnected));
+    let told = net.expect_next(1.0, host(A, LinkEvent::Disconnected));
+    assert!(told.t() <= t0 + DT + 1e-9, "via {digis:?}: A's host told {:.2} s after the ABORT", told.t() - t0);
     let disc = net.expect_next(1.0, keyed(A, Kind::Disc));
     assert!(matches!(disc, Event::Keyed { initiated: false, .. }), "via {digis:?}: the Disc was not A's answer");
+    assert!(
+        (disc.t() - slot).abs() <= 2.0 * DT,
+        "via {digis:?}: Disc at {:.2}, A's answer slot at {slot:.2} (ABORT at {t0:.2})",
+        disc.t()
+    );
     net.expect(10.0, host(b, LinkEvent::Disconnected));
     let discs = net.log.iter().filter(|e| keyed(A, Kind::Disc)(e)).count();
     assert_eq!(discs, 1, "via {digis:?}: A sent {discs} Discs, but B answered the first");
