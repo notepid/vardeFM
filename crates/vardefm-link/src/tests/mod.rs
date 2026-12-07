@@ -14,6 +14,7 @@ mod busy;
 mod connect;
 mod direct;
 mod routed;
+mod timing;
 
 const DT: f64 = 0.01;
 

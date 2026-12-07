@@ -184,29 +184,6 @@ fn more_than_two_digipeaters_is_refused() {
     assert!(b.is_idle() && b.take_events().is_empty());
 }
 
-#[test]
-fn retry_wait_grows_with_hops_and_margin() {
-    let modem = Arc::new(Modem::new(OfdmParams::narrow(), 0.1));
-    let link = Link::new(modem.clone(), LinkConfig::default(), 1);
-    let wide_margin = Link::new(modem, LinkConfig { hop_margin_s: 3.0, ..LinkConfig::default() }, 1);
-    let cfg = LinkConfig::default();
-    assert_eq!(link.response_wait(0, 4.0), cfg.response_timeout_s);
-    let w: Vec<f64> = (0..=MAX_DIGIS as u8).map(|n| link.response_wait(n, 4.0)).collect();
-    assert!(w.windows(2).all(|p| p[1] > p[0] + 8.0), "{w:?}");
-    assert!((wide_margin.response_wait(2, 4.0) - link.response_wait(2, 4.0) - 2.0 * 2.5).abs() < 1e-9);
-    // Keepalive never fires while an answer may still be coming.
-    for n in 1..=MAX_DIGIS as u8 {
-        assert!(link.keepalive_s(n) >= 2.0 * link.response_wait(n, link.max_burst_s));
-    }
-    assert_eq!(link.keepalive_s(0), cfg.keepalive_s);
-    for params in [OfdmParams::narrow(), OfdmParams::wide()] {
-        let l = Link::new(Arc::new(Modem::new(params, 0.1)), LinkConfig::default(), 1);
-        let w: Vec<String> =
-            (1..=MAX_DIGIS as u8).map(|n| format!("{:.1}", l.response_wait(n, l.max_burst_s))).collect();
-        println!("{}: longest burst {:.2} s, wait after a full burst {w:?} s", l.modem.ofdm.p.name, l.max_burst_s);
-    }
-}
-
 /// A sends 2 kB to B through one digipeater that repeats `delay` s after each burst.
 /// Returns the bursts sent again for want of an answer (connect requests and data),
 /// or None if the data did not arrive.
@@ -370,81 +347,6 @@ fn routed_session_with_lost_bursts_completes() {
         println!("seed {seed}");
         routed_session(Net::build(seed, 0.1, 0.0, &digis, LinkConfig::default()), &digis, seed);
     }
-}
-
-/// Longest burst any level can send, from the modem alone.
-fn longest_burst(modem: &Modem) -> f64 {
-    (0..LEVELS.len() as u8).map(|l| modem.burst_seconds(l, modem.max_ncw(l)) as f64).fold(0.0, f64::max)
-}
-
-#[test]
-fn retries_are_spaced_as_the_protocol_document_says() {
-    // Measured on the channel, from the figures in docs/PROTOCOL.md 3.2 and 3.4, not
-    // from the link's own helpers.
-    let cfg = LinkConfig::default();
-    let (timeout, turnaround, margin, backoff) = (1.2, 0.2, 0.5, 0.4);
-    assert_eq!((cfg.response_timeout_s, cfg.turnaround_s, cfg.hop_margin_s), (timeout, turnaround, margin));
-    // One step of the fake channel either side of each timer.
-    let slack = 5.0 * DT;
-    let longest = longest_burst(&Modem::new(OfdmParams::narrow(), 0.1));
-    let mut widest_spread = [0.0f64; 3];
-    for (hops, digis) in [&[][..], &["LA3DDD"], &["LA3DDD", "LA4EEE-2"]].into_iter().enumerate() {
-        let n = hops as f64;
-        let spread = backoff * (1.0 + 2.0 * n);
-        // Wait after a burst of `own` s before it is sent again.
-        let wait = |own: f64| timeout + n * (own + longest + 2.0 * turnaround + margin);
-        let mut check = |what: &str, got: f64, base: f64| {
-            let over = got - base;
-            assert!(
-                over > -slack && over < spread + slack,
-                "via {digis:?}, {what}: {got:.2} s, not {base:.2} + 0..{spread:.1}"
-            );
-            widest_spread[hops] = widest_spread[hops].max(over);
-        };
-        for seed in 90..93 {
-            // The caller resends after the plain wait, counted from the end of its burst.
-            let sent = unanswered_bursts(digis, seed, A, Kind::Data, |link, _| link.send_data(b"anyone?"));
-            assert_eq!(sent.len(), 1 + cfg.max_retries as usize, "via {digis:?}");
-            for pair in sent.windows(2) {
-                check("caller", pair[1].0 - pair[0].1, wait(pair[0].1 - pair[0].0));
-            }
-            // The called station waits out the caller's longest retry period, counted
-            // from the start of its own burst, plus the time the caller's retry takes
-            // to reach it. Without digipeaters it waits like the caller.
-            let sent = unanswered_bursts(digis, seed, 1, Kind::Data, |link, _| link.send_data(b"anyone?"));
-            assert_eq!(sent.len(), 1 + cfg.max_retries as usize, "via {digis:?}");
-            for pair in sent.windows(2) {
-                if hops == 0 {
-                    check("called station", pair[1].0 - pair[0].1, wait(pair[0].1 - pair[0].0));
-                } else {
-                    let caller_period = longest + wait(longest) + spread;
-                    let reach = n * (longest + turnaround + margin);
-                    check("called station", pair[1].0 - pair[0].0, caller_period + reach);
-                }
-            }
-            // Its Disc is resent after the plain wait: a digipeater forgets the session
-            // soon after the DiscAck.
-            let sent = unanswered_bursts(digis, seed, 1, Kind::Disc, |link, now| link.disconnect(now));
-            assert_eq!(sent.len(), 4, "via {digis:?}");
-            for pair in sent.windows(2) {
-                check("called station's Disc", pair[1].0 - pair[0].1, wait(pair[0].1 - pair[0].0));
-            }
-        }
-    }
-    // Through digipeaters the random spread really is wider than a direct session's.
-    assert!(widest_spread[0] < backoff + slack);
-    assert!(widest_spread[1] > backoff + slack && widest_spread[2] > backoff + slack, "{widest_spread:?}");
-}
-
-#[test]
-fn hop_margin_limits() {
-    for ok in [0.0, 0.5, MAX_HOP_MARGIN_S] {
-        assert!(valid_hop_margin(ok), "{ok}");
-    }
-    for bad in [-0.1, MAX_HOP_MARGIN_S + 0.1, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
-        assert!(!valid_hop_margin(bad), "{bad}");
-    }
-    assert!(valid_hop_margin(LinkConfig::default().hop_margin_s));
 }
 
 #[test]
