@@ -138,3 +138,166 @@ fn run_until_passes_the_events_it_steps_over() {
     net.step();
     assert_eq!(net.cursor, net.log.len());
 }
+
+/// The panic message of `f`, which must panic.
+fn panic_message(f: impl FnOnce()) -> String {
+    let err = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).expect_err("did not panic");
+    err.downcast_ref::<String>().cloned().or_else(|| err.downcast_ref::<&str>().map(|s| s.to_string())).unwrap()
+}
+
+/// Stepping by event fails within its limit, and says what happened meanwhile.
+#[test]
+fn stepping_by_event_fails_with_the_events_it_saw() {
+    // Nothing happens on an idle net.
+    let msg = panic_message(|| {
+        Net::new(15, 0.0, 0.0).next_event(1.0);
+    });
+    assert!(msg.contains("no event within 1 s"), "{msg}");
+    let msg = panic_message(|| {
+        Net::new(15, 0.0, 0.0).expect(1.0, |_| true);
+    });
+    assert!(msg.contains("no such event within 1 s") && msg.contains("(no events)"), "{msg}");
+    // The wrong next event: it is printed, with the ones before it.
+    let msg = panic_message(|| {
+        let mut net = Net::new(15, 0.0, 0.0);
+        net.connect(A, "LA1AAA", "LA2BBB-1", &[]).unwrap();
+        net.expect_next(1.0, |_| true);
+        net.expect_next(1.0, keyed(A, Kind::Data));
+    });
+    assert!(msg.contains("unexpected event"), "{msg}");
+    assert!(msg.contains("A host -> Connect LA2BBB-1") && msg.contains("A keyed ConnectReq"), "{msg}");
+    // No matching event: the ones passed on the way are printed.
+    let msg = panic_message(|| {
+        let mut net = Net::new(15, 0.0, 0.0);
+        net.connect(A, "LA1AAA", "LA2BBB-1", &[]).unwrap();
+        net.expect(5.0, keyed(A, Kind::Data));
+    });
+    assert!(msg.contains("no such event within 5 s"), "{msg}");
+    assert!(msg.contains("A keyed ConnectReq") && msg.contains("B heard ConnectReq"), "{msg}");
+}
+
+/// When several reasons apply, the first in the order of the checks is logged:
+/// scripted, switched off, collision, random.
+#[test]
+fn a_lost_burst_is_logged_with_the_first_reason_that_applies() {
+    let why = |net: &mut Net| match net.expect(5.0, |e| matches!(e, Event::Lost { .. })) {
+        Event::Lost { why, .. } => why,
+        _ => unreachable!(),
+    };
+    // (seed, burst loss, script the loss, switch B off, carrier at B): the reason.
+    let cases = [
+        (16, 0.0, true, true, false, Lost::Scripted),
+        (17, 0.0, false, true, true, Lost::Off),
+        (18, 1.0, false, false, true, Lost::Collision),
+    ];
+    for (seed, burst_loss, scripted, off, carrier, want) in cases {
+        let mut net = Net::new(seed, burst_loss, 0.0);
+        let b = net.b();
+        if scripted {
+            net.lose_next = Some((A, b));
+        }
+        net.nodes[b].dead = off;
+        net.connect(A, "LA1AAA", "LA2BBB-1", &[]).unwrap();
+        net.expect(1.0, keyed(A, Kind::ConnectReq));
+        if carrier {
+            net.carrier(b, net.now, net.now + 0.5);
+        }
+        assert_eq!(why(&mut net), want, "seed {seed}");
+        assert_eq!(net.lose_next, None, "seed {seed}: a scripted loss is used once");
+    }
+}
+
+/// Retries carry their number in `info`, the connect requests' too, and are initiated.
+#[test]
+fn retries_are_numbered_in_the_log() {
+    let retries = |net: &Net, from: usize, kind: Kind| -> Vec<u32> {
+        net.log
+            .iter()
+            .filter_map(|e| match e {
+                Event::Keyed { from: f, header, initiated: true, info: Some(i), .. }
+                    if *f == from && header.kind == kind =>
+                {
+                    Some(i.retry)
+                }
+                _ => None,
+            })
+            .collect()
+    };
+    let cfg = LinkConfig::default();
+    let mut net = Net::new(19, 0.0, 0.0);
+    let b = net.b();
+    net.nodes[b].dead = true;
+    net.connect(A, "LA1AAA", "LA2BBB-1", &[]).unwrap();
+    net.expect(120.0, host(A, LinkEvent::Disconnected));
+    assert_eq!(retries(&net, A, Kind::ConnectReq), (0..cfg.connect_attempts).collect::<Vec<_>>());
+
+    let mut net = quiet_session(19, &[]);
+    let b = net.b();
+    net.nodes[b].dead = true;
+    let from = net.log.len();
+    net.write(A, b"anyone?");
+    net.expect(300.0, host(A, LinkEvent::Disconnected));
+    net.log.drain(..from);
+    assert_eq!(retries(&net, A, Kind::Data), (0..=cfg.max_retries).collect::<Vec<_>>());
+}
+
+/// An unanswered abort ends once its Discs are used up. The link's `poll` ends it, and
+/// the host hears nothing more.
+#[test]
+fn abort_ended_is_logged_when_the_discs_are_used_up() {
+    let mut net = quiet_session(20, &[]);
+    let b = net.b();
+    net.nodes[b].dead = true;
+    let from = net.log.len();
+    net.abort(A);
+    net.expect(60.0, |e| matches!(e, Event::AbortEnded { at: A, .. }));
+    let discs = net.log[from..].iter().filter(|e| keyed(A, Kind::Disc)(e)).count();
+    assert_eq!(discs, MAX_DISC_TRIES as usize);
+    assert!(net.nodes[A].node.link.is_idle());
+    let t = net.now;
+    net.run_until(10.0, |n| n.now > t + 5.0);
+    assert_eq!(disconnects(&net, A), 1);
+}
+
+/// An abort held back by a busy channel ends at its deadline, with no Disc sent. Its
+/// parting Disc goes out once the channel is clear, and is initiated: the link is idle
+/// by then.
+#[test]
+fn abort_ended_is_logged_at_the_deadline_and_the_parting_disc_is_initiated() {
+    let mut net = quiet_session(21, &[]);
+    let b = net.b();
+    net.nodes[b].dead = true;
+    let route = Route { digis: Vec::new(), caller: true };
+    let deadline = net.nodes[A].node.link.abort_s(&route);
+    let t0 = net.now;
+    net.carrier(b, t0 - 0.2, t0 + deadline + 5.0);
+    net.abort(A);
+    let ended = net.expect(deadline + 1.0, |e| matches!(e, Event::AbortEnded { at: A, .. }));
+    assert!(!net.log.iter().any(|e| keyed(A, Kind::Disc)(e) && e.t() >= t0), "a Disc went out under the carrier");
+    assert!(ended.t() >= t0 + deadline, "ended {:.2} s after the ABORT", ended.t() - t0);
+    let e = net.expect(30.0, keyed(A, Kind::Disc));
+    assert!(matches!(e, Event::Keyed { initiated: true, busy: false, info: Some(_), .. }), "{e:?}");
+    assert!(e.t() >= t0 + deadline + 5.0, "the parting Disc went out under the carrier");
+    assert!(net.nodes[A].node.link.is_idle());
+}
+
+/// A DiscAck still owed to a closed session goes out first when the host's CONNECT has
+/// already put the link in `Connecting`: it is an answer, the ConnectReq after it is not.
+#[test]
+fn a_disc_ack_sent_while_connecting_is_not_initiated() {
+    let mut net = quiet_session(22, &[]);
+    let b = net.b();
+    net.disconnect(A);
+    net.run_until(10.0, |n| n.both_idle() && n.nodes.iter().all(|x| x.tx.is_none()));
+    let Some(Event::Keyed { header: disc, .. }) = net.log.iter().find(|e| keyed(A, Kind::Disc)(e)).cloned() else {
+        panic!("no Disc")
+    };
+    let rx = RxBurst { header: disc, payload: Vec::new(), snr_db: 30.0, end_sample: 0, level: Default::default() };
+    net.inject(b, A, &rx);
+    net.connect(b, "LA2BBB-1", "LA1AAA", &[]).unwrap();
+    assert!(matches!(net.nodes[b].node.link.state, State::Connecting { .. }));
+    let e = net.expect(1.0, keyed(b, Kind::DiscAck));
+    assert!(matches!(e, Event::Keyed { initiated: false, .. }), "{e:?}");
+    let e = net.expect(5.0, keyed(b, Kind::ConnectReq));
+    assert!(matches!(e, Event::Keyed { initiated: true, .. }), "{e:?}");
+}
