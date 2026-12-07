@@ -1,6 +1,6 @@
 //! Tests whose subject is a timer: retry spacing, the connect window, the busy
 //! timeout and the abort deadline. They state bounds in seconds, from `LinkConfig`
-//! and the link's timer functions. Tests elsewhere use seconds only as limits.
+//! and the link's timer functions. New tests elsewhere use seconds only as limits.
 
 use super::*;
 

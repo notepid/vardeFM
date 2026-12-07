@@ -64,9 +64,11 @@ const A: usize = 0;
 /// What the event log records. Within one 10 ms step the order is fixed: transmissions
 /// ending, by station index; deliveries, in the order the bursts arrive (the random
 /// draws follow that order, so it stays); transmissions starting, by station index;
-/// then the BUFFER reports. Each call `Net` makes on a station (or the test makes
-/// through `Net`) is followed at once by an `AbortEnded` if the abort ended in it, then
-/// by the host events the call produced.
+/// then what is left for the hosts: the BUFFER reports. Each call `Net` makes on a
+/// station (or the test makes through `Net`) is followed at once by an `AbortEnded` if
+/// the abort ended in it, then by the host events the call produced. Host events from
+/// a call the test makes on a link directly, past `Net`, are logged with the next call
+/// `Net` makes on that station, or at the end of the step.
 #[derive(Clone, Debug)]
 enum Event {
     /// A station keyed up. `repeat`: a digipeater repeat. `initiated`: the link started
@@ -419,6 +421,7 @@ impl Net {
     /// Station `from` occupies the channel from `start` to `end` with nothing that
     /// decodes: it counts for busy and for collisions.
     fn carrier(&mut self, from: usize, start: f64, end: f64) {
+        assert!(start <= end, "carrier from {start} to {end}: ends before it starts");
         self.history.push((from, start, end));
         self.log.push(Event::Carrier { t: self.now, from, start, end });
     }
@@ -466,6 +469,7 @@ impl Net {
     /// The next event not yet handed out, stepping the clock while there is none.
     /// Panics after `limit` seconds without one.
     fn next_event(&mut self, limit: f64) -> Event {
+        assert!(self.cursor <= self.log.len(), "the log was cut short under the cursor");
         let start = self.now;
         while self.cursor == self.log.len() {
             assert!(self.now - start < limit, "no event within {limit} s, at t={:.2}", self.now);
@@ -488,6 +492,7 @@ impl Net {
     /// The first event from here on that satisfies `pred`, within `limit` seconds. The
     /// events passed on the way stay in the log, and are printed if none comes.
     fn expect(&mut self, limit: f64, pred: impl Fn(&Event) -> bool) -> Event {
+        assert!(self.cursor <= self.log.len(), "the log was cut short under the cursor");
         let (start, from) = (self.now, self.cursor);
         loop {
             if self.cursor < self.log.len() {
