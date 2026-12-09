@@ -374,7 +374,7 @@ fn trial_header(level: u8, ncw: usize, t: u32) -> Header {
 /// `None` when the grid does not bracket the target. A waterfall bends down in log
 /// scale, so the chord lies below it and the crossing comes out slightly low; on
 /// the recorded grids the bias is well inside the gate's margin.
-fn crossing(grid: &[f32], rates: &[f32], target: f32) -> Option<f32> {
+pub(crate) fn crossing(grid: &[f32], rates: &[f32], target: f32) -> Option<f32> {
     let i = rates.windows(2).position(|w| w[0] >= target && w[1] < target)?;
     let (x0, x1, y0, y1) = (grid[i], grid[i + 1], rates[i], rates[i + 1]);
     let t =
