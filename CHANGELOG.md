@@ -6,6 +6,31 @@ run the same minor version.
 
 ## [Unreleased]
 
+### Added
+- **`Ofdm::demodulate_header`**: demodulates a burst's header with the header's channel
+  fit (see Changed). `Ofdm::demodulate` keeps the smoothed estimate. (#14)
+- **`Chain::chebyshev_highpass`**, a Chebyshev type I highpass, to simulate a voice
+  radio's steep CTCSS filter. `header_estimator_eval` takes one after the channel
+  (`RX_HP`).
+
+### Changed
+- **Headers decode about 1.7 dB lower.** The receiver estimated the channel for the
+  header from preamble B alone, one symbol, and the header limited level 0 in both
+  modes. The header's estimate is now a low-order fit across carriers to preamble B and
+  the pilots of every header symbol, after removing the timing slope found by a coherent
+  search, with two extra terms at the band's low edge when they pay (a radio's steep
+  CTCSS high-pass bends the channel there faster than the polynomial follows). In the
+  channel simulator, 10 % of headers fail at about 2.0 dB CNR in narrow mode (was 3.7)
+  and 4.1 dB in wide mode (was 5.9), now below level 0's codewords, and the error curve
+  is much steeper. Measured in the simulator only. Receiver only: on-air compatible.
+  (#14)
+- **`Ofdm::new` also panics when `ncp × pilot_spacing` is not below `nfft`**: the header
+  fit's timing search then cannot reach half a cyclic prefix of timing error without
+  meeting an alias of the pilots. The built-in modes use 768 of 1024 (narrow) and 384
+  of 512 (wide). (#14)
+- **`Ofdm::new` also panics with no more pilots than the header fit's order (4).**
+  The built-in modes have 9 (narrow) and 12 (wide). (#14)
+
 ## [0.3.3] - 2026-12-06
 
 On-air compatible with 0.3.0 to 0.3.2; see the note on mixed versions under "Connecting

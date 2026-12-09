@@ -19,5 +19,7 @@ pub const CTCSS_HZ: [f32; 21] = [
     218.1, 233.6, 250.3, 254.1,
 ];
 pub use ofdm::{Detection, Detector, Frame, Ofdm};
+#[doc(hidden)]
+pub use ofdm::{Estimator, FitParts};
 pub use params::OfdmParams;
 pub use qam::Modulation;

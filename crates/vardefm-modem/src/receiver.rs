@@ -193,7 +193,7 @@ impl Receiver {
                 #[cfg(test)]
                 HEADER_DECODES.with(|n| n.set(n.get() + 1));
                 let header =
-                    m.ofdm.demodulate(&self.buf, b, hdr_syms).and_then(|f| m.decode_header(&f).map(|h| (h, f)));
+                    m.ofdm.demodulate_header(&self.buf, b, hdr_syms).and_then(|f| m.decode_header(&f).map(|h| (h, f)));
                 match header {
                     None => self.search = found.resume,
                     Some((Unpacked::Known(h), f)) if h.ncw == 0 => {

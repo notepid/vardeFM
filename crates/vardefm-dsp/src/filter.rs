@@ -107,6 +107,32 @@ impl Chain {
         c
     }
 
+    /// Chebyshev type I highpass of even `order` with `ripple_db` of passband ripple,
+    /// the passband starting at `f`: the steep CTCSS filter of a voice radio's receive
+    /// audio. Each section is the highpass transform of a pole pair of the lowpass
+    /// prototype, at its own corner and Q. The gain ripples between 0 and
+    /// `-ripple_db` dB in the passband.
+    pub fn chebyshev_highpass(fs: f32, f: f32, order: usize, ripple_db: f32) -> Self {
+        assert!(order >= 2 && order.is_multiple_of(2), "order {order}: must be even and at least 2");
+        assert!(ripple_db > 0.0 && ripple_db.is_finite(), "ripple {ripple_db} dB: must be above 0");
+        assert!(f > 0.0 && f < fs / 2.0, "corner {f} Hz: must be between 0 and fs/2 ({} Hz)", fs / 2.0);
+        let eps = (10f32.powf(ripple_db / 10.0) - 1.0).sqrt();
+        let mu = (1.0 / eps).asinh() / order as f32;
+        let mut c = Self::new();
+        for k in 1..=order / 2 {
+            let theta = PI * (2 * k - 1) as f32 / (2 * order) as f32;
+            let (re, im) = (mu.sinh() * theta.sin(), mu.cosh() * theta.cos());
+            let w0 = (re * re + im * im).sqrt();
+            c.biquads.push(Biquad::highpass(fs, f / w0, w0 / (2.0 * re)));
+        }
+        // The sections reach 1 far above the corner, where an even order's response
+        // sits at the bottom of its ripple.
+        let g = 1.0 / (1.0 + eps * eps).sqrt();
+        let b = &mut c.biquads[0];
+        (b.b0, b.b1, b.b2) = (b.b0 * g, b.b1 * g, b.b2 * g);
+        c
+    }
+
     /// 4th-order Butterworth lowpass.
     pub fn lowpass4(fs: f32, f: f32) -> Self {
         let mut c = Self::new();
@@ -258,6 +284,34 @@ mod tests {
             }
         }
         peak
+    }
+
+    #[test]
+    fn chebyshev_highpass_ripples_above_its_corner_and_cuts_below() {
+        let fs = 48_000.0;
+        let mut c = Chain::chebyshev_highpass(fs, 330.0, 8, 1.0);
+        for freq in [340.0, 500.0, 1000.0, 3000.0] {
+            c.reset();
+            let g = tone_gain(&mut |x| c.process(x), freq, fs);
+            // Within the 1 dB ripple (0.89), with a little slack for the bilinear
+            // transform.
+            assert!((0.87..1.02).contains(&g), "{freq} Hz gain {g}");
+        }
+        c.reset();
+        let g = tone_gain(&mut |x| c.process(x), 200.0, fs);
+        assert!(g < 0.01, "200 Hz gain {g}");
+    }
+
+    #[test]
+    #[should_panic(expected = "must be above 0")]
+    fn chebyshev_highpass_without_ripple_is_refused() {
+        Chain::chebyshev_highpass(48_000.0, 330.0, 8, 0.0);
+    }
+
+    #[test]
+    #[should_panic(expected = "between 0 and fs/2")]
+    fn chebyshev_highpass_above_nyquist_is_refused() {
+        Chain::chebyshev_highpass(8_000.0, 4_000.0, 8, 1.0);
     }
 
     #[test]
