@@ -378,7 +378,7 @@ fn caller_gives_up_within_the_called_stations_connect_window() {
         if let State::Connecting { attempts, next_tx, sending: false, .. } = net.nodes[A].node.link.state {
             if attempts > held && net.now >= next_tx - 0.05 {
                 held = attempts;
-                net.history.push((b, net.now - 0.1, net.now - 0.1 + longest));
+                net.carrier(b, net.now - 0.1, net.now - 0.1 + longest);
             }
         }
         net.step();

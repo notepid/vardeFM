@@ -393,33 +393,43 @@ fn retries_are_spaced_as_the_protocol_document_says() {
         let spread = backoff * (1.0 + 2.0 * n);
         // Wait after a burst of `own` s before it is sent again.
         let wait = |own: f64| timeout + n * (own + longest + 2.0 * turnaround + margin);
-        let mut check = |what: &str, got: f64, base: f64| {
-            let over = got - base;
-            assert!(
-                over > -slack && over < spread + slack,
-                "via {digis:?}, {what}: {got:.2} s, not {base:.2} + 0..{spread:.1}"
-            );
+        // A direct session's Data retries wait whole slots of 0.7 s more: the called
+        // station 3 of them, and both ends a random number below 2, 4, then 8 from the
+        // second retry on. `extra` lists the waits a retry may have.
+        let slots = |retry: usize, called: bool| -> Vec<f64> {
+            if hops > 0 {
+                return vec![0.0];
+            }
+            let role = if called { 3.0 } else { 0.0 };
+            (0..[1, 2, 4, 8][(retry - 1).min(3)]).map(|k| (role + k as f64) * 0.7).collect()
+        };
+        let mut check = |what: &str, got: f64, base: f64, extra: &[f64]| {
+            let over = extra.iter().map(|e| got - base - e).find(|&over| over > -slack && over < spread + slack);
+            let over = over.unwrap_or_else(|| {
+                panic!("via {digis:?}, {what}: {got:.2} s, not {base:.2} + 0..{spread:.1} + one of {extra:.2?}")
+            });
             widest_spread[hops] = widest_spread[hops].max(over);
         };
         for seed in 90..93 {
             // The caller resends after the plain wait, counted from the end of its burst.
             let sent = unanswered_bursts(digis, seed, A, Kind::Data, |link, _| link.send_data(b"anyone?"));
             assert_eq!(sent.len(), 1 + cfg.max_retries as usize, "via {digis:?}");
-            for pair in sent.windows(2) {
-                check("caller", pair[1].0 - pair[0].1, wait(pair[0].1 - pair[0].0));
+            for (i, pair) in sent.windows(2).enumerate() {
+                check("caller", pair[1].0 - pair[0].1, wait(pair[0].1 - pair[0].0), &slots(i + 1, false));
             }
             // The called station waits out the caller's longest retry period, counted
             // from the start of its own burst, plus the time the caller's retry takes
-            // to reach it. Without digipeaters it waits like the caller.
+            // to reach it. Without digipeaters it waits like the caller, plus its slots.
             let sent = unanswered_bursts(digis, seed, 1, Kind::Data, |link, _| link.send_data(b"anyone?"));
             assert_eq!(sent.len(), 1 + cfg.max_retries as usize, "via {digis:?}");
-            for pair in sent.windows(2) {
+            for (i, pair) in sent.windows(2).enumerate() {
                 if hops == 0 {
-                    check("called station", pair[1].0 - pair[0].1, wait(pair[0].1 - pair[0].0));
+                    let base = wait(pair[0].1 - pair[0].0);
+                    check("called station", pair[1].0 - pair[0].1, base, &slots(i + 1, true));
                 } else {
                     let caller_period = longest + wait(longest) + spread;
                     let reach = n * (longest + turnaround + margin);
-                    check("called station", pair[1].0 - pair[0].0, caller_period + reach);
+                    check("called station", pair[1].0 - pair[0].0, caller_period + reach, &[0.0]);
                 }
             }
             // Its Disc is resent after the plain wait: a digipeater forgets the session
@@ -427,7 +437,7 @@ fn retries_are_spaced_as_the_protocol_document_says() {
             let sent = unanswered_bursts(digis, seed, 1, Kind::Disc, |link, now| link.disconnect(now));
             assert_eq!(sent.len(), 4, "via {digis:?}");
             for pair in sent.windows(2) {
-                check("called station's Disc", pair[1].0 - pair[0].1, wait(pair[0].1 - pair[0].0));
+                check("called station's Disc", pair[1].0 - pair[0].1, wait(pair[0].1 - pair[0].0), &[0.0]);
             }
         }
     }

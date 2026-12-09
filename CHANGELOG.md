@@ -6,6 +6,22 @@ run the same minor version.
 
 ## [Unreleased]
 
+On-air compatible with 0.3.0 to 0.3.3: only retry timing changed.
+
+### Fixed
+- **Both ends sending at the same moment no longer lose the session.** A station that
+  keys up is heard as a busy channel only about half a second later. When both ends of
+  a direct session started a burst within that time, both retried after the same wait
+  and collided again on every retry until the link was lost, even on a strong link.
+  Now the called station waits 2.1 s longer than the caller before a data retry, and
+  from the second retry on both ends also wait a random number of 0.7 s slots. A retry
+  that gave way to a busy channel waits for the answer to the burst it gave way to, so
+  two sessions on one channel no longer step on each other's answers. In the link
+  simulation 141 of 200 such sessions were lost before and none now. The cost: 2 kB
+  from the called station at 25 % burst loss takes 4.8 s instead of 4.2 s. Works with older
+  versions at the other end; the full effect needs the called station to have it. See
+  [docs/PROTOCOL.md](docs/PROTOCOL.md) section 3.2. (#76, thanks @ar3077 and @mustig)
+
 ## [0.3.3] - 2026-12-06
 
 On-air compatible with 0.3.0 to 0.3.2; see the note on mixed versions under "Connecting

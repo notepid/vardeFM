@@ -212,7 +212,7 @@ fn a_jammed_channel_ends_the_abort_and_its_disc_follows_the_carrier() {
     let timeout = net.nodes[A].node.link.busy_timeout_s(0);
     let end = t0 + timeout + 5.0;
     // B's carrier, from just before the ABORT: A hears the channel busy, B hears nothing.
-    net.history.push((b, t0 - 0.2, end));
+    net.carrier(b, t0 - 0.2, end);
     net.nodes[A].node.link.abort(t0);
     net.run_until(200.0, |n| n.now >= t0 + timeout - 1.0);
     assert!(matches!(net.nodes[A].node.link.state, State::Aborting(_)), "the abort ended before the busy timeout");
@@ -254,7 +254,7 @@ fn with_the_busy_timeout_off_a_jammed_abort_ends_and_the_waiting_connect_starts(
     // can drop it.
     let end = t0 + deadline + 5.0;
     // B's carrier, from just before the ABORT: A hears the channel busy, B hears nothing.
-    net.history.push((b, t0 - 0.2, end));
+    net.carrier(b, t0 - 0.2, end);
     net.nodes[A].node.link.abort(t0);
     net.nodes[A].node.link.connect(t0, "LA1AAA", "LA2BBB-1", &[]).expect("CONNECT accepted after ABORT");
     net.run_until(200.0, |n| n.now >= t0 + deadline - 1.0);
@@ -284,7 +284,7 @@ fn with_the_busy_timeout_off_the_parting_disc_follows_a_short_carrier() {
     let b = net.b();
     let t0 = net.now;
     let end = t0 + deadline + 5.0;
-    net.history.push((b, t0 - 0.2, end));
+    net.carrier(b, t0 - 0.2, end);
     net.nodes[A].node.link.abort(t0);
     net.run_until(200.0, |n| n.now >= t0 + deadline + 1.0);
     assert!(matches!(net.nodes[A].node.link.state, State::Idle), "the abort did not end at its deadline");
@@ -303,7 +303,7 @@ fn with_the_busy_timeout_off_the_parting_disc_expires() {
     let b = net.b();
     let t0 = net.now;
     let end = t0 + 2.0 * deadline + 5.0;
-    net.history.push((b, t0 - 0.2, end));
+    net.carrier(b, t0 - 0.2, end);
     net.nodes[A].node.link.abort(t0);
     net.run_until(300.0, |n| n.now >= end + 30.0);
     let discs = sent_by(&net, A, Kind::Disc, t0);
@@ -513,7 +513,7 @@ fn the_abort_ends_at_the_busy_timeout_though_discs_go_out_in_gaps() {
     let t0 = net.now;
     for k in 0..10 {
         let start = t0 - 0.2 + 20.0 * k as f64;
-        net.history.push((b, start, start + 19.0));
+        net.carrier(b, start, start + 19.0);
     }
     let timeout = net.nodes[A].node.link.busy_timeout_s(0);
     net.nodes[A].node.link.abort(t0);
@@ -538,7 +538,7 @@ fn a_jammed_channel_after_the_first_abort_disc_sends_no_parting_disc() {
     net.run_until(30.0, |n| !sent_by(n, A, Kind::Disc, t0).is_empty() && n.nodes[A].tx.is_none());
     let start = net.now;
     let end = t0 + net.nodes[A].node.link.busy_timeout_s(0) + 5.0;
-    net.history.push((b, start, end));
+    net.carrier(b, start, end);
     net.run_until(200.0, |n| n.now >= end + 30.0);
     let discs = sent_by(&net, A, Kind::Disc, t0);
     assert_eq!(discs.len(), 1, "A's Discs at {discs:.2?}, carrier from {start:.2} to {end:.2}");
@@ -629,7 +629,7 @@ fn a_busy_timer_running_before_abort_does_not_shorten_it() {
     let timeout = net.nodes[A].node.link.busy_timeout_s(0);
     let start = net.now;
     let end = start + timeout + 2.0;
-    net.history.push((b, start - 0.2, end));
+    net.carrier(b, start - 0.2, end);
     net.nodes[A].node.link.send_data(&data(100, 333));
     net.run_until(120.0, |n| n.now >= start + timeout - 10.0);
     assert!(sent_by(&net, A, Kind::Data, start).is_empty(), "A's data went out into the carrier");

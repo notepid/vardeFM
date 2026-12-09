@@ -76,6 +76,22 @@ pub fn level_by_snr(modem: &Modem, snr_db: f32, rx_level: u8) -> u8 {
 const SEGMENT_HEADER: usize = 4;
 /// Largest random back-off before a burst we start (a routed retry's is spread wider).
 const RETRY_BACKOFF_S: f64 = 0.4;
+/// How much longer the called station of a direct session waits before a Data retry than
+/// the caller does, in retry slots (see [`Link::retry_slot_s`]): enough for the caller's
+/// retry, with its random back-off, to have been heard as a busy channel, also when the
+/// caller's burst was the longer one. The called station's wait for an answer then runs
+/// out under that burst and restarts only `BUSY_RECHECK_S` after the channel clears,
+/// while the caller waits its whole `response_timeout_s`.
+const CALLED_RETRY_SLOTS: f64 = 3.0;
+/// Shortest retry slot. A slot is longer than the time from one station's decision to
+/// send until the other hears the channel busy.
+const RETRY_SLOT_S: f64 = 0.7;
+/// Time allowed, beyond our own leader, for the other station's busy detector and its
+/// last look at the channel before it keys up.
+const BUSY_LAG_S: f64 = 0.4;
+/// A direct session's Data retries wait a random number of slots below this, from the
+/// second retry on: one entry per retry, the last for all later ones.
+const RETRY_SLOTS: [u32; 3] = [2, 4, 8];
 /// Largest random addition to the wait between connect requests.
 const CONNECT_JITTER_S: f64 = 0.5;
 /// While the channel is busy, a burst that is due is put off by this much, again and

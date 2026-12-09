@@ -1,7 +1,7 @@
 //! Host commands (CONNECT, DISCONNECT, ABORT, data), the choice of session id, the Disc
 //! burst, and how a session ends.
 
-use super::{digi, norm_call, Closed, Link, LinkEvent, QueuedConnect, Refused, Session, State};
+use super::{digi, norm_call, Closed, Link, LinkEvent, Phase, QueuedConnect, Refused, Session, State, RETRY_BACKOFF_S};
 use vardefm_modem::{Burst, Header, Kind, MAX_DIGIS};
 
 impl Link {
@@ -108,6 +108,13 @@ impl Link {
                 // meanwhile (our Discs, the peer's bursts); a busy timer already running
                 // does not shorten it.
                 s.abort_until = now + self.abort_s(&s.route);
+                // A direct session's Data retry may be waiting out its slots, which the
+                // Disc does not have: it goes after the plain back-off at the latest.
+                if let Phase::Respond { at, initiated: true, .. } = &mut s.phase {
+                    if s.route.hops() == 0 {
+                        *at = at.min(now + RETRY_BACKOFF_S);
+                    }
+                }
                 // We have used the id until now: a new session must not pick it.
                 self.heard_ids[s.id as usize] = now;
                 self.closed = Some(Closed::of(&s));

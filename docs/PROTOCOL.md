@@ -280,6 +280,42 @@ and checked by the `fer_gate` test. That file is the reference; roughly, the poi
   0–0.4 s, and longer while the channel is busy). A retry not yet sent gives way when the
   channel turns busy: that is most likely the peer's own retry, which is answered instead.
   After 8 consecutive failures the link is lost.
+- **Retry slots (direct sessions):** a station that keys up is heard as a busy channel
+  only after its leader has started and the other station's busy detector has reacted,
+  about 0.5–0.6 s with a handheld. Two stations that decide to send within that time of
+  each other cannot give way: both bursts are lost, and with equal waits every retry
+  would be too. So a `Data` retry waits whole slots on top of the wait above. A slot is
+  0.7 s, or the station's own `txdelay` + 0.4 s if that is longer.
+  - The called station waits 3 slots (2.1 s) longer than the caller before every
+    `Data` retry. When both ends started together, the caller's retry is on the air by
+    then, and the called station answers it instead of sending its own.
+  - From the second retry on, both ends also wait a random whole number of slots: 0–1
+    before the second retry, 0–3 before the third, 0–7 before each later one. This
+    parts stations the roles do not: two callers of different sessions on one channel,
+    or a peer without these rules.
+  - A retry that gave way to a busy channel, with nothing decoded from the peer since,
+    goes out once the channel is clear, after one slot (an answer to the burst that
+    just ended starts 0.2 s after it and is not heard at once) plus the slots of the
+    next retry.
+  - Not for a resent `ConnectAck`, nor for a burst sent while the `ConnectAck` is
+    still being resent (the caller repeats its request on its own timer, and a late
+    `ConnectAck` leaves the session half open), nor for `Disc`. Sessions through
+    digipeaters keep the waits of section 3.4.
+  - The slots also lengthen the time until a dead link is given up: the 8 retries take
+    up to 27 s longer from the caller (14 s on average) and 17 s more than that from
+    the called station.
+  - **Mixed versions:** this is timing only, so every version works with every other.
+    Up to 0.3.3 both ends wait the same time. If only the called station has the
+    slots, the session recovers as two new stations do. If only the caller has them,
+    the first retry can collide again, and its random slots part the two from the
+    second retry on.
+  - In the link simulation, with busy heard 0.6 s after key-up and both ends of a quiet
+    session given 2 kB at the same instant, 141 of 200 sessions were lost before, none
+    with the slots, and all data is through 10 s later.
+    With a second session on the channel starting at the same instant, 199 or 200 of
+    200 lost a session before, none with the slots, though the data then takes 14 to
+    34 s on average. With no collision, a 2 kB transfer at 25 % burst loss takes 4.2 s
+    as before from the caller, and 4.8 s instead of 4.2 s from the called station.
 - **Keepalive:** a quiet link is probed with a POLL burst after 30 s (caller) or 45 s
   (called station).
 
@@ -408,7 +444,8 @@ not on-air compatible with VARA FM digipeaters.
   relative to the caller's, than the last one did, so within a few retries it hears the
   caller's retry and answers it. The wait is about 21 s and 36.5 s for 1 and 2
   digipeaters in narrow mode after a short burst (17 and 32.5 s after a full burst;
-  16–34 s wide). The caller's waits, direct sessions and `Disc` retries are unchanged
+  16–34 s wide). The caller's waits and `Disc` retries are unchanged, and direct
+  sessions have the retry slots of section 3.2 instead
   (a digipeater forgets the session 60 s after the DiscAck). A quiet routed link is probed
   after the larger of the usual keepalive and twice the called station's longest wait.
 - **Limits:** `req_level` is measured on the last hop only. A weak first hop still lowers
