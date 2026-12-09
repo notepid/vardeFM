@@ -96,7 +96,7 @@ pub(crate) fn burst(level: u8, ncw: usize, seed: u32) -> Burst {
 
 /// The header of the burst whose preamble B starts at `b`, if it decodes.
 pub(crate) fn header_at(m: &Modem, rx: &[f32], b: usize) -> Option<Header> {
-    m.ofdm.demodulate(rx, b, m.header_symbols()).and_then(|f| m.decode_header(&f)?.known())
+    m.ofdm.demodulate_header(rx, b, m.header_symbols()).and_then(|f| m.decode_header(&f)?.known())
 }
 
 /// Whether the burst at `b`, whose header `h` has decoded, is the one sent: header
@@ -375,7 +375,7 @@ pub(crate) fn env_or<T: std::str::FromStr>(name: &str, default: T) -> T {
 
 /// Environment variable `name`, or `None` when unset. A value that is not Unicode
 /// stops the run rather than reading as unset.
-fn env_var(name: &str) -> Option<String> {
+pub(crate) fn env_var(name: &str) -> Option<String> {
     match std::env::var(name) {
         Ok(v) => Some(v),
         Err(std::env::VarError::NotPresent) => None,
@@ -547,7 +547,7 @@ fn false_detections(m: &Modem, f: DetectFn, rx: &[f32]) -> (u32, u32) {
     let mut next = advance(m, f, rx, 0);
     while let Some(b) = next {
         dets += 1;
-        if m.ofdm.demodulate(rx, b, m.header_symbols()).and_then(|f| m.decode_header(&f)).is_some() {
+        if m.ofdm.demodulate_header(rx, b, m.header_symbols()).and_then(|f| m.decode_header(&f)).is_some() {
             headers += 1;
         }
         next = advance(m, f, rx, b);

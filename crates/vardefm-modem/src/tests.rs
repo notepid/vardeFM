@@ -725,7 +725,7 @@ fn chunking_does_not_change_what_is_received() {
                 let false_at = m.ofdm.detect(&audio, b1_end).at;
                 let at = format!("{mode} {detector} after {after} gap {gap}");
                 assert!(false_at.is_some_and(|b| b + l < b2_at), "{at}: found {false_at:?}, second burst at {b2_at}");
-                let hdr = m.ofdm.demodulate(&audio, false_at.unwrap(), m.header_symbols());
+                let hdr = m.ofdm.demodulate_header(&audio, false_at.unwrap(), m.header_symbols());
                 assert!(hdr.and_then(|f| m.decode_header(&f)).is_none(), "{at}: the cut-off burst's header decoded");
                 let run = |chunk: usize| {
                     let mut rx = Receiver::new(m.clone());
@@ -877,7 +877,7 @@ fn a_header_only_unknown_burst_is_not_held() {
     let end = audio.len();
     audio.extend(vec![0.0; 24_000]);
     let b_at = m.ofdm.detect(&audio, 0).at.expect("the header-only burst is not detected");
-    let header = m.ofdm.demodulate(&audio, b_at, m.header_symbols()).and_then(|f| m.decode_header(&f));
+    let header = m.ofdm.demodulate_header(&audio, b_at, m.header_symbols()).and_then(|f| m.decode_header(&f));
     assert!(matches!(header, Some(Unpacked::Unknown { ncw: 0, .. })), "decoded {header:?}");
     let (trace, got) = busy_trace(&mut Receiver::new(m.clone()), &audio);
     assert!(got.is_empty());
