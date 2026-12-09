@@ -42,15 +42,14 @@ fn abort_after_the_peers_burst(digis: &[&str], seed: u32) {
     net.write(b, &data(100, seed));
     // B's data reaches A (through the digipeaters' repeats). A now owes an answer.
     net.expect(120.0, heard(A, Kind::Data));
-    let owes_answer = matches!(&net.nodes[A].node.link.state,
-        State::Connected(s) if matches!(s.phase, Phase::Respond { initiated: false, .. }));
-    assert!(owes_answer, "via {digis:?}: A does not owe B an answer");
-    let State::Connected(s) = &net.nodes[A].node.link.state else { unreachable!() };
-    let Phase::Respond { at: slot, .. } = s.phase else { unreachable!() };
+    let State::Connected(s) = &net.nodes[A].node.link.state else { panic!("via {digis:?}: A not connected") };
+    let Phase::Respond { at: slot, initiated: false, .. } = s.phase else {
+        panic!("via {digis:?}: A does not owe B an answer")
+    };
     let t0 = net.now;
     net.abort(A);
     // In order: the host hears at once, and the Disc goes out as A's answer, in its slot.
-    net.expect(1.0, |e| matches!(e, Event::HostIn { at: A, input: HostInput::Abort, .. }));
+    net.expect(1.0, aborted(A));
     // Host events are logged right after the call that caused them, so DISCONNECTED as
     // the very next event is the check that A's host was told by the ABORT itself.
     net.expect_next(1.0, host(A, LinkEvent::Disconnected));
@@ -66,15 +65,14 @@ fn abort_after_the_peers_burst(digis: &[&str], seed: u32) {
     // Settle, then count: a Disc after B has closed is one too many as well.
     let settled = net.now + 30.0;
     net.run_until(60.0, |n| n.now >= settled);
-    let discs = net.log.iter().filter(|e| keyed(A, Kind::Disc)(e)).count();
+    let discs = sent_by(&net, A, Kind::Disc, t0).len();
     assert_eq!(discs, 1, "via {digis:?}: A sent {discs} Discs, but B answered the first");
     // A second ABORT and a DISCONNECT: no second DISCONNECTED, nothing sent.
     let t1 = net.now;
     net.abort(A);
     net.disconnect(A);
     net.run_until(30.0, |n| n.now >= t1 + 20.0);
-    let sent = net.log.iter().any(|e| matches!(e, Event::Keyed { from: A, t, .. } if *t >= t1));
-    assert!(!sent, "via {digis:?}: A sent after a second ABORT");
+    assert!(!net.sent.iter().any(|s| s.0 == A && s.1 >= t1), "via {digis:?}: A sent after a second ABORT");
     assert_eq!(disconnects(&net, A), 1, "via {digis:?}: A's host told DISCONNECTED twice");
     assert_eq!(disconnects(&net, b), 1, "via {digis:?}");
     assert!(!net.nodes[A].node.link.is_connected() && !net.nodes[b].node.link.is_connected());

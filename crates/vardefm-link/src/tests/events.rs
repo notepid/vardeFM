@@ -2,11 +2,21 @@
 
 use super::*;
 
-fn connected(e: &Event) -> Option<u8> {
-    match e {
-        Event::Host { event: LinkEvent::Connected { .. }, session, .. } => *session,
-        _ => None,
+/// Station `at`'s host was told CONNECTED, to session `session`.
+fn connected(at: usize, session: u8) -> impl Fn(&Event) -> bool {
+    move |e| {
+        matches!(e, Event::Host { at: a, event: LinkEvent::Connected { .. }, session: Some(s), .. }
+            if *a == at && *s == session)
     }
+}
+
+/// After a DISCONNECT and its exchange, A's Disc as B would hear it again: a closed
+/// session's repeated Disc.
+fn stale_disc(net: &mut Net) -> RxBurst {
+    net.disconnect(A);
+    net.run_until(10.0, |n| n.both_idle() && n.air_clear());
+    let (.., disc) = net.sent_headers.iter().find(|s| s.0 == A && s.2.kind == Kind::Disc).expect("no Disc");
+    rx(*disc, Vec::new())
 }
 
 /// A direct session from CONNECT to the end of an ABORT, event by event.
@@ -14,7 +24,7 @@ fn connected(e: &Event) -> Option<u8> {
 fn the_log_follows_a_direct_session_in_order() {
     let mut net = Net::new(7, 0.0, 0.0);
     let b = net.b();
-    net.connect(A, "LA1AAA", "LA2BBB-1", &[]).unwrap();
+    net.connect(A, "LA1AAA", "LA2BBB-1", &[]);
     let e = net.expect_next(1.0, |e| {
         matches!(e, Event::HostIn { at: A, input: HostInput::Connect { .. }, accepted: true, .. })
     });
@@ -28,15 +38,12 @@ fn the_log_follows_a_direct_session_in_order() {
     let e = net.expect_next(1.0, heard(b, Kind::ConnectReq));
     assert!(matches!(e, Event::Heard { from: A, codewords_ok: 1, injected: false, .. }), "{e:?}");
     net.expect_next(1.0, host(b, LinkEvent::Pending));
-    let e = net.expect_next(1.0, |e| connected(e).is_some());
-    assert!(matches!(e, Event::Host { at, .. } if at == b));
-    assert_eq!(connected(&e), Some(header.session));
+    net.expect_next(1.0, connected(b, header.session));
     // The ConnectAck answers: not initiated, and sent though the channel is still busy.
     let e = net.expect_next(1.0, keyed(b, Kind::ConnectAck));
     assert!(matches!(e, Event::Keyed { initiated: false, busy: true, info: Some(_), .. }), "{e:?}");
     net.expect(5.0, heard(A, Kind::ConnectAck));
-    let e = net.expect_next(1.0, |e| connected(e).is_some());
-    assert!(matches!(e, Event::Host { at: A, .. }) && connected(&e) == Some(header.session));
+    net.expect_next(1.0, connected(A, header.session));
 
     net.write(A, &data(300, 7));
     net.expect_next(
@@ -58,43 +65,53 @@ fn the_log_follows_a_direct_session_in_order() {
     net.expect_next(5.0, keyed(A, Kind::Disc));
     net.expect(5.0, keyed(b, Kind::DiscAck));
     net.expect(5.0, heard(A, Kind::DiscAck));
-    net.expect_next(1.0, |e| matches!(e, Event::AbortEnded { at: A, .. }));
+    net.expect_next(1.0, abort_ended(A));
     assert!(net.both_idle());
 }
 
-/// Each reason a burst does not get through is logged as such.
+/// Each reason a burst does not get through is logged as such, A's ConnectReq to B;
+/// when several apply, the first in the order of the checks: scripted, switched off,
+/// collision, random.
 #[test]
-fn lost_bursts_are_logged_with_their_reason() {
-    let lost = |why: Lost| move |e: &Event| matches!(e, Event::Lost { why: w, .. } if *w == why);
-    // Scripted.
-    let mut net = Net::new(8, 0.0, 0.0);
-    let b = net.b();
-    net.lose_next = Some((A, b));
-    net.connect(A, "LA1AAA", "LA2BBB-1", &[]).unwrap();
-    let e = net.expect(5.0, lost(Lost::Scripted));
-    assert!(matches!(e, Event::Lost { to, from: A, header, .. } if to == b && header.kind == Kind::ConnectReq));
-    // Collision: a carrier at B while A's request is on the air.
-    let mut net = Net::new(9, 0.0, 0.0);
-    net.connect(A, "LA1AAA", "LA2BBB-1", &[]).unwrap();
-    net.expect(1.0, keyed(A, Kind::ConnectReq));
-    net.carrier(b, net.now, net.now + 0.5);
-    net.expect(5.0, lost(Lost::Collision));
-    // Off.
-    let mut net = Net::new(10, 0.0, 0.0);
-    net.nodes[b].dead = true;
-    net.connect(A, "LA1AAA", "LA2BBB-1", &[]).unwrap();
-    net.expect(5.0, lost(Lost::Off));
-    // Random.
-    let mut net = Net::new(11, 1.0, 0.0);
-    net.connect(A, "LA1AAA", "LA2BBB-1", &[]).unwrap();
-    net.expect(5.0, lost(Lost::Random));
+fn a_lost_burst_is_logged_with_the_first_reason_that_applies() {
+    // (seed, burst loss, script the loss, switch B off, carrier at B): the reason.
+    let cases = [
+        (8, 0.0, true, false, false, Lost::Scripted),
+        (10, 0.0, false, true, false, Lost::Off),
+        (9, 0.0, false, false, true, Lost::Collision),
+        (11, 1.0, false, false, false, Lost::Random),
+        (16, 0.0, true, true, false, Lost::Scripted),
+        (17, 0.0, false, true, true, Lost::Off),
+        (18, 1.0, false, false, true, Lost::Collision),
+    ];
+    for (seed, burst_loss, scripted, off, carrier, want) in cases {
+        let mut net = Net::new(seed, burst_loss, 0.0);
+        let b = net.b();
+        if scripted {
+            net.lose_next = Some((A, b));
+        }
+        net.nodes[b].dead = off;
+        net.connect(A, "LA1AAA", "LA2BBB-1", &[]);
+        net.expect(1.0, keyed(A, Kind::ConnectReq));
+        if carrier {
+            net.carrier(b, net.now, net.now + 0.5);
+        }
+        let Event::Lost { to, from, header, why, .. } = net.expect(5.0, |e| matches!(e, Event::Lost { .. })) else {
+            unreachable!()
+        };
+        assert_eq!(why, want, "seed {seed}");
+        assert!(to == b && from == A && header.kind == Kind::ConnectReq, "seed {seed}");
+        if scripted {
+            assert_eq!(net.lose_next, None, "seed {seed}: a scripted loss is used once");
+        }
+    }
 }
 
 /// A repeat is logged as such, with no `TxInfo`, and is never initiated.
 #[test]
 fn a_digipeater_repeat_is_logged_as_a_repeat() {
     let mut net = Net::chain(12, 0.0, &["LA3DDD"], LinkConfig::default());
-    net.connect(A, "LA1AAA", "LA2BBB-1", &["LA3DDD"]).unwrap();
+    net.connect(A, "LA1AAA", "LA2BBB-1", &["LA3DDD"]);
     net.expect(5.0, heard(1, Kind::ConnectReq));
     let e = net.expect(5.0, keyed(1, Kind::ConnectReq));
     assert!(matches!(e, Event::Keyed { repeat: true, initiated: false, info: None, .. }), "{e:?}");
@@ -106,14 +123,8 @@ fn a_digipeater_repeat_is_logged_as_a_repeat() {
 fn injected_bursts_and_carriers_are_logged() {
     let mut net = quiet_session(13, &[]);
     let b = net.b();
-    net.disconnect(A);
-    net.expect(10.0, host(b, LinkEvent::Disconnected));
-    net.run_until(10.0, |n| n.both_idle() && n.nodes.iter().all(|x| x.tx.is_none()));
-    let Some(Event::Keyed { header: disc, .. }) = net.log.iter().find(|e| keyed(A, Kind::Disc)(e)).cloned() else {
-        panic!("no Disc")
-    };
-    let rx = RxBurst { header: disc, payload: Vec::new(), snr_db: 30.0, end_sample: 0, level: Default::default() };
-    net.inject(b, A, &rx);
+    let disc = stale_disc(&mut net);
+    net.inject(b, A, &disc);
     let e = net.expect_next(1.0, heard(b, Kind::Disc));
     assert!(matches!(e, Event::Heard { from: A, injected: true, .. }), "{e:?}");
     let e = net.expect_next(1.0, keyed(b, Kind::DiscAck));
@@ -132,7 +143,7 @@ fn injected_bursts_and_carriers_are_logged() {
 #[test]
 fn run_until_passes_the_events_it_steps_over() {
     let mut net = Net::new(14, 0.0, 0.0);
-    net.connect(A, "LA1AAA", "LA2BBB-1", &[]).unwrap();
+    net.connect(A, "LA1AAA", "LA2BBB-1", &[]);
     net.run_until(60.0, |n| n.both_connected());
     net.write(A, b"hello");
     let e = net.next_event(1.0);
@@ -162,7 +173,7 @@ fn stepping_by_event_fails_with_the_events_it_saw() {
     // The wrong next event: it is printed, with the ones before it.
     let msg = panic_message(|| {
         let mut net = Net::new(15, 0.0, 0.0);
-        net.connect(A, "LA1AAA", "LA2BBB-1", &[]).unwrap();
+        net.connect(A, "LA1AAA", "LA2BBB-1", &[]);
         net.expect_next(1.0, |_| true);
         net.expect_next(1.0, keyed(A, Kind::Data));
     });
@@ -171,44 +182,11 @@ fn stepping_by_event_fails_with_the_events_it_saw() {
     // No matching event: the ones passed on the way are printed.
     let msg = panic_message(|| {
         let mut net = Net::new(15, 0.0, 0.0);
-        net.connect(A, "LA1AAA", "LA2BBB-1", &[]).unwrap();
+        net.connect(A, "LA1AAA", "LA2BBB-1", &[]);
         net.expect(5.0, keyed(A, Kind::Data));
     });
     assert!(msg.contains("no such event within 5 s"), "{msg}");
     assert!(msg.contains("A keyed ConnectReq") && msg.contains("B heard ConnectReq"), "{msg}");
-}
-
-/// When several reasons apply, the first in the order of the checks is logged:
-/// scripted, switched off, collision, random.
-#[test]
-fn a_lost_burst_is_logged_with_the_first_reason_that_applies() {
-    let why = |net: &mut Net| match net.expect(5.0, |e| matches!(e, Event::Lost { .. })) {
-        Event::Lost { why, .. } => why,
-        _ => unreachable!(),
-    };
-    // (seed, burst loss, script the loss, switch B off, carrier at B): the reason.
-    let cases = [
-        (16, 0.0, true, true, false, Lost::Scripted),
-        (17, 0.0, false, true, true, Lost::Off),
-        (18, 1.0, false, false, true, Lost::Collision),
-    ];
-    for (seed, burst_loss, scripted, off, carrier, want) in cases {
-        let mut net = Net::new(seed, burst_loss, 0.0);
-        let b = net.b();
-        if scripted {
-            net.lose_next = Some((A, b));
-        }
-        net.nodes[b].dead = off;
-        net.connect(A, "LA1AAA", "LA2BBB-1", &[]).unwrap();
-        net.expect(1.0, keyed(A, Kind::ConnectReq));
-        if carrier {
-            net.carrier(b, net.now, net.now + 0.5);
-        }
-        assert_eq!(why(&mut net), want, "seed {seed}");
-        if scripted {
-            assert_eq!(net.lose_next, None, "seed {seed}: a scripted loss is used once");
-        }
-    }
 }
 
 /// Retries carry their number in `info`, the connect requests' too, and are initiated.
@@ -230,7 +208,7 @@ fn retries_are_numbered_in_the_log() {
     let mut net = Net::new(19, 0.0, 0.0);
     let b = net.b();
     net.nodes[b].dead = true;
-    net.connect(A, "LA1AAA", "LA2BBB-1", &[]).unwrap();
+    net.connect(A, "LA1AAA", "LA2BBB-1", &[]);
     net.expect(120.0, host(A, LinkEvent::Disconnected));
     assert_eq!(retries(&net.log, A, Kind::ConnectReq), (0..cfg.connect_attempts).collect::<Vec<_>>());
 
@@ -252,12 +230,12 @@ fn abort_ended_is_logged_when_the_discs_are_used_up() {
     net.nodes[b].dead = true;
     let from = net.log.len();
     net.abort(A);
-    net.expect(60.0, |e| matches!(e, Event::AbortEnded { at: A, .. }));
-    let discs = net.log[from..].iter().filter(|e| keyed(A, Kind::Disc)(e)).count();
-    assert_eq!(discs, MAX_DISC_TRIES as usize);
-    let last_disc = net.log[from..].iter().rposition(|e| keyed(A, Kind::Disc)(e)).unwrap();
-    let ended = net.log[from..].iter().position(|e| matches!(e, Event::AbortEnded { .. })).unwrap();
-    assert!(last_disc < ended, "the abort ended before its last Disc");
+    net.expect(60.0, abort_ended(A));
+    let log = &net.log[from..];
+    let discs: Vec<usize> = (0..log.len()).filter(|&i| keyed(A, Kind::Disc)(&log[i])).collect();
+    assert_eq!(discs.len(), MAX_DISC_TRIES as usize);
+    let ended = log.iter().position(abort_ended(A)).unwrap();
+    assert!(discs.last() < Some(&ended), "the abort ended before its last Disc");
     assert!(net.nodes[A].node.link.is_idle());
     let t = net.now;
     net.run_until(10.0, |n| n.now > t + 5.0);
@@ -277,8 +255,8 @@ fn abort_ended_is_logged_at_the_deadline_and_the_parting_disc_is_initiated() {
     let t0 = net.now;
     net.carrier(b, t0 - 0.2, t0 + deadline + 5.0);
     net.abort(A);
-    let ended = net.expect(deadline + 1.0, |e| matches!(e, Event::AbortEnded { at: A, .. }));
-    assert!(!net.log.iter().any(|e| keyed(A, Kind::Disc)(e) && e.t() >= t0), "a Disc went out under the carrier");
+    let ended = net.expect(deadline + 1.0, abort_ended(A));
+    assert!(sent_by(&net, A, Kind::Disc, t0).is_empty(), "a Disc went out under the carrier");
     assert!(ended.t() >= t0 + deadline, "ended {:.2} s after the ABORT", ended.t() - t0);
     let e = net.expect(30.0, keyed(A, Kind::Disc));
     assert!(matches!(e, Event::Keyed { initiated: true, busy: false, info: Some(_), .. }), "{e:?}");
@@ -292,14 +270,9 @@ fn abort_ended_is_logged_at_the_deadline_and_the_parting_disc_is_initiated() {
 fn a_disc_ack_sent_while_connecting_is_not_initiated() {
     let mut net = quiet_session(22, &[]);
     let b = net.b();
-    net.disconnect(A);
-    net.run_until(10.0, |n| n.both_idle() && n.nodes.iter().all(|x| x.tx.is_none()));
-    let Some(Event::Keyed { header: disc, .. }) = net.log.iter().find(|e| keyed(A, Kind::Disc)(e)).cloned() else {
-        panic!("no Disc")
-    };
-    let rx = RxBurst { header: disc, payload: Vec::new(), snr_db: 30.0, end_sample: 0, level: Default::default() };
-    net.inject(b, A, &rx);
-    net.connect(b, "LA2BBB-1", "LA1AAA", &[]).unwrap();
+    let disc = stale_disc(&mut net);
+    net.inject(b, A, &disc);
+    net.connect(b, "LA2BBB-1", "LA1AAA", &[]);
     assert!(matches!(net.nodes[b].node.link.state, State::Connecting { .. }));
     let e = net.expect(1.0, keyed(b, Kind::DiscAck));
     assert!(matches!(e, Event::Keyed { initiated: false, .. }), "{e:?}");
@@ -317,10 +290,9 @@ fn host_events_follow_the_call_that_caused_them() {
     net.inject(b, A, &connect_burst(Kind::ConnectReq, 42, ("LA1AAA", "LA2BBB-1"), &[], false, 0));
     net.expect_next(1.0, heard(b, Kind::ConnectReq));
     net.expect_next(1.0, host(b, LinkEvent::Pending));
-    let e = net.expect_next(1.0, |e| connected(e).is_some());
-    assert!(matches!(e, Event::Host { at, session: Some(42), .. } if at == b), "{e:?}");
+    net.expect_next(1.0, connected(b, 42));
     net.abort(b);
-    net.expect_next(1.0, |e| matches!(e, Event::HostIn { input: HostInput::Abort, .. }));
+    net.expect_next(1.0, aborted(b));
     net.expect_next(1.0, host(b, LinkEvent::Disconnected));
 }
 
@@ -332,32 +304,31 @@ fn abort_ended_is_logged_after_a_disc_ack_goes_out() {
     let b = net.b();
     net.abort(A);
     net.abort(b);
-    let end = |at: usize| move |e: &Event| matches!(e, Event::AbortEnded { at: x, .. } if *x == at);
-    let mut after_ack = false;
-    for at in [A, b] {
-        net.run_until(60.0, |n| !n.aborting(at));
-        let i = net.log.iter().position(end(at)).expect("no AbortEnded");
-        let prev = &net.log[i - 1];
-        let ack_ended = matches!(prev, Event::Unkeyed { from, .. } if *from == at)
+    net.run_until(60.0, |n| !n.aborting(A) && !n.aborting(b));
+    let ended_on_ack = |at: usize| {
+        let i = net.log.iter().position(abort_ended(at)).expect("no AbortEnded");
+        matches!(net.log[i - 1], Event::Unkeyed { from, .. } if from == at)
             && net.log[..i]
                 .iter()
                 .rev()
                 .find(|e| matches!(e, Event::Keyed { from, .. } if *from == at))
-                .is_some_and(|e| keyed(at, Kind::DiscAck)(e));
-        after_ack |= ack_ended;
-    }
-    assert!(after_ack, "neither abort ended on its own DiscAck:\n{}", net.describe(..));
+                .is_some_and(keyed(at, Kind::DiscAck))
+    };
+    assert!(ended_on_ack(A) || ended_on_ack(b), "neither abort ended on its own DiscAck:\n{}", net.describe(&net.log));
 }
 
 /// Data written after DISCONNECT is taken until the first Disc goes out, then refused.
 #[test]
 fn data_is_refused_once_the_disc_has_gone_out() {
     let mut net = quiet_session(31, &[]);
-    let accepted =
-        |net: &mut Net| match net.expect(1.0, |e| matches!(e, Event::HostIn { input: HostInput::Data(_), .. })) {
-            Event::HostIn { accepted, .. } => accepted,
-            _ => unreachable!(),
+    let accepted = |net: &mut Net| {
+        let Event::HostIn { accepted, .. } =
+            net.expect(1.0, |e| matches!(e, Event::HostIn { input: HostInput::Data(_), .. }))
+        else {
+            unreachable!()
         };
+        accepted
+    };
     net.disconnect(A);
     net.write(A, b"before");
     assert!(accepted(&mut net), "data after DISCONNECT, before the Disc, refused");
@@ -376,14 +347,12 @@ fn codewords_ok_counts_only_usable_codewords() {
     let State::Connected(s) = &net.nodes[b].node.link.state else { panic!("B not connected") };
     let header = Header { kind: Kind::Data, session: s.id, ncw: 3, level: 1, ..Header::default() };
     let cw = || vec![0u8; Modem::payload_bytes(1)];
-    let payload = vec![Some(cw()), None, Some(super::wire::void_codeword(1))];
-    let rx = RxBurst { header, payload, snr_db: 30.0, end_sample: 0, level: Default::default() };
-    net.inject(b, A, &rx);
+    net.inject(b, A, &rx(header, vec![Some(cw()), None, Some(super::wire::void_codeword(1))]));
     let e = net.expect(1.0, heard(b, Kind::Data));
     assert!(matches!(e, Event::Heard { codewords_ok: 1, .. }), "{e:?}");
     // On the air: every codeword lost.
     let mut net = Net::new(33, 0.0, 1.0);
-    net.connect(A, "LA1AAA", "LA2BBB-1", &[]).unwrap();
+    net.connect(A, "LA1AAA", "LA2BBB-1", &[]);
     let e = net.expect(5.0, heard(b, Kind::ConnectReq));
     assert!(matches!(e, Event::Heard { codewords_ok: 0, .. }), "{e:?}");
 }
