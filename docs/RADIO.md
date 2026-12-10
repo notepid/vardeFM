@@ -63,7 +63,8 @@ your user needs to be in group `gpio` (the default user already is):
    settings / `alsamixer`), the radio's data/mic gain or `--tx-gain`, until the
    deviation is about 2.5 kHz (narrow, mic input) or 3 kHz (wide, data port).
    Without a deviation meter, start low and raise it until a second radio's
-   `monitor` shows a clean, steady level.
+   `monitor` shows a clean, steady level. If you run the modem with `--tx-gain`,
+   give `tone` the same `--tx-gain` so the tone goes out at the modem's peak level.
    ```powershell
    .\vardefm tone --audio-out "USB Audio" --ptt cm108 --seconds 10
    ```

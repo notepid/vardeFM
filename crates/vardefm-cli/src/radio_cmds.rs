@@ -82,7 +82,27 @@ pub fn ptt_test(spec: &str, seconds: f32) -> Res {
     Ok(())
 }
 
-pub fn tone(audio_out: Option<&str>, channel: Channel, spec: &str, freq: f32, level: f32, seconds: f32) -> Res {
+/// The tone's amplitude: `level` scaled by `tx_gain`, as the modem scales its audio.
+fn tone_amplitude(level: f32, tx_gain: f32) -> Result<f32, String> {
+    for (name, v) in [("--level", level), ("--tx-gain", tx_gain)] {
+        if !(v.is_finite() && v >= 0.0) {
+            return Err(format!("{name} must be 0 or more"));
+        }
+    }
+    Ok(level * tx_gain)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn tone(
+    audio_out: Option<&str>,
+    channel: Channel,
+    spec: &str,
+    freq: f32,
+    level: f32,
+    tx_gain: f32,
+    seconds: f32,
+) -> Res {
+    let level = tone_amplitude(level, tx_gain)?;
     let spec: PttSpec = spec.parse()?;
     let stop = stop_flag();
     let mut ptt = vardefm_ptt::open(&spec).map_err(e)?;
@@ -93,6 +113,9 @@ pub fn tone(audio_out: Option<&str>, channel: Channel, spec: &str, freq: f32, le
         out.name,
         ptt.describe()
     );
+    if level > 1.0 {
+        println!("Warning: level x tx-gain is above full scale; the tone will clip.");
+    }
     println!("Set the sound card or radio level so this tone gives full FM deviation:");
     println!("about 2.5 kHz on the mic input (narrow) or 3 kHz on the data port (wide).");
     let n = (seconds * RATE as f32) as usize;
@@ -165,4 +188,21 @@ pub fn decode(path: &str, mode: &str) -> Res {
     }
     println!("{count} bursts decoded");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::tone_amplitude;
+
+    #[test]
+    fn tx_gain_scales_the_tone() {
+        assert_eq!(tone_amplitude(0.5, 0.4), Ok(0.2));
+        assert_eq!(tone_amplitude(1.0, 1.0), Ok(1.0));
+    }
+
+    #[test]
+    fn bad_levels_are_refused() {
+        assert!(tone_amplitude(1.0, -0.1).unwrap_err().contains("--tx-gain"));
+        assert!(tone_amplitude(f32::NAN, 1.0).unwrap_err().contains("--level"));
+    }
 }

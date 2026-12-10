@@ -6,6 +6,11 @@ run the same minor version.
 
 ## [Unreleased]
 
+### Fixed
+- **`tone` takes `--tx-gain`.** `vardefm tone --tx-gain <x>` sends the tone at
+  `--level` times `<x>`, as `modem --tx-gain` scales the modem audio, so the tone
+  checks the level the modem will send. Before, `tone` had no such option.
+
 ## [0.3.3] - 2026-12-06
 
 On-air compatible with 0.3.0 to 0.3.2; see the note on mixed versions under "Connecting
