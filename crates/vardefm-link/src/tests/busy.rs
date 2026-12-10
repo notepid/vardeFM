@@ -72,28 +72,6 @@ fn infinite_busy_timeout_never_drops() {
 }
 
 #[test]
-fn busy_timeout_setting_is_raised_to_a_floor_and_bad_values_rejected() {
-    let modem = Arc::new(Modem::new(OfdmParams::narrow(), 0.1));
-    let cfg = |s: f64| LinkConfig { busy_timeout_s: s, ..LinkConfig::default() };
-    let with = |s: f64| Link::new(modem.clone(), cfg(s), 1);
-    let mut last = 0.0;
-    for hops in 0..=MAX_DIGIS as u8 {
-        // 0 gives the floor: more than a burst, and longer with every hop.
-        let floor = with(0.0).busy_timeout_s(hops);
-        assert!(floor > with(0.0).max_burst_s && floor > last, "hops {hops}: {floor}");
-        last = floor;
-        assert_eq!(with(floor / 2.0).busy_timeout_s(hops), floor);
-        assert_eq!(with(floor + 100.0).busy_timeout_s(hops), floor + 100.0);
-        assert_eq!(with(f64::INFINITY).busy_timeout_s(hops), f64::INFINITY);
-    }
-    for bad in [-1.0, f64::NEG_INFINITY, f64::NAN] {
-        let m = modem.clone();
-        let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| Link::new(m, cfg(bad), 1)));
-        assert!(made.is_err(), "busy_timeout_s {bad} accepted");
-    }
-}
-
-#[test]
 fn idle_session_survives_a_busy_channel_until_its_keepalive_is_due() {
     // Neither end has anything to send, and other stations hold the channel for longer
     // than the busy timeout. Nothing is held back until the keepalive is due, so the

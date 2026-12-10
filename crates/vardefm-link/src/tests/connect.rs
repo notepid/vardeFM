@@ -347,48 +347,6 @@ fn called_station_answers_only_its_callers_repeated_request() {
 }
 
 #[test]
-fn caller_gives_up_within_the_called_stations_connect_window() {
-    // The called station resends its ConnectAck only while the caller could still be
-    // retrying its ConnectReq. That window is computed on the called station's side, so
-    // check it against a caller that really retries until it gives up, nobody answering.
-    for digis in [&[][..], &["LA3DDD"], &["LA3DDD", "LA4EEE-2"]] {
-        for seed in 0..5 {
-            let mut net = Net::chain(seed, 0.0, digis, LinkConfig::default());
-            let b = net.b();
-            net.nodes[b].dead = true;
-            net.nodes[A].node.link.connect(0.0, "LA1AAA", "LA2BBB-1", &via(digis)).unwrap();
-            let gave_up = net.run_until(300.0, |n| n.nodes[A].node.link.is_idle());
-            let window = net.nodes[A].node.link.connect_window_s(digis.len() as u8);
-            assert!(
-                gave_up <= window,
-                "via {digis:?}, seed {seed}: gave up after {gave_up:.1} s, window {window:.1} s"
-            );
-        }
-    }
-    // The called station's own bursts hold the caller's retries back: the channel is
-    // busy with one of its longest bursts just as each retry is due.
-    let mut net = Net::new(0, 0.0, 0.0);
-    let b = net.b();
-    net.nodes[b].dead = true;
-    let longest = net.nodes[A].node.link.max_burst_s;
-    net.nodes[A].node.link.connect(0.0, "LA1AAA", "LA2BBB-1", &[]).unwrap();
-    let mut held = 0;
-    while !net.nodes[A].node.link.is_idle() {
-        assert!(net.now < 300.0, "caller never gave up");
-        if let State::Connecting { attempts, next_tx, sending: false, .. } = net.nodes[A].node.link.state {
-            if attempts > held && net.now >= next_tx - 0.05 {
-                held = attempts;
-                net.history.push((b, net.now - 0.1, net.now - 0.1 + longest));
-            }
-        }
-        net.step();
-    }
-    let window = net.nodes[A].node.link.connect_window_s(0);
-    assert!(held >= 4, "held back {held} retries");
-    assert!(net.now <= window, "held back: gave up after {:.1} s, window {window:.1} s", net.now);
-}
-
-#[test]
 fn another_callers_request_does_not_disturb_a_data_retry() {
     // A called station is waiting to resend unanswered data when another caller's
     // ConnectReq arrives under the same session id. Its retry must go out as planned,
