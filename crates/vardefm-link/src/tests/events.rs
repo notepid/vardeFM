@@ -302,6 +302,9 @@ fn host_events_follow_the_call_that_caused_them() {
 fn abort_ended_is_logged_after_a_disc_ack_goes_out() {
     let mut net = quiet_session(30, &[]);
     let b = net.b();
+    // Both Discs start at the same instant. A Disc waits no retry slots, so the two
+    // part only if each end hears the other's retry before its own back-off runs out.
+    net.key_up_s = 0.1;
     net.abort(A);
     net.abort(b);
     net.run_until(60.0, |n| !n.aborting(A) && !n.aborting(b));

@@ -280,6 +280,68 @@ and checked by the `fer_gate` test. That file is the reference; roughly, the poi
   0–0.4 s, and longer while the channel is busy). A retry not yet sent gives way when the
   channel turns busy: that is most likely the peer's own retry, which is answered instead.
   After 8 consecutive failures the link is lost.
+- **Retry slots (direct sessions):** a station that keys up is heard as a busy channel
+  only after its leader has started and the other station's busy detector has reacted,
+  about 0.5–0.6 s with a handheld. Two stations that decide to send within that time of
+  each other cannot give way: both bursts are lost, and with equal waits every retry
+  would be too. So a `Data` retry waits whole slots on top of the wait above. A slot is
+  0.7 s, or the station's own `txdelay` + 0.4 s if that is longer. A station cannot
+  know its peer's `txdelay` and takes it to be like its own: against a peer with a
+  longer leader than that, the slots part the two less well.
+  - The called station waits 3 slots (2.1 s) longer than the caller before every
+    `Data` retry. When both ends started together, the caller's retry is on the air by
+    then, and the called station answers it instead of sending its own. This orders
+    the two ends only when both are at the same retry. An end counts its retries from
+    the last burst it decoded, so after a lost answer the caller can be at its third or
+    a later retry while the called station is at its first, and the caller's random
+    slots can then fall on the called station's 3 (one draw in 4, later one in 8). Both
+    draw again for the next retry.
+  - From the second retry on, both ends also wait a random whole number of slots: 0–1
+    before the second retry, 0–3 before the third, 0–7 before each later one. This
+    parts stations the roles do not: two callers of different sessions on one channel,
+    or a peer without these rules. The random 0–0.4 s of the wait above is kept, so two
+    retries one slot apart start 0.3–1.1 s apart, and for 28 % of the draws closer than
+    the 0.6 s it can take to hear each other. It is kept because it parts stations that
+    drew the same slot and hear each other sooner: without it the simulation below is
+    slower for those (two sessions with busy heard after 0.1 s: 21 s instead of 16 s).
+  - A retry that gave way to a busy channel, with nothing decoded from the peer since,
+    goes out once the channel is clear, after one slot (an answer to the burst that
+    just ended starts 0.2 s after it and is not heard at once) plus the slots of the
+    next retry. If the channel is busy again when those are over, the retry gives way
+    again. The slots are the station's own choice, so the time it spends in them on a
+    clear channel does not count towards the busy timeout; the time the channel is
+    busy during them does.
+  - Not for a resent `ConnectAck`, nor for a burst sent while the `ConnectAck` is
+    still being resent (the caller repeats its request on its own timer, and a late
+    `ConnectAck` leaves the session half open), nor for `Disc`. Sessions through
+    digipeaters keep the waits of section 3.4.
+  - Two `Disc`s that start together (both hosts disconnect or abort at the same
+    moment) are therefore parted only by the random 0–0.4 s. Where a station is heard
+    later than that, they can collide on all 4 tries, and no `DiscAck` is sent. Each
+    end then closes on its own, after its last `Disc` or at the abort's deadline.
+  - The slots also lengthen the time until a dead link is given up: the 8 retries take
+    up to 27 s longer from the caller (14 s on average) and 17 s more than that from
+    the called station, and longer still with a `txdelay` above 0.3 s. VardeFM has no
+    timer above the link that this runs into; a host program with its own timeout for
+    a silent session may need it raised.
+  - **Mixed versions:** this is timing only, so every version works with every other.
+    Up to 0.3.3 both ends wait the same time. If only the called station has the
+    slots, the session recovers as two new stations do. If only the caller has them,
+    the first retry can collide again, and from the second retry on the caller's random
+    slots part the two only when it draws one or more: in the simulation below the
+    data takes about twice as long (20.7 s, worst 38.8 s) and no session was lost, 2
+    of 200 at 25 % burst loss. Two sessions on one channel are safe only when the
+    stations that start together have the slots. With old called stations 48 of 200
+    lost a session when A, B and C sent (3 when A and C did, 20 when B and C did); with
+    old callers, 184 and 162 of 200 when both callers sent, as nothing parts two old
+    callers, and none when B and C did.
+  - In the link simulation, with busy heard 0.6 s after key-up and both ends of a quiet
+    session given 2 kB at the same instant, 141 of 200 sessions were lost before, none
+    with the slots, and all data is through 10 s later.
+    With a second session on the channel starting at the same instant, 199 or 200 of
+    200 lost a session before, none with the slots, though the data then takes 14 to
+    34 s on average. With no collision, a 2 kB transfer at 25 % burst loss takes 4.2 s
+    as before from the caller, and 4.8 s instead of 4.2 s from the called station.
 - **Keepalive:** a quiet link is probed with a POLL burst after 30 s (caller) or 45 s
   (called station).
 
@@ -408,8 +470,9 @@ not on-air compatible with VARA FM digipeaters.
   relative to the caller's, than the last one did, so within a few retries it hears the
   caller's retry and answers it. The wait is about 21 s and 36.5 s for 1 and 2
   digipeaters in narrow mode after a short burst (17 and 32.5 s after a full burst;
-  16–34 s wide). The caller's waits, direct sessions and `Disc` retries are unchanged
-  (a digipeater forgets the session 60 s after the DiscAck). A quiet routed link is probed
+  16–34 s wide). The caller's waits and `Disc` retries are unchanged
+  (a digipeater forgets the session 60 s after the DiscAck), and direct sessions have
+  the retry slots of section 3.2 instead. A quiet routed link is probed
   after the larger of the usual keepalive and twice the called station's longest wait.
 - **Limits:** `req_level` is measured on the last hop only. A weak first hop still lowers
   the level through failed (void) codewords, but the level can settle above what that hop
