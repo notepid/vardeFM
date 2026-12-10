@@ -105,7 +105,7 @@ enum Cmd {
         /// narrow (mic/speaker) or wide (9600 data port)
         #[arg(long, default_value = "narrow")]
         mode: String,
-        /// Input sound card (any unique part of its name; default: system default)
+        /// Input sound card (any unique part of its name, or its id from `vardefm devices`; default: system default)
         #[arg(long)]
         audio_in: Option<String>,
         /// Output sound card (default: system default)

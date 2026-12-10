@@ -51,7 +51,9 @@ your user needs to be in group `gpio` (the default user already is):
    ```
    This lists sound cards, CM108-type PTT devices and serial ports. Sound cards
    are chosen with `--audio-in` / `--audio-out` and any unique part of the name,
-   e.g. `--audio-in "USB Audio"`.
+   e.g. `--audio-in "USB Audio"`. If several entries share a name (on Linux one
+   card shows up as `hw`, `plughw`, `dmix` and more), give the id shown in `[ ]`
+   instead, e.g. `--audio-out "plughw:CARD=Device,DEV=0"`.
 
 2. **Check PTT.** The radio should transmit for 2 seconds.
    ```powershell

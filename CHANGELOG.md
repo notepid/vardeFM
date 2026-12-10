@@ -8,6 +8,17 @@ run the same minor version.
 
 On-air compatible with 0.3.0 to 0.3.3: only retry timing changed.
 
+### Added
+- **`vardefm devices` shows each sound card's id, and `--audio-in` / `--audio-out`
+  accept it.** On Linux one card shows up many times under the same name (ALSA's
+  `hw`, `plughw`, `dmix`, `front` and more), so a name could not say which one to
+  open. The id is the audio system's own: the ALSA device name (e.g.
+  `plughw:CARD=Device,DEV=0`), the Windows endpoint id or the macOS device UID.
+
+### Changed
+- `vardefm_audio::list_devices` returns `DeviceInfo` (name and id) instead of plain
+  names.
+
 ### Fixed
 - **Both ends sending at the same moment no longer lose the session.** A station that
   keys up is heard as a busy channel only about half a second later. When both ends of
