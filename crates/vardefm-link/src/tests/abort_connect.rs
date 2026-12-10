@@ -141,6 +141,42 @@ fn a_connect_after_the_abort_disc_does_not_key_up_into_the_disc_ack() {
     }
 }
 
+/// B misses the abort's one Disc (switched off until B's neighbour, A or the last
+/// digipeater, has sent it), and A redials B at once. B is still in the old session, and
+/// quiet. A's ConnectReq, from B's peer under a new id, tells B the old session is over:
+/// B closes it, telling its host, and takes the call.
+#[test]
+fn a_redial_connects_when_the_peer_missed_the_one_disc() {
+    for digis in [&[][..], &["LA3DDD"][..], &["LA3DDD", "LA4EEE"][..]] {
+        for seed in 400..405u32 {
+            let case = format!("via {digis:?}, seed {seed}");
+            let mut net = quiet_session(seed, digis);
+            let b = net.b();
+            let old = session_id(&net);
+            let t0 = net.now;
+            net.nodes[b].dead = true;
+            net.nodes[A].node.link.abort(t0);
+            net.nodes[A].node.link.connect(t0, "LA1AAA", "LA2BBB-1", &via(digis)).unwrap();
+            let sent =
+                run_for(&mut net, 30.0, |n| !sent_by(n, A, Kind::Disc, t0).is_empty() && n.nodes[A].tx.is_none());
+            assert!(sent, "{case}: A's Disc never went");
+            // A digipeater's repeat is the first burst it sends after A's Disc.
+            let disc_end = sent_by(&net, A, Kind::Disc, t0)[0].1;
+            let repeated = |n: &Net| digis.is_empty() || n.history.iter().any(|h| h.0 == b - 1 && h.1 >= disc_end);
+            let sent = run_for(&mut net, 10.0, |n| repeated(n) && n.nodes[b - 1].tx.is_none());
+            assert!(sent, "{case}: the last digipeater never repeated the Disc");
+            let back = net.now + 0.3;
+            net.run_until(5.0, |n| n.now >= back);
+            net.nodes[b].dead = false;
+            let new = |n: &Net, i: usize| matches!(&n.nodes[i].node.link.state, State::Connected(s) if s.id != old);
+            let connected = run_for(&mut net, 60.0, |n| new(n, A) && new(n, b));
+            assert!(connected, "{case}: the redial did not connect within 60 s");
+            assert!(sent_by(&net, b, Kind::DiscAck, t0).is_empty(), "{case}: B heard the Disc after all");
+            assert_eq!(disconnects(&net, b), 1, "{case}: B's host was not told the old session ended");
+        }
+    }
+}
+
 /// Our answers to the aborted session are no progress for what a busy channel holds
 /// back: a CONNECT under a carrier is dropped at the busy timeout, though the aborted
 /// session's peer keeps sending and gets a Disc each time.

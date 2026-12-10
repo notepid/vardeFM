@@ -232,3 +232,132 @@ fn a_call_over_another_route_with_the_aborted_id_connects() {
     let direct = connect_burst(Kind::ConnectReq, id, ("LA1AAA", "LA2BBB-1"), &[], false, 0);
     assert!(!takes_call(&mut net, t0 + 1.0, &direct, "LA1AAA", "LA2BBB-1"), "the aborted call was taken again");
 }
+
+/// A called station whose peer starts a new call to it, under a new id and over the
+/// session's path, takes that call: the peer has left the old session. A ConnectReq with
+/// a new id from anyone else, to another of our call signs, or over another path,
+/// changes nothing.
+#[test]
+fn a_new_call_from_our_peer_ends_our_session() {
+    let mut net = quiet_session(412, &[]);
+    let b = net.b();
+    net.nodes[b].node.link.set_mycalls(vec!["LA2BBB-1".into(), "LA2BBB-2".into()]);
+    let old = called_id(&net);
+    let other = old % 255 + 1;
+    let now = net.now;
+    for (src, dst, digis, route) in [
+        ("LA9ZZZ", "LA2BBB-1", &[][..], 0),
+        ("LA1AAA", "LA2BBB-2", &[][..], 0),
+        // Through a digipeater, as it arrives once repeated (route field 2).
+        ("LA1AAA", "LA2BBB-1", &["LA3DDD"][..], 2),
+    ] {
+        let req = connect_burst(Kind::ConnectReq, other, (src, dst), digis, false, route);
+        assert!(!takes_call(&mut net, now, &req, src, dst), "{src} to {dst} via {digis:?} was taken");
+        assert_eq!(called_id(&net), old, "{src} to {dst} via {digis:?} ended the session");
+    }
+    let req = connect_burst(Kind::ConnectReq, other, ("LA1AAA", "LA2BBB-1"), &[], false, 0);
+    assert!(takes_call(&mut net, now, &req, "LA1AAA", "LA2BBB-1"), "our peer's new call was not taken");
+    assert_eq!(called_id(&net), other);
+    assert_eq!(net.nodes[b].node.link.events.iter().filter(|e| **e == LinkEvent::Disconnected).count(), 1);
+}
+
+/// With LISTEN off, our peer's new call still ends the session, as the peer has left it,
+/// but is not taken.
+#[test]
+fn a_new_call_from_our_peer_ends_our_session_with_listen_off() {
+    let mut net = quiet_session(413, &[]);
+    let b = net.b();
+    net.nodes[b].node.link.set_listen(false);
+    let other = called_id(&net) % 255 + 1;
+    let req = connect_burst(Kind::ConnectReq, other, ("LA1AAA", "LA2BBB-1"), &[], false, 0);
+    let link = &mut net.nodes[b].node.link;
+    let ev0 = link.events.len();
+    link.on_burst(net.now, &req);
+    let events = &link.events[ev0..];
+    assert_eq!(events, [LinkEvent::Disconnected], "events on the redial: {events:?}");
+    assert!(matches!(link.state, State::Idle));
+}
+
+/// As above, from the caller's side, through two digipeaters: the peer's new call lists
+/// the path from the peer, so it must be ours reversed. The path in our order is another
+/// path, and changes nothing.
+#[test]
+fn a_new_call_from_the_called_peer_must_come_over_our_path_reversed() {
+    let digis = ["LA3DDD", "LA4EEE"];
+    let mut net = quiet_session(414, &digis);
+    net.nodes[A].node.link.set_listen(true);
+    let old = session_id(&net);
+    let other = old % 255 + 1;
+    let now = net.now;
+    let take = |net: &mut Net, path: &[&str]| {
+        let link = &mut net.nodes[A].node.link;
+        let ev0 = link.events.len();
+        // As it arrives once both digipeaters have repeated it (route field 3).
+        link.on_burst(now, &connect_burst(Kind::ConnectReq, other, ("LA2BBB-1", "LA1AAA"), path, false, 3));
+        link.events[ev0..].iter().any(|e| matches!(e, LinkEvent::Connected { .. }))
+    };
+    assert!(!take(&mut net, &digis), "the call over our path in our order was taken");
+    assert_eq!(session_id(&net), old, "the call over our path in our order ended the session");
+    assert!(take(&mut net, &["LA4EEE", "LA3DDD"]), "the call over our path reversed was not taken");
+    let State::Connected(s) = &net.nodes[A].node.link.state else { panic!("A is not connected") };
+    assert_eq!((s.id, s.route.caller), (other, false));
+}
+
+/// A redial over our path reversed counts only as it arrives after every digipeater: a
+/// copy heard directly from the caller, or after the first digipeater, is not the
+/// peer's call to us, and leaves the session alone.
+#[test]
+fn a_redial_heard_part_way_along_the_path_changes_nothing() {
+    let digis = ["LA3DDD", "LA4EEE"];
+    let mut net = quiet_session(449, &digis);
+    net.nodes[A].node.link.set_listen(true);
+    let old = session_id(&net);
+    let other = old % 255 + 1;
+    let now = net.now;
+    for route in [0, 1, 2] {
+        let link = &mut net.nodes[A].node.link;
+        link.on_burst(
+            now,
+            &connect_burst(Kind::ConnectReq, other, ("LA2BBB-1", "LA1AAA"), &["LA4EEE", "LA3DDD"], false, route),
+        );
+        assert_eq!(session_id(&net), old, "route field {route}: the redial ended the session");
+    }
+}
+
+/// The redial rule cannot be set off by a request older than the session it would end.
+/// A's host gives up a call just as its ConnectReq has gone out, and calls again under
+/// a new id. A digipeater repeats each request one turnaround after hearing it, busy
+/// channel or not, so the older request always reaches B first: B takes it, then takes
+/// the newer one in its place, and the session on the newer id stays up.
+#[test]
+fn a_given_up_call_reaches_the_called_station_before_the_redial() {
+    for digis in [&[][..], &["LA3DDD"][..], &["LA3DDD", "LA4EEE"][..]] {
+        for seed in 426..431u32 {
+            let case = format!("via {digis:?}, seed {seed}");
+            let mut net = Net::chain(seed, 0.0, digis, LinkConfig { keepalive_s: 600.0, ..LinkConfig::default() });
+            let b = net.b();
+            net.nodes[A].node.link.connect(0.0, "LA1AAA", "LA2BBB-1", &via(digis)).unwrap();
+            net.run_until(10.0, |n| !sent_by(n, A, Kind::ConnectReq, 0.0).is_empty() && n.nodes[A].tx.is_none());
+            let State::Connecting { session: first, .. } = net.nodes[A].node.link.state else {
+                panic!("{case}: A is not connecting")
+            };
+            let t0 = net.now;
+            net.nodes[A].node.link.abort(t0);
+            net.nodes[A].node.link.connect(t0, "LA1AAA", "LA2BBB-1", &via(digis)).unwrap();
+            let on = |n: &Net, i: usize| match &n.nodes[i].node.link.state {
+                State::Connected(s) => Some(s.id),
+                _ => None,
+            };
+            let connected = run_for(&mut net, 120.0, |n| on(n, A).is_some() && on(n, A) == on(n, b));
+            assert!(connected, "{case}: the second call did not connect");
+            let id = on(&net, A).unwrap();
+            assert_ne!(id, first, "{case}: the second call reused the first call's id");
+            // B took the first call, then the second in its place.
+            assert_eq!(disconnects(&net, b), 1, "{case}: B's events {:?}", net.nodes[b].events);
+            let settled = net.now + 60.0;
+            net.run_until(90.0, |n| n.now >= settled);
+            assert_eq!((on(&net, A), on(&net, b)), (Some(id), Some(id)), "{case}: the session did not stay up");
+            assert_eq!(disconnects(&net, b), 1, "{case}: B's events {:?}", net.nodes[b].events);
+        }
+    }
+}

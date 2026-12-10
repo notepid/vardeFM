@@ -342,6 +342,18 @@ and checked by the `fer_gate` test. That file is the reference; roughly, the poi
     bitmap is empty. Because the `Disc` follows DISCONNECTED, the radio may key briefly
     after DISCONNECTED. The on-air format is unchanged, and an older peer closes on the
     `Disc` as before.
+- **A call from our peer under a new session id** ends our session with it: the peer
+  has left it (it may have aborted it, its one `Disc` lost on the way to us, and
+  redialled). Everything must match: the call is from our session's peer, to our call
+  sign, over our session's path (as the request lists it, from the caller: our path if
+  the peer called us before, our path reversed if we called it). The station reports
+  DISCONNECTED and then handles the call as when idle: it takes it if listening. The
+  session ends even if the station is not listening, since the peer has left it. A call
+  over another path, or from or to anyone else, leaves the session alone. A station
+  older than this rule (0.3.3 and before) ignores the redial while it is still in the
+  old session. The redial gets through only after that station's next burst draws our
+  `Disc` (its keepalive: by default 30 s after it last heard us, 45 s on the called
+  side), if the redial is still retrying by then.
 - **CONNECT right after ABORT** starts at once. Its first `ConnectReq` waits while the
   aborted session's `Disc` is still to go, and during that `Disc`'s answer wait (1.2 s
   direct, longer through digipeaters), which the peer's `DiscAck` ends early. A peer
