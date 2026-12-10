@@ -128,8 +128,7 @@ fn abort_just_after_our_burst(seed: u32, lose_reply: bool) {
             discs[0].0
         );
     } else {
-        // B's answer reaches A 0.02 s after it ends (the fake channel's delay).
-        let slot = reply.1 + 0.02 + turnaround;
+        let slot = reply.1 + AIR_DELAY_S + turnaround;
         assert!(
             discs[0].0 >= slot - 2.0 * DT && discs[0].0 <= slot + 3.0 * DT,
             "{what}: Disc at {:.2}, A's answer slot at {slot:.2}",
@@ -150,209 +149,6 @@ fn abort_just_after_our_burst_waits_for_the_peers_answer() {
 #[test]
 fn abort_just_after_our_burst_whose_answer_is_lost_sends_the_disc_on_a_clear_channel() {
     abort_just_after_our_burst(204, true);
-}
-
-/// An ABORT whose Disc is never answered (B switched off) sends 4 Discs, spaced as
-/// DISCONNECT's are: each waits `response_wait` for a DiscAck, then up to
-/// RETRY_BACKOFF_S more. Then A sends nothing more, and its host hears DISCONNECTED
-/// only the once.
-#[test]
-fn an_unanswered_abort_disc_is_sent_four_times() {
-    let mut net = quiet_session(207, &[]);
-    let b = net.b();
-    net.nodes[b].dead = true;
-    let t0 = net.now;
-    net.nodes[A].node.link.abort(t0);
-    net.run_until(60.0, |n| n.now >= t0 + 40.0);
-    let discs = sent_by(&net, A, Kind::Disc, t0);
-    assert_eq!(discs.len(), 4, "A's Discs at {discs:.2?}");
-    let link = &net.nodes[A].node.link;
-    let disc_s = link.modem.burst_seconds(0, 0) as f64;
-    let lo = disc_s + link.response_wait(0, disc_s);
-    let hi = lo + RETRY_BACKOFF_S;
-    for w in discs.windows(2) {
-        let gap = w[1].0 - w[0].0;
-        assert!(gap >= lo - DT && gap <= hi + 3.0 * DT, "Discs {gap:.2} s apart, want {lo:.2}..{hi:.2}: {discs:.2?}");
-    }
-    // DISCONNECT, for comparison, also sends its Disc 4 times.
-    let by_disconnect = unanswered_bursts(&[], 207, A, Kind::Disc, |l, t| l.disconnect(t));
-    assert_eq!(by_disconnect.len(), discs.len(), "DISCONNECT's Discs at {by_disconnect:.2?}");
-    assert!(!net.sent.iter().any(|s| s.0 == A && s.1 > discs[3].1), "A sent after its last Disc");
-    assert_eq!(disconnects(&net, A), 1);
-}
-
-/// `is_idle` means nothing in progress and nothing left to send. After ABORT the host
-/// hears DISCONNECTED at once, but the link is not idle while its Disc is still to be
-/// sent or repeated. It is idle once the Disc exchange ends (here, after all 4 Discs
-/// went unanswered).
-#[test]
-fn is_idle_only_once_the_abort_disc_exchange_ends() {
-    let mut net = quiet_session(343, &[]);
-    let b = net.b();
-    net.nodes[b].dead = true;
-    let t0 = net.now;
-    net.nodes[A].node.link.abort(t0);
-    assert!(net.nodes[A].node.link.events.contains(&LinkEvent::Disconnected), "no DISCONNECTED at the ABORT");
-    assert!(!net.nodes[A].node.link.is_idle(), "idle at the ABORT, with its Disc still to be sent");
-    // After the first Disc, while A waits for its DiscAck.
-    net.run_until(30.0, |n| n.now >= t0 + 1.5);
-    assert_eq!(sent_by(&net, A, Kind::Disc, t0).len(), 1, "A's first Disc");
-    assert!(!net.nodes[A].node.link.is_idle(), "idle with its Disc repeats still to come");
-    net.run_until(60.0, |n| n.nodes[A].node.link.is_idle());
-    assert!(matches!(net.nodes[A].node.link.state, State::Idle), "is_idle() before the abort ended");
-    assert_eq!(sent_by(&net, A, Kind::Disc, t0).len(), 4, "idle before all 4 Discs went");
-    assert_eq!(disconnects(&net, A), 1);
-}
-
-/// ABORT on a channel jammed for longer than the busy timeout: the Disc gives way to the
-/// carrier like any burst we start, and the abort ends at the busy timeout. No Disc
-/// had gone, so A sends the one parting Disc a session dropped at the busy timeout
-/// gets, once the carrier ends (within the busy timeout again), and B closes on it.
-#[test]
-fn a_jammed_channel_ends_the_abort_and_its_disc_follows_the_carrier() {
-    let mut net = quiet_session(208, &[]);
-    let b = net.b();
-    let t0 = net.now;
-    let timeout = net.nodes[A].node.link.busy_timeout_s(0);
-    let end = t0 + timeout + 5.0;
-    // B's carrier, from just before the ABORT: A hears the channel busy, B hears nothing.
-    net.history.push((b, t0 - 0.2, end));
-    net.nodes[A].node.link.abort(t0);
-    net.run_until(200.0, |n| n.now >= t0 + timeout - 1.0);
-    assert!(matches!(net.nodes[A].node.link.state, State::Aborting(_)), "the abort ended before the busy timeout");
-    net.run_until(200.0, |n| n.now >= t0 + timeout + 1.0);
-    assert!(matches!(net.nodes[A].node.link.state, State::Idle), "the abort did not end at the busy timeout");
-    net.run_until(200.0, |n| n.now >= end + 30.0);
-    let discs = sent_by(&net, A, Kind::Disc, t0);
-    let into: Vec<_> = discs.iter().filter(|d| d.0 < end).collect();
-    assert!(into.is_empty(), "Disc into the carrier (until {end:.2}): {into:.2?}");
-    assert_eq!(discs.len(), 1, "A sent no Disc, or more than one, after the carrier: {discs:.2?}");
-    assert_eq!((disconnects(&net, A), disconnects(&net, b)), (1, 1));
-}
-
-/// A session through `digis` with `busy_timeout_s` infinite (the drop turned off), and
-/// the deadline an ABORT of it would get with `busy_timeout_s` 0 instead: the
-/// clear-channel case, as with it infinite.
-fn session_with_the_busy_timeout_off(seed: u32, digis: &[&str]) -> (Net, f64) {
-    let cfg = LinkConfig { busy_timeout_s: f64::INFINITY, ..LinkConfig::default() };
-    let mut net = quiet_session_with(seed, digis, cfg);
-    let link = &mut net.nodes[A].node.link;
-    let State::Connected(s) = &link.state else { panic!("A is not connected") };
-    let route = s.route.clone();
-    link.cfg.busy_timeout_s = 0.0;
-    let deadline = link.abort_s(&route);
-    link.cfg.busy_timeout_s = f64::INFINITY;
-    (net, deadline)
-}
-
-/// With the busy timeout turned off, ABORT on a jammed channel still ends, at the
-/// deadline `busy_timeout_s` 0 gives, and the CONNECT waiting for it starts then. No
-/// Disc goes into the carrier, and the parting Disc is dropped as the CONNECT starts:
-/// when the carrier ends, the ConnectReq goes out, and no Disc, then or later.
-#[test]
-fn with_the_busy_timeout_off_a_jammed_abort_ends_and_the_waiting_connect_starts() {
-    let (mut net, deadline) = session_with_the_busy_timeout_off(351, &[]);
-    let b = net.b();
-    let t0 = net.now;
-    // Within the parting Disc's window (the deadline again), so only the CONNECT's start
-    // can drop it.
-    let end = t0 + deadline + 5.0;
-    // B's carrier, from just before the ABORT: A hears the channel busy, B hears nothing.
-    net.history.push((b, t0 - 0.2, end));
-    net.nodes[A].node.link.abort(t0);
-    net.nodes[A].node.link.connect(t0, "LA1AAA", "LA2BBB-1", &[]).expect("CONNECT accepted after ABORT");
-    net.run_until(200.0, |n| n.now >= t0 + deadline - 1.0);
-    assert!(matches!(net.nodes[A].node.link.state, State::Aborting(_)), "the abort ended before its deadline");
-    net.run_until(200.0, |n| n.now >= t0 + deadline + 1.0);
-    assert!(
-        matches!(net.nodes[A].node.link.state, State::Connecting { .. }),
-        "the waiting CONNECT did not start at the abort's deadline ({deadline:.1} s after the ABORT)"
-    );
-    net.run_until(200.0, |n| n.now >= end + 10.0);
-    let discs = sent_by(&net, A, Kind::Disc, t0);
-    assert!(discs.is_empty(), "A's Discs at {discs:.2?}, carrier until {end:.2}");
-    let reqs = sent_by(&net, A, Kind::ConnectReq, t0);
-    assert!(
-        !reqs.is_empty() && reqs[0].0 >= end,
-        "A's ConnectReqs at {reqs:.2?}: none after the carrier (until {end:.2}), or one into it"
-    );
-    assert_eq!(disconnects(&net, A), 1);
-}
-
-/// With the busy timeout turned off, a jammed abort with no CONNECT waiting ends at its
-/// deadline, and its parting Disc follows a carrier that ends within that deadline
-/// again: once, and B closes on it.
-#[test]
-fn with_the_busy_timeout_off_the_parting_disc_follows_a_short_carrier() {
-    let (mut net, deadline) = session_with_the_busy_timeout_off(352, &[]);
-    let b = net.b();
-    let t0 = net.now;
-    let end = t0 + deadline + 5.0;
-    net.history.push((b, t0 - 0.2, end));
-    net.nodes[A].node.link.abort(t0);
-    net.run_until(200.0, |n| n.now >= t0 + deadline + 1.0);
-    assert!(matches!(net.nodes[A].node.link.state, State::Idle), "the abort did not end at its deadline");
-    net.run_until(200.0, |n| n.now >= end + 30.0);
-    let discs = sent_by(&net, A, Kind::Disc, t0);
-    assert!(discs.len() == 1 && discs[0].0 >= end, "A's Discs at {discs:.2?}, carrier until {end:.2}");
-    assert_eq!((disconnects(&net, A), disconnects(&net, b)), (1, 1));
-}
-
-/// As above, but the carrier outlasts the parting Disc's window (the abort's deadline
-/// again): the Disc is dropped, not sent whenever the channel next goes quiet, where it
-/// could end a later session that got the same id.
-#[test]
-fn with_the_busy_timeout_off_the_parting_disc_expires() {
-    let (mut net, deadline) = session_with_the_busy_timeout_off(353, &[]);
-    let b = net.b();
-    let t0 = net.now;
-    let end = t0 + 2.0 * deadline + 5.0;
-    net.history.push((b, t0 - 0.2, end));
-    net.nodes[A].node.link.abort(t0);
-    net.run_until(300.0, |n| n.now >= end + 30.0);
-    let discs = sent_by(&net, A, Kind::Disc, t0);
-    assert!(discs.is_empty(), "A's Discs at {discs:.2?}, carrier until {end:.2}");
-    assert!(matches!(net.nodes[A].node.link.state, State::Idle));
-    assert_eq!(disconnects(&net, A), 1);
-}
-
-/// Every Disc of an abort counts toward the 4, the ones sent in an answer slot too.
-/// Here B never hears A, so it keeps retrying its data, and A answers each retry it
-/// decodes: still 4 Discs at most, then the abort ends.
-#[test]
-fn abort_discs_in_answer_slots_count_toward_the_four() {
-    let mut net = quiet_session(304, &[]);
-    let b = net.b();
-    net.set_hears(|to, from| to != from && !(to == b && from == A));
-    net.nodes[b].node.link.send_data(&data(100, 304));
-    // A hears B's burst: a Disc on a clear channel now would go into it.
-    net.run_until(30.0, |n| n.nodes[b].tx.is_some() && n.busy(A));
-    let t0 = net.now;
-    net.nodes[A].node.link.abort(t0);
-    net.run_until(120.0, |n| n.now >= t0 + 90.0);
-    let discs = sent_by(&net, A, Kind::Disc, t0);
-    let b_bursts = sent_by(&net, b, Kind::Data, t0).len();
-    assert!(b_bursts > 4, "B sent only {b_bursts} bursts: the test needs more than 4");
-    assert_eq!(discs.len(), 4, "A's Discs at {discs:.2?}, answering {b_bursts} bursts of B");
-    assert!(matches!(net.nodes[A].node.link.state, State::Idle), "the abort did not end after 4 Discs");
-}
-
-/// ABORT during a DISCONNECT keeps the Discs DISCONNECT has already sent, including
-/// one on the air at the ABORT: never more than 4 in all. B is switched off.
-#[test]
-fn abort_during_a_disconnect_sends_no_more_than_four_discs_in_all() {
-    let mut net = quiet_session(305, &[]);
-    let b = net.b();
-    net.nodes[b].dead = true;
-    let t0 = net.now;
-    net.nodes[A].node.link.disconnect(t0);
-    // ABORT while DISCONNECT's second Disc is on the air.
-    net.run_until(30.0, |n| sent_by(n, A, Kind::Disc, t0).len() == 2 && n.nodes[A].tx.is_some());
-    net.nodes[A].node.link.abort(net.now);
-    net.run_until(60.0, |n| n.now >= t0 + 50.0);
-    let discs = sent_by(&net, A, Kind::Disc, t0);
-    assert_eq!(discs.len(), 4, "Discs of DISCONNECT and then ABORT at {discs:.2?}");
-    assert_eq!(disconnects(&net, A), 1);
 }
 
 /// ABORT while a burst we started waits out its random start (`Respond` with
@@ -481,55 +277,6 @@ fn abort_after_our_connect_ack_sends_the_disc() {
     assert_eq!((disconnects(&net, A), disconnects(&net, b)), (1, 1));
 }
 
-/// The peer's own Disc while A's Disc is repeated (B cannot hear A): A answers it with
-/// a DiscAck in its slot, and that ends the abort: no Disc after it.
-#[test]
-fn the_peers_disc_while_aborting_is_answered_and_ends_the_abort() {
-    let mut net = quiet_session(310, &[]);
-    let b = net.b();
-    net.set_hears(|to, from| to != from && !(to == b && from == A));
-    let t0 = net.now;
-    net.nodes[A].node.link.abort(t0);
-    net.run_until(30.0, |n| !sent_by(n, A, Kind::Disc, t0).is_empty() && n.nodes[A].tx.is_none());
-    net.nodes[b].node.link.disconnect(net.now);
-    net.run_until(60.0, |n| !sent_by(n, A, Kind::DiscAck, t0).is_empty());
-    let turnaround = net.nodes[A].node.link.config().turnaround_s;
-    let peer_disc = *sent_by(&net, b, Kind::Disc, t0).last().expect("B sent no Disc");
-    let ack = sent_by(&net, A, Kind::DiscAck, t0)[0];
-    let slot = peer_disc.1 + 0.02 + turnaround;
-    assert!(ack.0 >= slot - 2.0 * DT && ack.0 <= slot + 3.0 * DT, "DiscAck at {:.2}, slot at {slot:.2}", ack.0);
-    let t = net.now;
-    net.run_until(60.0, |n| n.now >= t + 40.0);
-    let late: Vec<_> = sent_by(&net, A, Kind::Disc, ack.1);
-    assert!(late.is_empty(), "A's Discs after its DiscAck: {late:.2?}");
-    assert!(matches!(net.nodes[A].node.link.state, State::Idle));
-    assert_eq!(disconnects(&net, A), 1);
-}
-
-/// The abort ends at the session's busy timeout at the latest, counted from the ABORT:
-/// Discs that go out in short gaps of a jammed channel do not restart it. B is switched
-/// off, and the carrier drops for 1 s every 20 s.
-#[test]
-fn the_abort_ends_at_the_busy_timeout_though_discs_go_out_in_gaps() {
-    let mut net = quiet_session(323, &[]);
-    let b = net.b();
-    net.nodes[b].dead = true;
-    let t0 = net.now;
-    for k in 0..10 {
-        let start = t0 - 0.2 + 20.0 * k as f64;
-        net.history.push((b, start, start + 19.0));
-    }
-    let timeout = net.nodes[A].node.link.busy_timeout_s(0);
-    net.nodes[A].node.link.abort(t0);
-    net.run_until(300.0, |n| n.now >= t0 + 150.0);
-    let discs = sent_by(&net, A, Kind::Disc, t0);
-    assert!(!discs.is_empty(), "no Disc went out in the gaps");
-    let late: Vec<_> = discs.iter().filter(|d| d.0 > t0 + timeout + DT).collect();
-    assert!(late.is_empty(), "Discs after the busy timeout ({timeout:.0} s from the ABORT at {t0:.2}): {late:.2?}");
-    assert!(matches!(net.nodes[A].node.link.state, State::Idle));
-    assert_eq!(disconnects(&net, A), 1);
-}
-
 /// The abort ends at the busy timeout on a jammed channel after its first Disc went out:
 /// no parting Disc follows the carrier, since the peer has had one. B cannot hear A.
 #[test]
@@ -575,81 +322,6 @@ fn the_abort_disc_carries_an_empty_bitmap() {
     assert_eq!((h.ack_offset, h.ack_burst), before, "the Disc's ack offset or burst changed");
 }
 
-/// With the smallest busy timeout (0: the route's floor, about 6.8 s direct), an ABORT
-/// on a clear channel still sends all 4 Discs, and the abort then ends. B is switched
-/// off. The 4th Disc starts about 5.6 s after the ABORT, before the floor, so this does
-/// not show that the deadline is above the floor: the long-burst test below does.
-#[test]
-fn abort_with_the_smallest_busy_timeout_still_sends_four_discs() {
-    let mut net = quiet_session_with(330, &[], LinkConfig { busy_timeout_s: 0.0, ..LinkConfig::default() });
-    let b = net.b();
-    net.nodes[b].dead = true;
-    let floor = net.nodes[A].node.link.busy_timeout_s(0);
-    let t0 = net.now;
-    net.nodes[A].node.link.abort(t0);
-    net.run_until(60.0, |n| n.now >= t0 + 40.0);
-    let discs = sent_by(&net, A, Kind::Disc, t0);
-    assert_eq!(discs.len(), 4, "A's Discs at {discs:.2?} (ABORT at {t0:.2}, busy timeout {floor:.2} s)");
-    assert!(matches!(net.nodes[A].node.link.state, State::Idle), "the abort did not end");
-    assert_eq!(disconnects(&net, A), 1);
-}
-
-/// As above, with the ABORT just as a long data burst of ours starts: the Disc waits
-/// for the rest of it and for its answer, and the 4 Discs still all go. They run past
-/// the busy timeout (the floor), so they all go only because the abort's deadline is
-/// the clear-channel case, which is longer.
-#[test]
-fn abort_at_the_start_of_a_long_burst_still_sends_four_discs() {
-    let mut net = quiet_session_with(331, &[], LinkConfig { busy_timeout_s: 0.0, ..LinkConfig::default() });
-    let b = net.b();
-    net.nodes[b].dead = true;
-    net.nodes[A].node.link.send_data(&data(5000, 331));
-    net.run_until(30.0, |n| n.nodes[A].tx.is_some());
-    let t0 = net.now;
-    let burst = *net.sent.iter().rfind(|&&(from, ..)| from == A).unwrap();
-    net.nodes[A].node.link.abort(t0);
-    net.run_until(60.0, |n| n.now >= t0 + 40.0);
-    let discs = sent_by(&net, A, Kind::Disc, t0);
-    assert_eq!(discs.len(), 4, "A's Discs at {discs:.2?}, after its burst {burst:.2?} (ABORT at {t0:.2})");
-    let floor = net.nodes[A].node.link.busy_timeout_s(0);
-    assert!(
-        discs[3].0 > t0 + floor,
-        "the last Disc starts {:.2} s after the ABORT, within the floor ({floor:.2} s): this no longer tests \
-         that the deadline is above the floor",
-        discs[3].0 - t0
-    );
-    assert_eq!(disconnects(&net, A), 1);
-}
-
-/// A busy channel holds A's data back for most of the busy timeout, then A ABORTs: the
-/// abort's deadline runs from the ABORT, so the busy time before it does not count. The
-/// channel clears after the busy timeout from the data, and all 4 Discs go. B is
-/// switched off.
-#[test]
-fn a_busy_timer_running_before_abort_does_not_shorten_it() {
-    let mut net = quiet_session(333, &[]);
-    let b = net.b();
-    net.nodes[b].dead = true;
-    let timeout = net.nodes[A].node.link.busy_timeout_s(0);
-    let start = net.now;
-    let end = start + timeout + 2.0;
-    net.history.push((b, start - 0.2, end));
-    net.nodes[A].node.link.send_data(&data(100, 333));
-    net.run_until(120.0, |n| n.now >= start + timeout - 10.0);
-    assert!(sent_by(&net, A, Kind::Data, start).is_empty(), "A's data went out into the carrier");
-    let t0 = net.now;
-    net.nodes[A].node.link.abort(t0);
-    net.run_until(120.0, |n| n.now >= end + 30.0);
-    let discs = sent_by(&net, A, Kind::Disc, t0);
-    assert_eq!(
-        discs.len(),
-        4,
-        "A's Discs at {discs:.2?} (data held back from {start:.2}, ABORT at {t0:.2}, carrier until {end:.2})"
-    );
-    assert!(discs[0].0 >= end, "Disc into the carrier");
-    assert_eq!(disconnects(&net, A), 1);
-}
-
 /// ABORT on a clear channel with host data still queued: the Disc goes at once, not
 /// after the DISCONNECT grace and not after a Data burst's random start delay (0.05 s
 /// and more, the `Phase::Idle` branch of `poll`). The bound is that 0.05 s rather than a
@@ -676,4 +348,761 @@ fn the_abort_disc_goes_at_once_even_with_data_queued() {
         let sent = sent_by(&net, A, Kind::Data, t0);
         assert!(sent.is_empty(), "via {digis:?}: A sent Data after the ABORT: {sent:.2?}");
     }
+}
+
+/// An ABORT whose Disc is never answered (B switched off) sends that one Disc and
+/// nothing more, and A's host hears DISCONNECTED only the once. DISCONNECT, by
+/// contrast, sends its Disc 4 times.
+#[test]
+fn an_unanswered_abort_sends_one_disc() {
+    let mut net = quiet_session(207, &[]);
+    let b = net.b();
+    net.nodes[b].dead = true;
+    let t0 = net.now;
+    net.nodes[A].node.link.abort(t0);
+    net.run_until(60.0, |n| n.now >= t0 + 40.0);
+    let discs = sent_by(&net, A, Kind::Disc, t0);
+    assert_eq!(discs.len(), 1, "A's Discs at {discs:.2?}");
+    assert!(!net.sent.iter().any(|s| s.0 == A && s.1 > discs[0].1), "A sent after its Disc");
+    assert!(net.nodes[A].node.link.is_idle());
+    assert_eq!(disconnects(&net, A), 1);
+}
+
+/// `is_idle` means nothing in progress and nothing left to send. After ABORT the host
+/// hears DISCONNECTED at once, but the link is not idle while its Disc is still to be
+/// sent. Once it has gone, it is.
+#[test]
+fn is_idle_once_the_abort_disc_has_gone() {
+    let mut net = quiet_session(343, &[]);
+    let b = net.b();
+    net.nodes[b].dead = true;
+    let t0 = net.now;
+    net.nodes[A].node.link.abort(t0);
+    assert!(net.nodes[A].node.link.events.contains(&LinkEvent::Disconnected), "no DISCONNECTED at the ABORT");
+    assert!(!net.nodes[A].node.link.is_idle(), "idle at the ABORT, with its Disc still to be sent");
+    net.run_until(30.0, |n| !sent_by(n, A, Kind::Disc, t0).is_empty() && n.nodes[A].tx.is_none());
+    assert!(net.nodes[A].node.link.is_idle(), "not idle once the Disc has gone");
+    assert_eq!(disconnects(&net, A), 1);
+}
+
+/// ABORT on a jammed channel: the Disc gives way to the carrier like any burst we start,
+/// and goes once it ends, within the busy timeout. B closes on it.
+#[test]
+fn the_abort_disc_waits_out_a_carrier() {
+    let mut net = quiet_session(208, &[]);
+    let b = net.b();
+    let t0 = net.now;
+    let end = t0 + net.nodes[A].node.link.busy_timeout_s(0) - 5.0;
+    // B's carrier, from just before the ABORT: A hears the channel busy, B hears nothing.
+    net.history.push((b, t0 - 0.2, end));
+    net.nodes[A].node.link.abort(t0);
+    net.run_until(200.0, |n| n.now >= end + 30.0);
+    let discs = sent_by(&net, A, Kind::Disc, t0);
+    assert!(discs.len() == 1 && discs[0].0 >= end, "A's Discs at {discs:.2?}, carrier until {end:.2}");
+    assert_eq!((disconnects(&net, A), disconnects(&net, b)), (1, 1));
+}
+
+/// As above, but the carrier outlasts the busy timeout: the Disc is dropped then, as the
+/// parting Disc of a session the busy timeout drops is, and the link is idle. It is not
+/// sent whenever the channel next goes quiet. With the busy timeout turned off, the
+/// route's floor stands in for it. B is switched off, so it sends nothing A would
+/// answer.
+#[test]
+fn the_abort_disc_is_dropped_at_the_busy_timeout() {
+    for (seed, busy_timeout_s) in [(353, LinkConfig::default().busy_timeout_s), (354, f64::INFINITY)] {
+        let mut net = quiet_session_with(seed, &[], LinkConfig { busy_timeout_s, ..LinkConfig::default() });
+        let b = net.b();
+        net.nodes[b].dead = true;
+        let link = &net.nodes[A].node.link;
+        let limit = if busy_timeout_s.is_finite() { link.busy_timeout_s(0) } else { link.busy_floor_s(0) };
+        let t0 = net.now;
+        let end = t0 + limit + 10.0;
+        net.history.push((b, t0 - 0.2, end));
+        net.nodes[A].node.link.abort(t0);
+        net.run_until(limit + 10.0, |n| n.now >= t0 + limit - 1.0);
+        assert!(!net.nodes[A].node.link.is_idle(), "busy timeout {busy_timeout_s}: the Disc went before {limit:.1} s");
+        net.run_until(10.0, |n| n.now >= t0 + limit + 1.0);
+        assert!(net.nodes[A].node.link.is_idle(), "busy timeout {busy_timeout_s}: the Disc kept after {limit:.1} s");
+        net.run_until(60.0, |n| n.now >= end + 30.0);
+        let discs = sent_by(&net, A, Kind::Disc, t0);
+        assert!(discs.is_empty(), "busy timeout {busy_timeout_s}: A's Discs at {discs:.2?}, carrier until {end:.2}");
+        assert_eq!(disconnects(&net, A), 1);
+    }
+}
+
+/// After ABORT, every burst of the aborted session that A decodes gets a Disc, in A's
+/// answer slot. Here B never hears A, so it keeps retrying its data until it gives up,
+/// and A answers each retry; it sends nothing else.
+#[test]
+fn every_burst_of_the_aborted_session_is_answered_with_a_disc() {
+    let mut net = quiet_session(304, &[]);
+    let b = net.b();
+    net.set_hears(|to, from| to != from && !(to == b && from == A));
+    net.nodes[b].node.link.send_data(&data(100, 304));
+    // A hears B's burst: a Disc on a clear channel now would go into it.
+    net.run_until(30.0, |n| n.nodes[b].tx.is_some() && n.busy(A));
+    let t0 = net.now;
+    net.nodes[A].node.link.abort(t0);
+    net.run_until(200.0, |n| disconnects(n, b) > 0);
+    let settled = net.now + 10.0;
+    net.run_until(30.0, |n| n.now >= settled);
+    let turnaround = net.nodes[A].node.link.config().turnaround_s;
+    let b_bursts: Vec<(f64, f64)> = net.sent.iter().filter(|s| s.0 == b && s.2 > t0).map(|s| (s.1, s.2)).collect();
+    let discs = sent_by(&net, A, Kind::Disc, t0);
+    assert!(b_bursts.len() > 4, "B sent only {} bursts: the test needs more", b_bursts.len());
+    assert_eq!(discs.len(), b_bursts.len(), "A's Discs at {discs:.2?}, B's bursts at {b_bursts:.2?}");
+    for (d, bb) in discs.iter().zip(&b_bursts) {
+        let slot = bb.1 + AIR_DELAY_S + turnaround;
+        assert!(d.0 >= slot - 2.0 * DT && d.0 <= slot + 3.0 * DT, "Disc at {d:.2?}, slot at {slot:.2}");
+    }
+    let other: Vec<_> = net.sent.iter().filter(|s| s.0 == A && s.1 >= t0 && s.3 != Kind::Disc).collect();
+    assert!(other.is_empty(), "A sent {other:.2?}");
+    assert!(net.nodes[A].node.link.is_idle());
+}
+
+/// ABORT during a DISCONNECT, while its second Disc is on the air: the peer has had a
+/// Disc already, so no more go. B is switched off.
+#[test]
+fn abort_during_a_disconnect_sends_no_more_discs() {
+    let mut net = quiet_session(305, &[]);
+    let b = net.b();
+    net.nodes[b].dead = true;
+    let t0 = net.now;
+    net.nodes[A].node.link.disconnect(t0);
+    net.run_until(30.0, |n| sent_by(n, A, Kind::Disc, t0).len() == 2 && n.nodes[A].tx.is_some());
+    net.nodes[A].node.link.abort(net.now);
+    net.run_until(60.0, |n| n.now >= t0 + 50.0);
+    let discs = sent_by(&net, A, Kind::Disc, t0);
+    assert_eq!(discs.len(), 2, "Discs of DISCONNECT and then ABORT at {discs:.2?}");
+    assert!(net.nodes[A].node.link.is_idle());
+    assert_eq!(disconnects(&net, A), 1);
+}
+
+/// ABORT during a DISCONNECT, with an answer due to the peer's data: B cannot hear A,
+/// so it missed DISCONNECT's Disc and keeps sending. The answer goes as a Disc in its
+/// slot, as it would for a burst heard after the ABORT.
+#[test]
+fn abort_during_a_disconnect_answers_the_peers_burst_with_a_disc() {
+    let mut net = quiet_session(306, &[]);
+    let b = net.b();
+    net.set_hears(|to, from| to != from && !(to == b && from == A));
+    let t0 = net.now;
+    net.nodes[A].node.link.disconnect(t0);
+    net.run_until(30.0, |n| !sent_by(n, A, Kind::Disc, t0).is_empty() && n.nodes[A].tx.is_none());
+    net.nodes[b].node.link.send_data(&data(200, 306));
+    let due = |n: &Net| {
+        matches!(&n.nodes[A].node.link.state,
+            State::Connected(s) if matches!(s.phase, Phase::Respond { initiated: false, .. }))
+    };
+    assert!(run_for(&mut net, 30.0, due), "A never had an answer due to B's data");
+    let heard = *sent_by(&net, b, Kind::Data, t0).last().expect("B sent no data");
+    net.nodes[A].node.link.abort(net.now);
+    net.run_until(10.0, |n| sent_by(n, A, Kind::Disc, heard.1).len() == 1);
+    let turnaround = net.nodes[A].node.link.config().turnaround_s;
+    let slot = heard.1 + AIR_DELAY_S + turnaround;
+    let disc = sent_by(&net, A, Kind::Disc, heard.1);
+    assert!(!disc.is_empty(), "no Disc after B's data");
+    assert!(disc[0].0 <= slot + 3.0 * DT, "Disc at {:.2}, slot at {slot:.2}", disc[0].0);
+}
+
+/// The peer's own Disc after ABORT (B cannot hear A, so it missed A's Disc): A answers
+/// it with a DiscAck in its slot, and sends no Disc after it.
+#[test]
+fn the_peers_disc_after_abort_is_answered_with_a_disc_ack() {
+    let mut net = quiet_session(310, &[]);
+    let b = net.b();
+    net.set_hears(|to, from| to != from && !(to == b && from == A));
+    let t0 = net.now;
+    net.nodes[A].node.link.abort(t0);
+    net.run_until(30.0, |n| !sent_by(n, A, Kind::Disc, t0).is_empty() && n.nodes[A].tx.is_none());
+    net.nodes[b].node.link.disconnect(net.now);
+    net.run_until(60.0, |n| !sent_by(n, A, Kind::DiscAck, t0).is_empty());
+    let turnaround = net.nodes[A].node.link.config().turnaround_s;
+    let peer_disc = *sent_by(&net, b, Kind::Disc, t0).last().expect("B sent no Disc");
+    let ack = sent_by(&net, A, Kind::DiscAck, t0)[0];
+    let slot = peer_disc.1 + AIR_DELAY_S + turnaround;
+    assert!(ack.0 >= slot - 2.0 * DT && ack.0 <= slot + 3.0 * DT, "DiscAck at {:.2}, slot at {slot:.2}", ack.0);
+    let t = net.now;
+    net.run_until(60.0, |n| n.now >= t + 40.0);
+    let late: Vec<_> = sent_by(&net, A, Kind::Disc, ack.1);
+    assert!(late.is_empty(), "A's Discs after its DiscAck: {late:.2?}");
+    assert!(matches!(net.nodes[A].node.link.state, State::Idle));
+    assert_eq!(disconnects(&net, A), 1);
+}
+
+/// ABORT on a channel jammed by a carrier that drops for 1 s every 20 s: the one Disc
+/// goes in the first gap, and no more. B is switched off.
+#[test]
+fn the_abort_disc_goes_once_in_the_first_gap_of_a_jammed_channel() {
+    let mut net = quiet_session(323, &[]);
+    let b = net.b();
+    net.nodes[b].dead = true;
+    let t0 = net.now;
+    for k in 0..10 {
+        let start = t0 - 0.2 + 20.0 * k as f64;
+        net.history.push((b, start, start + 19.0));
+    }
+    net.nodes[A].node.link.abort(t0);
+    net.run_until(300.0, |n| n.now >= t0 + 150.0);
+    let discs = sent_by(&net, A, Kind::Disc, t0);
+    // The first gap: from the end of the squelch tail to the next key-up.
+    let gap = (t0 + 18.8 + 0.25, t0 + 19.8 + 0.1);
+    assert!(
+        discs.len() == 1 && discs[0].0 >= gap.0 - DT && discs[0].0 < gap.1,
+        "A's Discs at {discs:.2?}, the first gap {gap:.2?}"
+    );
+    assert!(net.nodes[A].node.link.is_idle());
+    assert_eq!(disconnects(&net, A), 1);
+}
+
+/// ABORT just as a long data burst of ours starts: the Disc waits for the rest of it and
+/// for its answer wait, then goes. B is switched off.
+#[test]
+fn abort_at_the_start_of_a_long_burst_sends_the_disc_after_its_answer_wait() {
+    let mut net = quiet_session(331, &[]);
+    let b = net.b();
+    net.nodes[b].dead = true;
+    net.nodes[A].node.link.send_data(&data(5000, 331));
+    net.run_until(30.0, |n| n.nodes[A].tx.is_some());
+    let t0 = net.now;
+    let burst = *net.sent.iter().rfind(|&&(from, ..)| from == A).unwrap();
+    net.nodes[A].node.link.abort(t0);
+    net.run_until(60.0, |n| n.now >= t0 + 40.0);
+    let discs = sent_by(&net, A, Kind::Disc, t0);
+    let due = burst.2 + net.nodes[A].node.link.response_wait(0, burst.2 - burst.1);
+    assert!(
+        discs.len() == 1 && discs[0].0 >= due - DT && discs[0].0 <= due + 3.0 * DT,
+        "A's Discs at {discs:.2?}, after its burst {burst:.2?}: due at {due:.2}"
+    );
+    assert_eq!(disconnects(&net, A), 1);
+}
+
+/// A busy channel holds A's data back for most of the busy timeout, then A ABORTs: the
+/// Disc waits for the carrier, which ends after the busy timeout from the data, and
+/// then goes. B is switched off.
+#[test]
+fn a_busy_timer_running_before_abort_does_not_drop_its_disc() {
+    let mut net = quiet_session(333, &[]);
+    let b = net.b();
+    net.nodes[b].dead = true;
+    let timeout = net.nodes[A].node.link.busy_timeout_s(0);
+    let start = net.now;
+    let end = start + timeout + 2.0;
+    net.history.push((b, start - 0.2, end));
+    net.nodes[A].node.link.send_data(&data(100, 333));
+    net.run_until(120.0, |n| n.now >= start + timeout - 10.0);
+    assert!(sent_by(&net, A, Kind::Data, start).is_empty(), "A's data went out into the carrier");
+    let t0 = net.now;
+    net.nodes[A].node.link.abort(t0);
+    net.run_until(120.0, |n| n.now >= end + 30.0);
+    let discs = sent_by(&net, A, Kind::Disc, t0);
+    assert!(
+        discs.len() == 1 && discs[0].0 >= end,
+        "A's Discs at {discs:.2?} (data held back from {start:.2}, ABORT at {t0:.2}, carrier until {end:.2})"
+    );
+    assert_eq!(disconnects(&net, A), 1);
+}
+
+/// The aborted session's answer window (`answer_until`) at the ABORT: the peer's
+/// keepalive interval (half as long again for a called peer) plus its retries. Literal
+/// figures for the defaults, narrow mode, direct, so a timing change that moves it shows
+/// here.
+#[test]
+fn the_answer_window_is_the_peers_link_lost_horizon() {
+    let link = Link::new(Arc::new(Modem::new(OfdmParams::narrow(), 0.1)), LinkConfig::default(), 1);
+    for (caller, want) in [(true, 104.7), (false, 89.7)] {
+        let route = Route { digis: Vec::new(), caller };
+        let got = link.peer_horizon_s(&route);
+        assert!((got - want).abs() < 0.1, "we called {caller}: {got:.2} s, not {want} s");
+    }
+}
+
+/// A burst of the aborted session gets a Disc in A's answer slot whatever A is doing:
+/// here A is already calling another station. Each such burst keeps the window open for
+/// the peer's retries; once it is over, a burst with the old id and route gets nothing.
+#[test]
+fn the_aborted_session_is_answered_while_connecting_and_only_for_a_while() {
+    let mut net = quiet_session(411, &[]);
+    let id = session_id(&net);
+    let t0 = net.now;
+    let link = &mut net.nodes[A].node.link;
+    let turnaround = link.config().turnaround_s;
+    link.abort(t0);
+    let disc = link.poll(t0, false).expect("the abort's Disc did not go");
+    assert_eq!(disc.header.kind, Kind::Disc);
+    link.tx_done(t0 + link.modem.burst_seconds(0, 0) as f64);
+    link.connect(t0 + 1.0, "LA1AAA", "LA9ZZZ", &[]).unwrap();
+    let t = t0 + 1.0;
+    link.on_burst(t, &probe(id, false, 0));
+    assert!(link.poll(t + turnaround / 2.0, false).is_none(), "answered before its slot");
+    let answer = link.poll(t + turnaround, false).expect("no answer in the slot");
+    assert_eq!((answer.header.kind, answer.header.session), (Kind::Disc, id));
+    link.tx_done(t + turnaround + link.modem.burst_seconds(0, 0) as f64);
+    // The CONNECT ends; a burst of the aborted session after the window gets nothing.
+    link.abort(t + 5.0);
+    let until = link.aborted.as_ref().unwrap().window.unwrap().until;
+    assert!(until >= t + link.peer_retries_s(&Route::default()), "the window did not cover the peer's retries");
+    let late = until + 1.0;
+    link.on_burst(late, &probe(id, false, 0));
+    assert!(link.poll(late + turnaround, false).is_none(), "answered after the window");
+    assert!(link.is_idle());
+}
+
+/// The peer's DiscAck ends the aborted session's answers: a burst with its id and route
+/// after it gets no Disc, though the window has not run out. So does the peer's own
+/// Disc, once answered; a repeat of that Disc still gets a DiscAck while idle.
+#[test]
+fn the_peers_disc_ack_or_disc_ends_the_answers() {
+    for kind in [Kind::DiscAck, Kind::Disc] {
+        let mut net = quiet_session(413, &[]);
+        let id = session_id(&net);
+        let t0 = net.now;
+        let link = &mut net.nodes[A].node.link;
+        let turnaround = link.config().turnaround_s;
+        link.abort(t0);
+        assert!(link.poll(t0, false).is_some_and(|b| b.header.kind == Kind::Disc), "{kind:?}: no Disc");
+        let t = t0 + link.modem.burst_seconds(0, 0) as f64;
+        link.tx_done(t);
+        let from_b = |kind, at: f64| {
+            (at, RxBurst { header: Header { kind, ..probe(id, false, 0).header }, ..probe(id, false, 0) })
+        };
+        let (at, rx) = from_b(kind, t + 0.5);
+        link.on_burst(at, &rx);
+        if kind == Kind::Disc {
+            let ack = link.poll(at + turnaround, false).expect("the peer's Disc got no DiscAck");
+            assert_eq!(ack.header.kind, Kind::DiscAck);
+            link.tx_done(at + turnaround + 0.4);
+        }
+        let later = t + 10.0;
+        link.on_burst(later, &probe(id, false, 0));
+        assert!(link.poll(later + turnaround, false).is_none(), "{kind:?}: a later burst still got a Disc");
+        let (at, rx) = from_b(Kind::Disc, later + 5.0);
+        link.on_burst(at, &rx);
+        let ack = link.poll(at + turnaround, false).expect("a repeated Disc got no DiscAck while idle");
+        assert_eq!(ack.header.kind, Kind::DiscAck, "{kind:?}");
+    }
+}
+
+/// As above; then a third station C calls B with the same session id and route, while
+/// A's answer window is still open. A hears C's ConnectReq (or its repeat), which is not
+/// its old session's, and stops answering: none of A's Discs goes into C's session, and C
+/// and B stay connected. Without the rule, B's ConnectAck would get A's Disc.
+#[test]
+fn a_new_session_on_the_aborted_id_ends_the_answers() {
+    for (seed, digis) in [(431, &[][..]), (432, &["LA3DDD"][..])] {
+        let (mut net, id) = aborted_with_a_lost_disc_ack(seed, digis);
+        let b = net.b();
+        // Direct, everyone hears everyone. Through the digipeater, C sits beside A: it
+        // hears only the digipeater, and the digipeater hears it.
+        let c = add_caller(&mut net, seed, 1);
+        if digis.is_empty() {
+            net.set_hears(|to, from| to != from);
+        }
+        let t = net.now;
+        let link = &mut net.nodes[c].node.link;
+        link.connect(t, "LA9CCC-1", "LA2BBB-1", &via(digis)).unwrap();
+        let State::Connecting { session, .. } = &mut link.state else { panic!("C is not connecting") };
+        *session = id;
+        let connected = |n: &Net| {
+            n.nodes[c].node.link.is_connected()
+                && matches!(&n.nodes[b].node.link.state, State::Connected(s) if s.remote == "LA9CCC-1")
+        };
+        assert!(run_for(&mut net, 60.0, connected), "via {digis:?}: C and B did not connect");
+        let req = sent_by(&net, c, Kind::ConnectReq, t)[0].0;
+        let sent = data(300, seed);
+        net.nodes[c].node.link.send_data(&sent);
+        let ok = run_for(&mut net, 120.0, |n| n.nodes[b].host_rx == sent);
+        let discs = sent_by(&net, A, Kind::Disc, req);
+        assert!(discs.is_empty(), "via {digis:?}: A's Discs at {discs:.2?} into C's session from {req:.2}");
+        assert!(ok && connected(&net), "via {digis:?}: C's data did not reach B, or the session ended");
+        assert_eq!((disconnects(&net, b), disconnects(&net, c)), (1, 0), "via {digis:?}");
+    }
+}
+
+/// The same sequence with no new call: the old session's own ConnectAck, repeated, does
+/// not end the answers, and a later burst of the old session still gets A's Disc.
+#[test]
+fn the_aborted_sessions_own_connect_bursts_keep_the_answers() {
+    for (seed, digis) in [(433, &[][..]), (434, &["LA3DDD"][..])] {
+        let (mut net, id) = aborted_with_a_lost_disc_ack(seed, digis);
+        // B, closed, would answer A's Disc with a DiscAck, which ends the answers.
+        let b = net.b();
+        net.nodes[b].dead = true;
+        // As B's bursts arrive at A: direct (route field 0), or repeated once (2) and
+        // UP, as bursts to the caller are.
+        let (up, route) = if digis.is_empty() { (false, 0) } else { (true, 2) };
+        let t = net.now;
+        let ack = connect_burst(Kind::ConnectAck, id, ("LA1AAA", "LA2BBB-1"), digis, up, route);
+        net.nodes[A].node.on_burst(t, &ack);
+        net.run_until(5.0, |n| n.now >= t + 2.0);
+        net.nodes[A].node.on_burst(net.now, &probe(id, up, route));
+        net.run_until(5.0, |n| n.now >= t + 4.0);
+        let discs = sent_by(&net, A, Kind::Disc, t);
+        assert_eq!(discs.len(), 2, "via {digis:?}: A's Discs at {discs:.2?}");
+    }
+}
+
+/// ABORT while our DiscAck to the peer's Disc is due: the peer has closed. The DiscAck
+/// goes in its slot, and the session is not answered after it.
+#[test]
+fn an_abort_with_a_disc_ack_due_leaves_nothing_to_answer() {
+    let mut net = quiet_session(415, &[]);
+    let id = session_id(&net);
+    let t0 = net.now;
+    let link = &mut net.nodes[A].node.link;
+    let turnaround = link.config().turnaround_s;
+    let disc = RxBurst { header: Header { kind: Kind::Disc, ..probe(id, false, 0).header }, ..probe(id, false, 0) };
+    link.on_burst(t0, &disc);
+    link.abort(t0 + turnaround / 2.0);
+    let ack = link.poll(t0 + turnaround, false).expect("no DiscAck in the slot");
+    assert_eq!(ack.header.kind, Kind::DiscAck);
+    link.tx_done(t0 + turnaround + link.modem.burst_seconds(0, 0) as f64);
+    let later = t0 + 10.0;
+    link.on_burst(later, &probe(id, false, 0));
+    assert!(link.poll(later + turnaround, false).is_none(), "a later burst of the session got a Disc");
+}
+
+/// An answer to the aborted session whose slot is taken by our live session's answer
+/// is dropped: it does not go after that burst, when the peer no longer listens for it.
+/// A takes C's call right after ABORT; C's burst and then B's arrive 0.05 s apart, so
+/// A's answer to C is due first and is still on the air through B's slot.
+#[test]
+fn an_answer_that_missed_its_slot_is_dropped() {
+    let mut net = quiet_session(416, &[]);
+    let id = session_id(&net);
+    let other = id % 255 + 1;
+    let t0 = net.now;
+    let link = &mut net.nodes[A].node.link;
+    link.set_listen(true);
+    let turnaround = link.config().turnaround_s;
+    let disc_s = link.modem.burst_seconds(0, 0) as f64;
+    link.abort(t0);
+    assert!(link.poll(t0, false).is_some_and(|b| b.header.kind == Kind::Disc), "no Disc");
+    link.tx_done(t0 + disc_s);
+    let t = t0 + 5.0;
+    link.on_burst(t, &connect_burst(Kind::ConnectReq, other, ("LA9ZZZ", "LA1AAA"), &[], false, 0));
+    assert!(link.poll(t + turnaround, false).is_some_and(|b| b.header.kind == Kind::ConnectAck), "no ConnectAck");
+    link.tx_done(t + turnaround + 2.0);
+    let t = t0 + 10.0;
+    link.on_burst(t, &probe(other, false, 0));
+    link.on_burst(t + 0.05, &probe(id, false, 0));
+    let live = link.poll(t + turnaround, false).expect("no answer to C");
+    assert_eq!((live.header.kind, live.header.session), (Kind::Data, other));
+    let end = t + turnaround + link.modem.burst_seconds(live.header.level, live.header.ncw as usize) as f64;
+    assert!(end > t + 0.05 + 2.0 * turnaround, "the answer to C is too short for this test");
+    link.tx_done(end);
+    let after = link.poll(end, false);
+    assert!(!matches!(after, Some(b) if b.header.session == id), "the answer to B went after its slot");
+}
+
+/// The ABORT's Disc survives an answer to another closed session. A closes a session
+/// with B gracefully, calls B again, and aborts the new session under a carrier. B's
+/// late repeat of the first session's Disc gets A's DiscAck in its slot; the ABORT's
+/// Disc still goes once the channel is clear.
+#[test]
+fn an_answer_to_another_closed_session_keeps_the_abort_disc() {
+    let mut net = quiet_session(432, &[]);
+    let first = session_id(&net);
+    let now = net.now;
+    net.nodes[A].node.link.disconnect(now);
+    run_for(&mut net, 60.0, |n| !n.nodes[A].node.link.is_connected() && n.nodes.iter().all(|x| x.tx.is_none()));
+    net.nodes[A].node.link.connect(net.now, "LA1AAA", "LA2BBB-1", &[]).unwrap();
+    let quiet = net.now + 20.0;
+    run_for(&mut net, 120.0, |n| n.both_connected() && n.now >= quiet && n.nodes.iter().all(|x| x.tx.is_none()));
+    let second = session_id(&net);
+    assert_ne!(first, second);
+    let t0 = net.now;
+    let link = &mut net.nodes[A].node.link;
+    let turnaround = link.config().turnaround_s;
+    link.abort(t0);
+    assert!(link.poll(t0, true).is_none(), "the Disc went into a busy channel");
+    let mut disc = probe(first, false, 0);
+    disc.header.kind = Kind::Disc;
+    let t = t0 + 1.0;
+    link.on_burst(t, &disc);
+    let ack = link.poll(t + turnaround, true).expect("the first session's Disc got no answer");
+    assert_eq!((ack.header.kind, ack.header.session), (Kind::DiscAck, first));
+    link.tx_done(t + turnaround + link.modem.burst_seconds(0, 0) as f64);
+    let own = link.poll(t + 2.0, false).expect("the ABORT's Disc was lost");
+    assert_eq!((own.header.kind, own.header.session), (Kind::Disc, second));
+}
+
+/// A ConnectReq or ConnectAck on the aborted id whose calls cannot be read counts as a
+/// new session's, and ends the answers, even when it was in fact the old session's own
+/// ConnectAck repeat. Taking it for ours would put our Disc into another station's new
+/// session; ending early costs our old peer no more than its link-lost timeout.
+#[test]
+fn an_unreadable_connect_burst_on_the_aborted_id_ends_the_answers() {
+    let mut net = quiet_session(417, &[]);
+    let id = session_id(&net);
+    let t0 = net.now;
+    let link = &mut net.nodes[A].node.link;
+    let turnaround = link.config().turnaround_s;
+    link.abort(t0);
+    assert!(link.poll(t0, false).is_some_and(|b| b.header.kind == Kind::Disc), "no Disc");
+    link.tx_done(t0 + link.modem.burst_seconds(0, 0) as f64);
+    let mut ack = connect_burst(Kind::ConnectAck, id, ("LA1AAA", "LA2BBB-1"), &[], false, 0);
+    ack.payload = vec![None];
+    let t = t0 + 5.0;
+    link.on_burst(t, &ack);
+    assert!(link.poll(t + turnaround, false).is_none(), "the unreadable ConnectAck got a Disc");
+    link.on_burst(t + 2.0, &probe(id, false, 0));
+    assert!(link.poll(t + 2.0 + turnaround, false).is_none(), "a later burst of the session got a Disc");
+}
+
+/// ABORT while A's ack of B's data is on the air. That burst asks for no answer, but B
+/// has more data and sends it one turnaround after the ack. The Disc must not go the
+/// moment the ack ends, into B's next burst: it waits as the session would have, and
+/// goes in A's answer slot after B's burst. B closes on it.
+#[test]
+fn abort_during_our_ack_does_not_send_the_disc_into_the_peers_next_burst() {
+    let mut net = quiet_session(420, &[]);
+    let b = net.b();
+    net.nodes[b].node.link.send_data(&data(5000, 420));
+    let acking = |n: &Net| {
+        matches!(&n.nodes[A].node.link.state,
+            State::Connected(s) if matches!(s.phase, Phase::Sending { kind: Kind::Data, retry: false, .. }))
+    };
+    net.run_until(60.0, acking);
+    let t0 = net.now;
+    net.nodes[A].node.link.abort(t0);
+    let b_closed = run_for(&mut net, 10.0, |n| n.has(b, &LinkEvent::Disconnected));
+    let discs = sent_by(&net, A, Kind::Disc, t0);
+    let b_bursts = sent_by(&net, b, Kind::Data, t0);
+    assert!(!discs.is_empty() && !b_bursts.is_empty(), "A's Discs at {discs:.2?}, B's bursts at {b_bursts:.2?}");
+    for d in &discs {
+        let into: Vec<_> = b_bursts.iter().filter(|x| overlaps(*d, **x)).collect();
+        assert!(into.is_empty(), "Disc at {d:.2?} into B's burst at {into:.2?}");
+    }
+    assert!(b_closed, "B still connected 10 s after A's ABORT");
+    assert_eq!(discs.len(), 1, "A's Discs at {discs:.2?}");
+}
+
+/// ABORT on the called station while its ConnectAck is on the air, through a digipeater.
+/// The Disc must not go the moment the ConnectAck ends, into the digipeater's repeat of
+/// it (the digipeater, transmitting, would never hear the Disc): it waits for the
+/// repeat, as the session's first burst would have. The caller closes on it.
+#[test]
+fn abort_during_our_connect_ack_does_not_send_the_disc_into_its_repeat() {
+    let mut net = Net::chain(421, 0.0, &["LA3DDD"], LinkConfig::default());
+    let b = net.b();
+    net.nodes[A].node.link.connect(0.0, "LA1AAA", "LA2BBB-1", &via(&["LA3DDD"])).unwrap();
+    let acking = |n: &Net| {
+        matches!(&n.nodes[b].node.link.state,
+            State::Connected(s) if matches!(s.phase, Phase::Sending { kind: Kind::ConnectAck, .. }))
+    };
+    net.run_until(30.0, acking);
+    let t0 = net.now;
+    net.nodes[b].node.link.abort(t0);
+    let a_closed = run_for(&mut net, 15.0, |n| n.has(A, &LinkEvent::Disconnected));
+    let discs = sent_by(&net, b, Kind::Disc, t0);
+    assert!(!discs.is_empty(), "B sent no Disc");
+    let repeats: Vec<(f64, f64)> = net.history.iter().filter(|h| h.0 == 1 && h.2 > t0).map(|h| (h.1, h.2)).collect();
+    for d in &discs {
+        let into: Vec<_> = repeats.iter().filter(|x| overlaps(*d, **x)).collect();
+        assert!(into.is_empty(), "Disc at {d:.2?} into the digipeater's burst at {into:.2?}");
+    }
+    assert!(a_closed, "A still connected 15 s after B's ABORT");
+}
+
+/// The aborted session is still answered after a later session has come and gone: A
+/// aborts, takes LA9ZZZ's call, and that session ends on LA9ZZZ's Disc. A burst of the
+/// aborted session after that still gets A's Disc, and LA9ZZZ's repeated Disc still gets
+/// a DiscAck.
+#[test]
+fn the_aborted_session_is_still_answered_after_a_later_session_ends() {
+    let mut net = quiet_session(422, &[]);
+    let id = session_id(&net);
+    let other = id % 255 + 1;
+    let t0 = net.now;
+    let link = &mut net.nodes[A].node.link;
+    link.set_listen(true);
+    let turnaround = link.config().turnaround_s;
+    let disc_s = link.modem.burst_seconds(0, 0) as f64;
+    link.abort(t0);
+    assert!(link.poll(t0, false).is_some_and(|b| b.header.kind == Kind::Disc), "no Disc");
+    link.tx_done(t0 + disc_s);
+    // LA9ZZZ calls, and A answers.
+    let t = t0 + 5.0;
+    link.on_burst(t, &connect_burst(Kind::ConnectReq, other, ("LA9ZZZ", "LA1AAA"), &[], false, 0));
+    let ack = link.poll(t + turnaround, false).expect("no ConnectAck");
+    assert_eq!(ack.header.kind, Kind::ConnectAck);
+    link.tx_done(t + turnaround + 2.0);
+    // LA9ZZZ ends its session.
+    let disc =
+        |id| RxBurst { header: Header { kind: Kind::Disc, ..probe(id, false, 0).header }, ..probe(id, false, 0) };
+    let t = t + 5.0;
+    link.on_burst(t, &disc(other));
+    let ack = link.poll(t + turnaround, false).expect("LA9ZZZ's Disc got no DiscAck");
+    assert_eq!((ack.header.kind, ack.header.session), (Kind::DiscAck, other));
+    link.tx_done(t + turnaround + disc_s);
+    assert!(matches!(link.state, State::Idle), "LA9ZZZ's session did not end");
+    // The aborted session's peer, quiet until now, sends its keepalive.
+    let t = t + 5.0;
+    link.on_burst(t, &probe(id, false, 0));
+    let answer = link.poll(t + turnaround, false).expect("the aborted session's burst got no answer");
+    assert_eq!((answer.header.kind, answer.header.session), (Kind::Disc, id));
+    link.tx_done(t + turnaround + disc_s);
+    // LA9ZZZ missed the DiscAck and sends its Disc again.
+    let t = t + 5.0;
+    link.on_burst(t, &disc(other));
+    let ack = link.poll(t + turnaround, false).expect("LA9ZZZ's repeated Disc got no DiscAck");
+    assert_eq!((ack.header.kind, ack.header.session), (Kind::DiscAck, other));
+}
+
+/// The ABORT's Disc, held back by a busy channel, still goes after a later session has
+/// come and gone meanwhile.
+#[test]
+fn the_abort_disc_still_goes_after_a_later_session_ends() {
+    let mut net = quiet_session(423, &[]);
+    let id = session_id(&net);
+    let other = id % 255 + 1;
+    let t0 = net.now;
+    let link = &mut net.nodes[A].node.link;
+    link.set_listen(true);
+    let turnaround = link.config().turnaround_s;
+    let disc_s = link.modem.burst_seconds(0, 0) as f64;
+    link.abort(t0);
+    assert!(link.poll(t0, true).is_none(), "the Disc went into a busy channel");
+    // LA9ZZZ calls under the carrier, and ends its session at once.
+    let t = t0 + 0.5;
+    link.on_burst(t, &connect_burst(Kind::ConnectReq, other, ("LA9ZZZ", "LA1AAA"), &[], false, 0));
+    assert!(link.poll(t + turnaround, true).is_some_and(|b| b.header.kind == Kind::ConnectAck), "no ConnectAck");
+    link.tx_done(t + turnaround + 2.0);
+    let disc =
+        RxBurst { header: Header { kind: Kind::Disc, ..probe(other, false, 0).header }, ..probe(other, false, 0) };
+    let t = t + 3.0;
+    link.on_burst(t, &disc);
+    assert!(link.poll(t + turnaround, true).is_some_and(|b| b.header.kind == Kind::DiscAck), "no DiscAck");
+    link.tx_done(t + turnaround + disc_s);
+    // The carrier ends.
+    let t = t + 1.0;
+    let sent = link.poll(t, false).expect("the ABORT's Disc never went");
+    assert_eq!((sent.header.kind, sent.header.session), (Kind::Disc, id));
+}
+
+/// The ABORT's Disc is dropped only when a busy channel has held it back for the busy
+/// timeout. Here the carrier ends just before that, while our new session owes its peer
+/// an answer: the Disc waits for that exchange on the clear channel, and then goes.
+#[test]
+fn the_abort_disc_is_not_dropped_while_only_our_new_session_holds_it_back() {
+    let mut net = quiet_session_with(425, &[], LinkConfig { busy_timeout_s: 0.0, ..LinkConfig::default() });
+    let id = session_id(&net);
+    let other = id % 255 + 1;
+    let t0 = net.now;
+    let link = &mut net.nodes[A].node.link;
+    link.set_listen(true);
+    let turnaround = link.config().turnaround_s;
+    let limit = link.busy_timeout_s(0);
+    link.abort(t0);
+    assert!(link.poll(t0, true).is_none(), "the Disc went into a busy channel");
+    // LA9ZZZ calls under the carrier.
+    let t = t0 + 0.5;
+    link.on_burst(t, &connect_burst(Kind::ConnectReq, other, ("LA9ZZZ", "LA1AAA"), &[], false, 0));
+    assert!(link.poll(t + turnaround, true).is_some_and(|b| b.header.kind == Kind::ConnectAck), "no ConnectAck");
+    link.tx_done(t + turnaround + 2.0);
+    // The carrier lasts until just before the busy timeout. As it ends, LA9ZZZ's burst
+    // arrives, and A answers it.
+    let mut t = t0 + 3.0;
+    while t < t0 + limit - 0.5 {
+        assert!(link.poll(t, true).is_none(), "A sent into the carrier");
+        t += 0.25;
+    }
+    link.on_burst(t, &probe(other, false, 0));
+    let mut sent = Vec::new();
+    while t < t0 + limit + 5.0 {
+        t += 0.05;
+        if let Some(b) = link.poll(t, false) {
+            sent.push((b.header.kind, b.header.session));
+            t += link.modem.burst_seconds(b.header.level, b.header.ncw as usize) as f64;
+            link.tx_done(t);
+        }
+    }
+    assert_eq!(sent.first(), Some(&(Kind::Data, other)), "A did not answer LA9ZZZ first: {sent:?}");
+    assert!(sent.contains(&(Kind::Disc, id)), "the ABORT's Disc never went on the clear channel: {sent:?}");
+}
+
+/// Each burst of the aborted session keeps the answers going for the peer's retries
+/// after it, past the window set at the ABORT, and no longer.
+#[test]
+fn each_burst_of_the_aborted_session_extends_the_answers() {
+    let mut net = quiet_session(446, &[]);
+    let id = session_id(&net);
+    let t0 = net.now;
+    let link = &mut net.nodes[A].node.link;
+    let disc_s = link.modem.burst_seconds(0, 0) as f64;
+    link.abort(t0);
+    assert!(link.poll(t0, false).is_some_and(|b| b.header.kind == Kind::Disc), "no Disc");
+    link.tx_done(t0 + disc_s);
+    let until = link.aborted.as_ref().unwrap().window.unwrap().until;
+    let retries = link.peer_retries_s(&link.aborted.as_ref().unwrap().route);
+    let answered = |link: &mut Link, t: f64| answered_with_a_disc(link, id, t);
+    let late = until - 5.0;
+    assert!(answered(link, late), "a burst inside the window got no Disc");
+    let extended = late + retries - 5.0;
+    assert!(extended > until + 10.0, "the retries are too short for this test");
+    assert!(answered(link, extended), "a burst within the retries after the last one got no Disc");
+    assert!(!answered(link, extended + retries + 5.0), "a burst after the retries got a Disc");
+}
+
+/// The answers are extended for `max_retries` + 2 bursts at most: a station that keeps
+/// sending on the aborted id, each burst within the retries after the last, is answered
+/// until the window those bursts set runs out, and no longer.
+#[test]
+fn the_answers_are_extended_for_max_retries_plus_two_bursts() {
+    let mut net = quiet_session(452, &[]);
+    let id = session_id(&net);
+    let t0 = net.now;
+    let link = &mut net.nodes[A].node.link;
+    let extends = link.config().max_retries + 2;
+    let disc_s = link.modem.burst_seconds(0, 0) as f64;
+    link.abort(t0);
+    assert!(link.poll(t0, false).is_some_and(|b| b.header.kind == Kind::Disc), "no Disc");
+    link.tx_done(t0 + disc_s);
+    let until = link.aborted.as_ref().unwrap().window.unwrap().until;
+    let retries = link.peer_retries_s(&link.aborted.as_ref().unwrap().route);
+    let answered = |link: &mut Link, t: f64| answered_with_a_disc(link, id, t);
+    // Each burst comes 5 s before the window the last one set runs out.
+    let mut t = until - 5.0;
+    for k in 0..extends {
+        assert!(answered(link, t), "burst {k} got no Disc");
+        t += retries - 5.0;
+    }
+    // The extensions are used up: this burst is answered, but does not extend.
+    assert!(answered(link, t), "the burst after the last extension got no Disc");
+    let t = t + retries - 5.0;
+    assert!(!answered(link, t), "a burst past the last extended window got a Disc");
+}
+
+/// A ConnectAck on the aborted id with the session's own calls but over another path is
+/// a new session's: it ends the answers. Direct and through one digipeater.
+#[test]
+fn a_connect_burst_over_another_path_ends_the_answers() {
+    for (seed, digis, other) in [(447, &[][..], &["LA3DDD"][..]), (448, &["LA3DDD"][..], &[][..])] {
+        let (mut net, id) = aborted_with_a_lost_disc_ack(seed, digis);
+        let b = net.b();
+        net.nodes[b].dead = true;
+        let (up, route) = if digis.is_empty() { (false, 0) } else { (true, 2) };
+        let t = net.now;
+        let ack = connect_burst(Kind::ConnectAck, id, ("LA1AAA", "LA2BBB-1"), other, up, route);
+        net.nodes[A].node.on_burst(t, &ack);
+        net.run_until(5.0, |n| n.now >= t + 2.0);
+        net.nodes[A].node.on_burst(net.now, &probe(id, up, route));
+        net.run_until(5.0, |n| n.now >= t + 4.0);
+        let discs = sent_by(&net, A, Kind::Disc, t);
+        assert!(discs.is_empty(), "via {digis:?}: A's Discs at {discs:.2?}");
+    }
+}
+
+/// Hands `link` a burst of session `id` at `t`, and returns whether it answered with a
+/// Disc of that session in the answer slot (which then goes on the air).
+fn answered_with_a_disc(link: &mut Link, id: u8, t: f64) -> bool {
+    let turnaround = link.config().turnaround_s;
+    let disc_s = link.modem.burst_seconds(0, 0) as f64;
+    link.on_burst(t, &probe(id, false, 0));
+    let got = link.poll(t + turnaround, false);
+    if got.is_some() {
+        link.tx_done(t + turnaround + disc_s);
+    }
+    got.is_some_and(|b| b.header.kind == Kind::Disc && b.header.session == id)
 }

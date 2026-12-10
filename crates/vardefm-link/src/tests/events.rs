@@ -65,7 +65,6 @@ fn the_log_follows_a_direct_session_in_order() {
     net.expect_next(5.0, keyed(A, Kind::Disc));
     net.expect(5.0, keyed(b, Kind::DiscAck));
     net.expect(5.0, heard(A, Kind::DiscAck));
-    net.expect_next(1.0, abort_ended(A));
     assert!(net.both_idle());
 }
 
@@ -129,6 +128,9 @@ fn injected_bursts_and_carriers_are_logged() {
     assert!(matches!(e, Event::Heard { from: A, injected: true, .. }), "{e:?}");
     let e = net.expect_next(1.0, keyed(b, Kind::DiscAck));
     assert!(matches!(e, Event::Keyed { initiated: false, info: Some(_), .. }), "{e:?}");
+    // Not idle while the DiscAck is on the air.
+    assert!(!net.nodes[b].node.link.is_idle());
+    net.expect_next(1.0, |e| matches!(e, Event::Unkeyed { from, .. } if *from == b));
     assert!(net.nodes[b].node.link.is_idle());
 
     let (start, end) = (net.now + 5.0, net.now + 6.0);
@@ -221,46 +223,38 @@ fn retries_are_numbered_in_the_log() {
     assert_eq!(retries(&net.log[from..], A, Kind::Data), (0..=cfg.max_retries).collect::<Vec<_>>());
 }
 
-/// An unanswered abort ends once its Discs are used up: after the last of them, and
-/// the host hears nothing more.
+/// An unanswered abort keys up one Disc, initiated, and nothing more; the host hears
+/// nothing more either.
 #[test]
-fn abort_ended_is_logged_when_the_discs_are_used_up() {
+fn an_unanswered_abort_keys_one_disc() {
     let mut net = quiet_session(20, &[]);
     let b = net.b();
     net.nodes[b].dead = true;
     let from = net.log.len();
     net.abort(A);
-    net.expect(60.0, abort_ended(A));
-    let log = &net.log[from..];
-    let discs: Vec<usize> = (0..log.len()).filter(|&i| keyed(A, Kind::Disc)(&log[i])).collect();
-    assert_eq!(discs.len(), MAX_DISC_TRIES as usize);
-    let ended = log.iter().position(abort_ended(A)).unwrap();
-    assert!(discs.last() < Some(&ended), "the abort ended before its last Disc");
-    assert!(net.nodes[A].node.link.is_idle());
     let t = net.now;
-    net.run_until(10.0, |n| n.now > t + 5.0);
+    net.run_until(60.0, |n| n.now > t + 50.0);
+    let discs: Vec<&Event> = net.log[from..].iter().filter(|e| keyed(A, Kind::Disc)(e)).collect();
+    assert_eq!(discs.len(), 1, "{discs:?}");
+    assert!(matches!(discs[0], Event::Keyed { initiated: true, .. }), "{:?}", discs[0]);
+    assert!(net.nodes[A].node.link.is_idle());
     assert_eq!(disconnects(&net, A), 1);
 }
 
-/// An abort held back by a busy channel ends at its deadline, with no Disc sent. Its
-/// parting Disc goes out once the channel is clear, and is initiated: the link is idle
-/// by then.
+/// The ABORT's Disc held back by a carrier goes out once the channel is clear, and is
+/// initiated.
 #[test]
-fn abort_ended_is_logged_at_the_deadline_and_the_parting_disc_is_initiated() {
+fn the_abort_disc_after_a_carrier_is_initiated() {
     let mut net = quiet_session(21, &[]);
     let b = net.b();
     net.nodes[b].dead = true;
-    let route = Route { digis: Vec::new(), caller: true };
-    let deadline = net.nodes[A].node.link.abort_s(&route);
     let t0 = net.now;
-    net.carrier(b, t0 - 0.2, t0 + deadline + 5.0);
+    net.carrier(b, t0 - 0.2, t0 + 10.0);
     net.abort(A);
-    let ended = net.expect(deadline + 1.0, abort_ended(A));
-    assert!(sent_by(&net, A, Kind::Disc, t0).is_empty(), "a Disc went out under the carrier");
-    assert!(ended.t() >= t0 + deadline, "ended {:.2} s after the ABORT", ended.t() - t0);
     let e = net.expect(30.0, keyed(A, Kind::Disc));
     assert!(matches!(e, Event::Keyed { initiated: true, busy: false, info: Some(_), .. }), "{e:?}");
-    assert!(e.t() >= t0 + deadline + 5.0, "the parting Disc went out under the carrier");
+    assert!(e.t() >= t0 + 10.0, "the Disc went out under the carrier");
+    net.run_until(10.0, |n| n.nodes[A].node.link.is_idle());
     assert!(net.nodes[A].node.link.is_idle());
 }
 
@@ -296,25 +290,47 @@ fn host_events_follow_the_call_that_caused_them() {
     net.expect_next(1.0, host(b, LinkEvent::Disconnected));
 }
 
-/// An abort that ends when its DiscAck has gone out (both ends aborted, so each answers
-/// the other's Disc) is logged right after that burst ends.
+/// Both ends abort, at once or B 0.1 s after A. Each sends at most its one Disc,
+/// initiated, and both are idle well within a minute. At once, the two Discs go
+/// together. With B a little later, B hears A's Disc first: it answers it with a
+/// DiscAck, which ends its own Disc.
 #[test]
-fn abort_ended_is_logged_after_a_disc_ack_goes_out() {
-    let mut net = quiet_session(30, &[]);
-    let b = net.b();
-    net.abort(A);
-    net.abort(b);
-    net.run_until(60.0, |n| !n.aborting(A) && !n.aborting(b));
-    let ended_on_ack = |at: usize| {
-        let i = net.log.iter().position(abort_ended(at)).expect("no AbortEnded");
-        matches!(net.log[i - 1], Event::Unkeyed { from, .. } if from == at)
-            && net.log[..i]
-                .iter()
-                .rev()
-                .find(|e| matches!(e, Event::Keyed { from, .. } if *from == at))
-                .is_some_and(keyed(at, Kind::DiscAck))
-    };
-    assert!(ended_on_ack(A) || ended_on_ack(b), "neither abort ended on its own DiscAck:\n{}", net.describe(&net.log));
+fn both_ends_abort() {
+    for delay in [0.0, 0.1] {
+        let mut net = quiet_session(30, &[]);
+        let b = net.b();
+        let from = net.log.len();
+        net.abort(A);
+        let t = net.now;
+        net.run_until(1.0, |n| n.now >= t + delay);
+        net.abort(b);
+        net.run_until(60.0, |n| n.now > t + 30.0);
+        let log = &net.log[from..];
+        let own = |at: usize| {
+            log.iter()
+                .filter(|e| matches!(e, Event::Keyed { from, header, initiated: true, .. } if *from == at && header.kind == Kind::Disc))
+                .count()
+        };
+        for at in [A, b] {
+            assert!(
+                own(at) <= 1,
+                "delay {delay}: station {at} sent {} Discs of its own:\n{}",
+                own(at),
+                net.describe(log)
+            );
+            assert!(net.nodes[at].node.link.is_idle(), "delay {delay}: station {at} is not idle");
+        }
+        if delay == 0.0 {
+            assert_eq!((own(A), own(b)), (1, 1), "at once: each end's Disc\n{}", net.describe(log));
+        } else {
+            let heard = log.iter().position(
+                |e| matches!(e, Event::Heard { to, from: A, header, .. } if *to == b && header.kind == Kind::Disc),
+            );
+            let h = heard.unwrap_or_else(|| panic!("B did not hear A's Disc:\n{}", net.describe(log)));
+            assert!(log[h..].iter().any(keyed(b, Kind::DiscAck)), "B sent no DiscAck to A's Disc");
+            assert_eq!(own(b), 0, "B sent its own Disc after answering A's");
+        }
+    }
 }
 
 /// Data written after DISCONNECT is taken until the first Disc goes out, then refused.

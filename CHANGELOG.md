@@ -6,6 +6,27 @@ run the same minor version.
 
 ## [Unreleased]
 
+On-air compatible with 0.3.0 to 0.3.3.
+
+### Changed
+- **ABORT no longer holds the station.** In 0.3.3 an aborting station repeated its
+  `Disc` up to 4 times, until a deadline from the ABORT (the busy timeout, or longer if
+  the 4 `Disc`s needed it), and meanwhile ignored incoming calls (#84) and held back a
+  `CONNECT` (#85). Now ABORT ends the session at once and sends one `Disc`: in the
+  answer slot after the peer's next burst, or else on a clear channel, giving way to a
+  busy channel up to the busy timeout. After it, whatever the station is doing, any
+  burst of the aborted session is answered in its slot, a `Disc` with a `DiscAck` and
+  anything else with a `Disc`, so a peer that missed it learns at its next burst. That
+  lasts until the peer's `DiscAck` or `Disc`, until a new session is heard starting on
+  the id, or until the peer would have declared the link lost. A `CONNECT`, or a call
+  from another station, starts at once, and a `ConnectReq` waits only for the `Disc`
+  and its `DiscAck` (the `Disc`'s answer wait, again after each burst of a peer that
+  cannot hear us, until it gives up); that wait on a clear channel does not count
+  toward the busy timeout. A carrier that lasts the busy timeout now fails that
+  `CONNECT` (DISCONNECTED), as for any call; in 0.3.3 the `CONNECT` waited for the
+  abort's deadline and then started. See section 3.3 of
+  [docs/PROTOCOL.md](docs/PROTOCOL.md). On-air compatible. (#58, #84, #85)
+
 ## [0.3.3] - 2026-12-06
 
 On-air compatible with 0.3.0 to 0.3.2; see the note on mixed versions under "Connecting
