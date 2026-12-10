@@ -184,7 +184,7 @@ enum Cmd {
         ptt: String,
         #[arg(long, default_value_t = 1000.0)]
         freq: f32,
-        /// Amplitude, 0..1 (1.0 = full scale = the modem's peak level)
+        /// Amplitude before --tx-gain, 0..1 (1.0 = the modem's peak level at the same --tx-gain)
         #[arg(long, default_value_t = 1.0)]
         level: f32,
         /// Transmit level multiplier, as for `modem --tx-gain`; the tone goes out at level x tx-gain

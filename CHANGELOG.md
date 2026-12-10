@@ -10,6 +10,8 @@ run the same minor version.
 - **`tone` takes `--tx-gain`.** `vardefm tone --tx-gain <x>` sends the tone at
   `--level` times `<x>`, as `modem --tx-gain` scales the modem audio, so the tone
   checks the level the modem will send. Before, `tone` had no such option.
+  `tone` now also refuses a negative or non-finite `--level` or `--tx-gain`, and a
+  `--freq` that is not above 0 and below 24 kHz, before keying the radio.
 
 ## [0.3.3] - 2026-12-06
 

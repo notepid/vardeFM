@@ -147,7 +147,8 @@ CM108-based USB interface, AIOC, Digirig or SignaLink. Then:
    Adjust the sound card's playback volume (Windows sound settings, `alsamixer` on
    Linux, Audio MIDI Setup on macOS) until the radio deviates about 2.5 kHz. Too much audio is worse than too
    little. Without a deviation meter, start low and raise it until another radio
-   running `vardefm monitor` sees a clean, steady signal.
+   running `vardefm monitor` sees a clean, steady signal. If you run the modem with
+   `--tx-gain`, give `tone` the same `--tx-gain` so the tone goes out at the modem's peak level.
 
    Then check it with real modem audio. A connect request is the loudest
    transmission VardeFM makes: slow, robust transmissions go out louder than fast
