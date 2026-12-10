@@ -16,6 +16,7 @@ mod direct;
 mod events;
 mod routed;
 mod timing;
+mod together;
 
 const DT: f64 = 0.01;
 
@@ -57,7 +58,17 @@ struct Net {
     /// Events before this index have been handed out by `next_event` and its kin, or
     /// were passed by stepping the clock by other means.
     cursor: usize,
+    /// How long after a station keys up the others hear the channel busy: its
+    /// transmitter delay plus the busy detector's own time.
+    key_up_s: f64,
+    /// How long the others still hear the channel busy after a transmission ends.
+    tail_s: f64,
+    /// Carriers with no burst in them: (from, start, end). See `carrier`.
+    carriers: Vec<(usize, f64, f64)>,
 }
+
+/// `Net::key_up_s` unless a test sets another.
+const KEY_UP_S: f64 = 0.6;
 
 const A: usize = 0;
 
@@ -202,6 +213,34 @@ impl Net {
         nodes[b].node.link.set_mycalls(vec!["LA2BBB-1".into()]);
         nodes[b].node.link.set_listen(true);
         let hears = (0..count).map(|to| (0..count).map(|from| to.abs_diff(from) == 1).collect()).collect();
+        Self::of(nodes, hears, modem, seed, burst_loss, cw_loss)
+    }
+
+    /// Stations with the call signs `calls`, all listening, that all hear each other.
+    fn open(seed: u32, burst_loss: f64, calls: &[&str]) -> Self {
+        let modem = Arc::new(Modem::new(OfdmParams::narrow(), 0.1));
+        let nodes: Vec<Peer> = calls
+            .iter()
+            .enumerate()
+            .map(|(i, call)| {
+                let mut node = Node::new(Link::new(modem.clone(), LinkConfig::default(), seed + i as u32));
+                node.link.set_mycalls(vec![call.to_string()]);
+                node.link.set_listen(true);
+                Peer { name: call.to_string(), node, tx: None, host_rx: Vec::new(), events: Vec::new(), dead: false }
+            })
+            .collect();
+        let hears = (0..calls.len()).map(|to| (0..calls.len()).map(|from| to != from).collect()).collect();
+        Self::of(nodes, hears, modem, seed, burst_loss, 0.0)
+    }
+
+    fn of(
+        nodes: Vec<Peer>,
+        hears: Vec<Vec<bool>>,
+        modem: Arc<Modem>,
+        seed: u32,
+        burst_loss: f64,
+        cw_loss: f64,
+    ) -> Self {
         Self {
             nodes,
             hears,
@@ -218,6 +257,9 @@ impl Net {
             sent_headers: Vec::new(),
             log: Vec::new(),
             cursor: 0,
+            key_up_s: KEY_UP_S,
+            tail_s: 0.25,
+            carriers: Vec::new(),
         }
     }
 
@@ -232,12 +274,18 @@ impl Net {
     /// True if `to` cannot receive a burst from `from` over `[a, b]`: it transmitted
     /// itself, or heard another station at the same time.
     fn collided(&self, to: usize, from: usize, a: f64, b: f64) -> bool {
-        self.history.iter().any(|&(g, s, e)| g != from && (g == to || self.hears[to][g]) && s < b && e > a)
+        let sent = self.history.iter().chain(&self.carriers);
+        sent.into_iter().any(|&(g, s, e)| g != from && (g == to || self.hears[to][g]) && s < b && e > a)
     }
 
     fn busy(&self, i: usize) -> bool {
-        // Hear a station from key-up until the squelch tail ends.
-        self.history.iter().any(|&(g, s, e)| self.hears[i][g] && self.now >= s + 0.1 && self.now < e + 0.25)
+        // Hear a station from a while after key-up until the squelch tail ends.
+        let heard = |delay: f64| {
+            move |&(g, s, e): &(usize, f64, f64)| {
+                self.hears[i][g] && self.now >= s + delay && self.now < e + self.tail_s
+            }
+        };
+        self.history.iter().any(heard(self.key_up_s)) || self.carriers.iter().any(heard(0.1))
     }
 
     fn trace(&self) -> bool {
@@ -437,10 +485,11 @@ impl Net {
     }
 
     /// Station `from` occupies the channel from `start` to `end` with nothing that
-    /// decodes: it counts for busy and for collisions.
+    /// decodes: it counts for busy and for collisions. It is not a station keying up:
+    /// the others hear it 0.1 s after `start`, whatever `key_up_s` is.
     fn carrier(&mut self, from: usize, start: f64, end: f64) {
         assert!(start <= end, "carrier from {start} to {end}: ends before it starts");
-        self.history.push((from, start, end));
+        self.carriers.push((from, start, end));
         self.log.push(Event::Carrier { t: self.now, from, start, end });
     }
 

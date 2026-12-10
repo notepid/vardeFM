@@ -1,7 +1,10 @@
 //! How long the link waits: a random time, answer and retry waits, keepalives, and the
 //! busy and abort deadlines.
 
-use super::{Link, Route, BUSY_RECHECK_S, CONNECT_JITTER_S, MAX_DISC_TRIES, RETRY_BACKOFF_S};
+use super::{
+    Link, Route, BUSY_LAG_S, BUSY_RECHECK_S, CALLED_RETRY_SLOTS, CONNECT_JITTER_S, MAX_DISC_TRIES, RETRY_BACKOFF_S,
+    RETRY_SLOTS, RETRY_SLOT_S,
+};
 
 impl Link {
     pub(crate) fn rand_s(&mut self, max: f64) -> f64 {
@@ -47,6 +50,33 @@ impl Link {
     /// digipeaters a retry has further to go, so the spread is wider.
     pub(crate) fn retry_spread(hops: u8) -> f64 {
         1.0 + 2.0 * hops as f64
+    }
+
+    /// Length of a retry slot on a direct session. A station that keys up is heard as a
+    /// busy channel only after its leader has started and the other station's busy
+    /// detector has reacted. Two stations that decide to send within that time of each
+    /// other collide, so retries are moved apart by whole slots, each longer than that
+    /// time. The peer's leader is taken to be as long as ours.
+    pub(crate) fn retry_slot_s(&self) -> f64 {
+        RETRY_SLOT_S.max(self.modem.txdelay as f64 + BUSY_LAG_S)
+    }
+
+    /// Extra wait before a direct session's Data retry number `retry` (1 = the first),
+    /// on top of the random back-off, with slots of `slot_s`; `draw` is a random
+    /// number. If both ends start a burst within a slot of each other, neither hears
+    /// the other in time, and both would retry after the same wait and collide again,
+    /// every time. So the called station always waits a few slots longer than the
+    /// caller: the caller's retry is on the air by then, and the called station answers
+    /// it instead. If the retry fails as well, something else is wrong (a third
+    /// station, a burst lost, a peer without this rule), so from the second retry on
+    /// both ends also wait a random number of slots, from a range that doubles twice.
+    pub(crate) fn direct_retry_wait(slot_s: f64, caller: bool, retry: u32, draw: u32) -> f64 {
+        let role = if caller { 0.0 } else { CALLED_RETRY_SLOTS };
+        let random = match retry.checked_sub(2) {
+            None => 0,
+            Some(i) => (draw as u64 * RETRY_SLOTS[(i as usize).min(RETRY_SLOTS.len() - 1)] as u64) >> 32,
+        };
+        (role + random as f64) * slot_s
     }
 
     /// Wait before resending a burst of `own_s` that we started ourselves (not an answer
