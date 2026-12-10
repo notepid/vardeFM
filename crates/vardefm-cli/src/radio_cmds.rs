@@ -102,6 +102,18 @@ fn check_freq(freq: f32) -> Res {
     }
 }
 
+/// Longest tone, seconds. The whole tone is built in memory first (600 s is about 110 MB).
+const MAX_TONE_S: f32 = 600.0;
+
+/// Refuses a tone length that would key the radio with no audio, or not fit in memory.
+fn check_seconds(seconds: f32) -> Res {
+    if seconds.is_finite() && seconds > 0.0 && seconds <= MAX_TONE_S {
+        Ok(())
+    } else {
+        Err(format!("--seconds must be above 0 and at most {MAX_TONE_S}"))
+    }
+}
+
 /// The amplitude in dBFS, or "silence" for 0.
 fn dbfs_label(amplitude: f32) -> String {
     if amplitude > 0.0 {
@@ -122,6 +134,7 @@ pub fn tone(
     seconds: f32,
 ) -> Res {
     check_freq(freq)?;
+    check_seconds(seconds)?;
     let level = tone_amplitude(level, tx_gain)?;
     let spec: PttSpec = spec.parse()?;
     let stop = stop_flag();
@@ -207,7 +220,16 @@ pub fn decode(path: &str, mode: &str) -> Res {
 
 #[cfg(test)]
 mod tests {
-    use super::{check_freq, dbfs_label, tone_amplitude};
+    use super::{check_freq, check_seconds, dbfs_label, tone_amplitude, MAX_TONE_S};
+
+    #[test]
+    fn seconds_must_give_some_audio_and_fit_in_memory() {
+        assert!(check_seconds(10.0).is_ok());
+        assert!(check_seconds(MAX_TONE_S).is_ok());
+        for bad in [0.0, -1.0, f32::NAN, f32::INFINITY, MAX_TONE_S + 1.0] {
+            assert!(check_seconds(bad).is_err(), "{bad} accepted");
+        }
+    }
 
     #[test]
     fn freq_must_be_playable() {
