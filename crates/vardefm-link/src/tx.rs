@@ -208,13 +208,10 @@ impl Link {
         // includes the held-back timer: the live session's own burst is still waiting for
         // the channel.
         if let Some((kind, wait)) = self.closed_on_air.take() {
-            let hops = self.aborted.as_ref().map_or(0, |c| c.route.hops());
             match kind {
-                // A Disc: wait for its DiscAck.
-                Some(Kind::Disc) => {
-                    let disc_s = self.modem.burst_seconds(0, 0) as f64;
-                    self.closed_wait = now + self.response_wait(hops, disc_s);
-                }
+                // A Disc: wait for its DiscAck, over the route of the session it was sent
+                // for (a later ABORT may have replaced that session meanwhile).
+                Some(Kind::Disc) => self.closed_wait = now + wait,
                 Some(_) => {}
                 // The session's own burst, on the air at the ABORT: the Disc follows its
                 // answer wait, unless the answer comes first (and takes the Disc to its
@@ -290,8 +287,8 @@ impl Link {
             self.closed_answer = None;
             let c = if a.aborted { self.aborted.as_ref() } else { self.closed.as_ref() };
             if let Some(c) = c.filter(|_| self.in_slot(a, now)) {
-                let header = Header { kind: a.kind, ..c.disc };
-                return Some(self.closed_send(header));
+                let (header, hops) = (Header { kind: a.kind, ..c.disc }, c.route.hops());
+                return Some(self.closed_send(header, hops));
             }
         }
         let mut d = self.abort_disc?;
@@ -323,7 +320,7 @@ impl Link {
         }
         let header = c.disc;
         self.abort_disc = None;
-        Some(self.closed_send(header))
+        Some(self.closed_send(header, hops))
     }
 
     /// True if `now` is within the slot of the closed session's answer `a`: from its time
@@ -338,9 +335,14 @@ impl Link {
         self.closed_answer.is_some_and(|a| self.in_slot(a, now))
     }
 
-    /// Puts a closed session's burst on the air.
-    fn closed_send(&mut self, header: Header) -> Burst {
-        self.closed_on_air = Some((Some(header.kind), 0.0));
+    /// Puts a closed session's burst on the air, through `hops` digipeaters.
+    fn closed_send(&mut self, header: Header, hops: u8) -> Burst {
+        let wait = if header.kind == Kind::Disc {
+            self.response_wait(hops, self.modem.burst_seconds(0, 0) as f64)
+        } else {
+            0.0
+        };
+        self.closed_on_air = Some((Some(header.kind), wait));
         self.last_tx = TxInfo { kind: header.kind, ..TxInfo::default() };
         self.stats.bursts_sent += 1;
         Burst { header, payload: Vec::new() }

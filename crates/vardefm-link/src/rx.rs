@@ -275,7 +275,7 @@ impl Link {
     }
 
     /// Handles a burst of a closed session, if `rx` is one, and returns true. Its Disc
-    /// gets a DiscAck in its slot: while idle, as before, or while the aborted session is
+    /// gets a DiscAck in its slot: while idle, or while the aborted session is
     /// answered. While it is, a DiscAck ends our wait for one, and anything else gets a
     /// Disc. Neither a ConnectReq, which is a call (see `refused`), nor a burst of our
     /// live session if it has the same id.

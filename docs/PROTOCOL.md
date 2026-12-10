@@ -253,7 +253,8 @@ and checked by the `fer_gate` test. That file is the reference; roughly, the poi
   `ConnectReq` gets through, and gives up more often on a lossy channel.
 - **Turns:** the called station may send first right after `ConnectAck`; the caller
   waits one response period for it.
-- Bursts with a different session id are ignored.
+- Bursts with a different session id are ignored, except the bursts of a session the
+  station aborted and a call from its peer under a new id (section 3.3).
 
 ### 3.2 Data transfer
 - Each direction is a byte stream numbered by offset. A payload codeword carries one
@@ -313,17 +314,21 @@ and checked by the `fer_gate` test. That file is the reference; roughly, the poi
     again for a called peer), then `max_retries` + 2 periods of the longest burst, its
     retry wait and its backoff (`max_retries` + 1 before it declares the link lost, and
     one as a margin). A burst of the session extends it to that many periods after the
-    burst, for `max_retries` + 2 bursts at most: a peer that cannot hear us has given up
-    by then. By default, direct, it is about 105 s from the ABORT for a called peer and
+    burst, for `max_retries` + 2 bursts at most: on a mostly clear channel, a peer that
+    cannot hear us has given up by then. A carrier that holds back the peer's keepalive
+    or retries can push them past the horizon; that peer then learns of the ABORT only
+    at its own link-lost timeout. By default, direct, it is about 105 s from the ABORT for a called peer and
     90 s for a calling one. After it, a station that reuses the session id and route
-    must not get a `Disc`. Answers also stop as soon as the station hears a
+    must not get a `Disc`. Within it, a session the station never heard start, on the
+    id with the same hop count and direction, is taken for the aborted one: the first
+    of its bursts that the station decodes gets a `Disc`, which ends it. Answers also stop as soon as the station hears a
     `ConnectReq` or `ConnectAck` with the session's id, over any route, whose call signs
     or path are not the session's own (or cannot be read): a new session has started on
     the id. The session's own (a repeat of its `ConnectAck`, or the caller's retries of
     its call) change nothing. A later session of the station, and its end, change
     nothing either; a later ABORT does, as only the last aborted session is answered.
     Only aborted sessions are answered this way; any other closed session's `Disc` gets
-    a `DiscAck` while idle, as before.
+    a `DiscAck` while idle.
   - While a burst of the closed session is due, and during the wait for the answer to
     our `Disc`, the station starts no burst of its own (a `ConnectReq`, data, a
     keepalive or a retry), so as not to key up into the peer's `DiscAck`. The

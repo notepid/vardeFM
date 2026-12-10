@@ -1,10 +1,7 @@
-//! A CONNECT, or a connect request, while an aborted session's Disc is repeated.
+//! A CONNECT, or a connect request, right after ABORT, while the aborted session's Disc
+//! is due or its answers go on.
 
 use super::*;
-
-// The abort's end starts the waiting CONNECT at once: there is no moment, before the
-// next `poll`, where A looks idle with a CONNECT still waiting. The three tests below
-// act in that moment.
 
 /// CONNECT right after ABORT starts at once: it does not wait for the old peer, who may be
 /// gone (#85). The abort's one Disc still goes first, and the ConnectReq follows B's

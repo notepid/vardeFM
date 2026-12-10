@@ -438,7 +438,7 @@ pub struct Link {
     /// still answered.
     closed: Option<Closed>,
     /// The last session the host aborted, whose bursts are still answered for a while
-    /// (`Closed::answer_until`), and its Disc while idle after that. Kept apart from
+    /// (its [`AnswerWindow`]), and its Disc while idle after that. Kept apart from
     /// `closed`, so another session ending does not end the answers; a later aborted
     /// session replaces it.
     aborted: Option<Closed>,
@@ -449,7 +449,7 @@ pub struct Link {
     abort_disc: Option<AbortDisc>,
     /// The burst on the air is the closed session's: `Some(kind)` one we sent for it, or
     /// `None` the session's own burst, on the air at the ABORT. Then the wait for its
-    /// answer.
+    /// answer (none after an answer of ours other than a `Disc`).
     closed_on_air: Option<(Option<Kind>, f64)>,
     /// Until then we may get the closed session's answer to our Disc (its DiscAck), and
     /// start no burst of our own, so as not to key up into it. Its DiscAck ends the wait.

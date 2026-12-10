@@ -771,7 +771,11 @@ fn quiet_session(seed: u32, digis: &[&str]) -> Net {
 
 /// As `quiet_session`, with `cfg` (its `keepalive_s` is set to 600 s).
 fn quiet_session_with(seed: u32, digis: &[&str], cfg: LinkConfig) -> Net {
-    let cfg = LinkConfig { keepalive_s: 600.0, ..cfg };
+    settled_session(seed, digis, LinkConfig { keepalive_s: 600.0, ..cfg })
+}
+
+/// As `quiet_session_with`, but `cfg` is used as it is, so keepalives may fall due.
+fn settled_session(seed: u32, digis: &[&str], cfg: LinkConfig) -> Net {
     let mut net = Net::chain(seed, 0.0, digis, cfg);
     net.nodes[A].node.link.connect(0.0, "LA1AAA", "LA2BBB-1", &via(digis)).unwrap();
     net.run_until(120.0, |n| n.both_connected());

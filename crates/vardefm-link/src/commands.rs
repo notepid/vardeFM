@@ -68,7 +68,7 @@ impl Link {
     /// later burst of the session gets an answer in its slot (see [`Closed`]): if the
     /// peer missed the Disc and is still sending, it hears one then; if it is quiet, it
     /// hears one at its next keepalive. That lasts until the peer has closed, or would have
-    /// declared the link lost (`Closed::answer_until`).
+    /// declared the link lost (see [`AnswerWindow`]).
     pub fn abort(&mut self, now: f64) {
         match std::mem::replace(&mut self.state, State::Idle) {
             State::Idle => {}
@@ -105,7 +105,7 @@ impl Link {
                 (self.closed_answer, self.abort_disc) = match s.phase {
                     Phase::Respond { at, kind: Kind::DiscAck, .. } => (answer(at, Kind::DiscAck), None),
                     Phase::Respond { at, initiated: false, .. } => (answer(at, Kind::Disc), None),
-                    Phase::Respond { at, kind, .. } if disc || kind == Kind::Disc => (None, own(Some(at))),
+                    Phase::Respond { at, .. } if disc => (None, own(Some(at))),
                     Phase::Respond { .. } => (None, None),
                     Phase::Sending { kind, .. } => {
                         self.closed_on_air = Some((None, self.after_tx_s(&s)));
@@ -168,8 +168,10 @@ impl Link {
     pub(crate) fn close(&mut self) {
         if let State::Connected(s) = &self.state {
             self.closed = Some(Closed::of(s));
-            // An answer due for the session closed before it goes with that one. What is
-            // due for the aborted session stays.
+            // An answer due for the session closed before this one would go out with this
+            // one's header, so it is dropped. Such an answer is made only while idle, so
+            // this needs a session taken and closed within one turnaround: a defensive
+            // guard, with no test. What is due for the aborted session stays.
             if self.closed_answer.is_some_and(|a| !a.aborted) {
                 self.closed_answer = None;
             }
