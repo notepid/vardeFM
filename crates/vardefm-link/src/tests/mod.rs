@@ -14,6 +14,7 @@ mod busy;
 mod connect;
 mod direct;
 mod events;
+mod invariants;
 mod routed;
 mod timing;
 mod together;
