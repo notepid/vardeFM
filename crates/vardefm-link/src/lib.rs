@@ -321,9 +321,8 @@ struct Closed {
     /// session gets an answer in its slot, a Disc a DiscAck and anything else a Disc.
     /// `None` for a session that was not aborted, and once the window has closed.
     window: Option<AnswerWindow>,
-    /// The session's caller and called station, as its ConnectReq and ConnectAck carry
-    /// them (with `route.digis` as the path).
-    calls: (String, String),
+    /// The calls its ConnectReq and ConnectAck carry.
+    calls: Calls,
     /// Our Disc for the session. It acks only what had reached the host at the close,
     /// with an empty bitmap, so the peer does not take data we threw away as delivered.
     disc: Header,
@@ -341,9 +340,7 @@ impl Closed {
             flags: s.route.out_flags(),
             ..Header::default()
         };
-        let (local, remote) = (norm_call(&s.local), norm_call(&s.remote));
-        let calls = if s.route.caller { (local, remote) } else { (remote, local) };
-        Closed { id: s.id, route: s.route.clone(), window: None, calls, disc }
+        Closed { id: s.id, route: s.route.clone(), window: None, calls: s.calls(), disc }
     }
 
     /// True if the session is answered at `now`.
@@ -360,7 +357,36 @@ impl Closed {
 
     /// True if the calls `rx` carries, as a ConnectReq or ConnectAck, are this session's.
     fn is_own_call(&self, rx: &RxBurst) -> bool {
-        parse_calls(rx).is_some_and(|(src, dst, digis)| (src, dst) == self.calls && digis == self.route.digis)
+        self.calls.carried_by(rx)
+    }
+}
+
+/// The calls of a session's ConnectReq and ConnectAck, normalised: caller, called
+/// station, and the path as listed from the caller.
+#[derive(Clone, Debug, PartialEq)]
+struct Calls {
+    caller: String,
+    called: String,
+    path: Vec<String>,
+}
+
+impl Calls {
+    /// True if these are the calls parsed from a ConnectReq or ConnectAck.
+    fn are(&self, src: &str, dst: &str, path: &[String]) -> bool {
+        self.caller == src && self.called == dst && self.path == path
+    }
+
+    /// True if `rx` is a ConnectReq or ConnectAck carrying these calls.
+    fn carried_by(&self, rx: &RxBurst) -> bool {
+        parse_calls(rx).is_some_and(|(src, dst, path)| self.are(&src, &dst, &path))
+    }
+
+    /// The calls of a call the other way: called station and caller swapped, the path
+    /// reversed.
+    fn reversed(self) -> Calls {
+        let mut path = self.path;
+        path.reverse();
+        Calls { caller: self.called, called: self.caller, path }
     }
 }
 
@@ -400,13 +426,22 @@ struct AbortDisc {
     held: Option<f64>,
 }
 
+/// A burst of a closed session on the air.
+#[derive(Clone, Copy, Debug)]
+enum ClosedOnAir {
+    /// Our answer to one of its bursts, other than a Disc.
+    Answer,
+    /// Our Disc, then `wait` for its DiscAck.
+    Disc { wait: f64 },
+    /// The session's own burst, on the air at the ABORT, then `wait` for its answer.
+    SessionBurst { wait: f64 },
+}
+
 /// A call the host aborted: until `until`, the end of the call window, the caller may
 /// still be retrying its ConnectReq, and that is not taken as a new call.
 struct Refused {
     id: u8,
-    route: Route,
-    local: String,
-    remote: String,
+    calls: Calls,
     until: f64,
 }
 
@@ -416,13 +451,7 @@ impl Refused {
     /// caller's), but it is not left to that, nor to a caller's `call_until` being
     /// `NEG_INFINITY`.
     fn of(s: &Session) -> Option<Refused> {
-        (!s.route.caller).then(|| Refused {
-            id: s.id,
-            route: s.route.clone(),
-            local: s.local.clone(),
-            remote: s.remote.clone(),
-            until: s.call_until,
-        })
+        (!s.route.caller).then(|| Refused { id: s.id, calls: s.calls(), until: s.call_until })
     }
 }
 
@@ -470,10 +499,8 @@ pub struct Link {
     /// The aborted session's Disc, if it is still to go. Kept apart from
     /// `closed_answer`, so an answer to another closed session does not lose it.
     abort_disc: Option<AbortDisc>,
-    /// The burst on the air is the closed session's: `Some(kind)` one we sent for it, or
-    /// `None` the session's own burst, on the air at the ABORT. Then the wait for its
-    /// answer (none after an answer of ours other than a `Disc`).
-    closed_on_air: Option<(Option<Kind>, f64)>,
+    /// The burst on the air is a closed session's.
+    closed_on_air: Option<ClosedOnAir>,
     /// Until then we may get the closed session's answer to our Disc (its DiscAck), and
     /// start no burst of our own, so as not to key up into it. Its DiscAck ends the wait.
     closed_wait: f64,

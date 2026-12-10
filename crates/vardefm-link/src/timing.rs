@@ -1,6 +1,7 @@
 //! How long the link waits: a random time, answer and retry waits, keepalives, and the
 //! busy timeout, and how long an aborted session's peer may stay in it.
 
+use super::session::keepalive_factor;
 use super::{
     Link, Phase, Route, Session, BUSY_LAG_S, BUSY_RECHECK_S, CALLED_RETRY_SLOTS, CONNECT_JITTER_S, RETRY_BACKOFF_S,
     RETRY_SLOTS, RETRY_SLOT_S,
@@ -33,6 +34,11 @@ impl Link {
     /// Airtime of a ConnectReq or ConnectAck.
     pub(crate) fn connect_s(&self) -> f64 {
         self.modem.burst_seconds(0, 1) as f64
+    }
+
+    /// Airtime of a Disc or DiscAck.
+    pub(crate) fn disc_s(&self) -> f64 {
+        self.modem.burst_seconds(0, 0) as f64
     }
 
     /// Wait after a ConnectReq through `hops` digipeaters before retrying it, not counting
@@ -169,11 +175,10 @@ impl Link {
 
     /// How long the peer of an aborted session through `route` may still be in it, from
     /// the ABORT, if it missed our Disc: until it declares the link lost. A quiet peer
-    /// first waits out its keepalive interval, `keepalive_s(hops)` (half as long again if
-    /// it is the called station), then sends [`Self::peer_retries_s`] worth of unanswered
+    /// first waits out its keepalive interval (see [`keepalive_factor`]), then sends [`Self::peer_retries_s`] worth of unanswered
     /// bursts. Assumes the peer uses our settings.
     pub(crate) fn peer_horizon_s(&self, route: &Route) -> f64 {
-        let keepalive = self.keepalive_s(route.hops()) * if route.caller { 1.5 } else { 1.0 };
+        let keepalive = self.keepalive_s(route.hops()) * keepalive_factor(!route.caller);
         keepalive + self.peer_retries_s(route)
     }
 

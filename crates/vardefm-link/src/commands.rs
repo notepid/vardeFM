@@ -2,8 +2,8 @@
 //! burst, and how a session ends.
 
 use super::{
-    digi, norm_call, AbortDisc, AnswerWindow, Closed, ClosedAnswer, Link, LinkEvent, Phase, Refused, Session, State,
-    RETRY_BACKOFF_S,
+    digi, norm_call, AbortDisc, AnswerWindow, Closed, ClosedAnswer, ClosedOnAir, Link, LinkEvent, Phase, Refused,
+    Session, State, RETRY_BACKOFF_S,
 };
 use vardefm_modem::{Burst, Header, Kind, MAX_DIGIS};
 
@@ -77,69 +77,70 @@ impl Link {
                 self.state = state;
                 self.close();
             }
-            // A session we never answered (our ConnectAck has not gone out): the caller
-            // has never heard us, so there is no one to send a Disc to, nor to answer.
-            State::Connected(s) if !s.answered => {
-                self.refuse(&s);
-                self.held_since = None;
-                self.events.push(LinkEvent::Disconnected);
-            }
             State::Connected(s) => {
-                // The session's next burst goes as the Disc, at its own time: an answer
-                // due in its slot, one we were about to start when it was due, a retry once
-                // its wait has run out. A DiscAck due stays a DiscAck: the peer is closing.
-                // A burst on the air ends first, then the wait the session would have kept
-                // after it (`after_tx_s`), also after a burst that asks for no answer: the
-                // peer, or a digipeater's repeat of our ConnectAck, comes next. If the peer
-                // has had a Disc already (DISCONNECT's), none of our own goes, but an answer
-                // due still goes as a Disc: the peer's burst shows it missed DISCONNECT's.
-                let disc = s.disc_tries == 0;
-                // Our DiscAck to the peer's Disc is due or on the air: the peer has closed,
-                // and the session is not answered after it.
-                let peer_closed = matches!(
-                    s.phase,
-                    Phase::Respond { kind: Kind::DiscAck, .. } | Phase::Sending { kind: Kind::DiscAck, .. }
-                );
-                let answer = |at: f64, kind| Some(ClosedAnswer { at, kind, aborted: true });
-                let own = |at: Option<f64>| Some(AbortDisc { at, held: None });
-                self.closed_wait = f64::NEG_INFINITY;
-                (self.closed_answer, self.abort_disc) = match s.phase {
-                    Phase::Respond { at, kind: Kind::DiscAck, .. } => (answer(at, Kind::DiscAck), None),
-                    Phase::Respond { at, initiated: false, .. } => (answer(at, Kind::Disc), None),
-                    // A direct session's Data retry may be waiting out its retry slots,
-                    // which the Disc does not have: it goes after the plain back-off at
-                    // the latest.
-                    Phase::Respond { at, .. } if disc => {
-                        let at = if s.route.hops() == 0 { at.min(now + RETRY_BACKOFF_S) } else { at };
-                        (None, own(Some(at)))
-                    }
-                    Phase::Respond { .. } => (None, None),
-                    Phase::Sending { kind, .. } => {
-                        self.closed_on_air = Some((None, self.after_tx_s(&s)));
-                        (None, if disc && kind != Kind::DiscAck { own(None) } else { None })
-                    }
-                    Phase::Wait { deadline, .. } if !disc => {
-                        self.closed_wait = deadline;
-                        (None, None)
-                    }
-                    Phase::Wait { deadline, .. } => (None, own(Some(deadline))),
-                    Phase::Idle => (None, if disc { own(Some(now)) } else { None }),
-                };
-                // We have used the id until now: a new session must not pick it.
-                self.heard_ids[s.id as usize] = now;
-                let mut closed = Closed::of(&s);
-                if !peer_closed {
-                    closed.window = Some(AnswerWindow {
-                        until: now + self.peer_horizon_s(&s.route),
-                        extends_left: self.cfg.max_retries + 2,
-                    });
+                // A session we never answered (our ConnectAck has not gone out): the
+                // caller has never heard us, so there is no one to send a Disc to, nor to
+                // answer.
+                if s.answered {
+                    self.start_answers(&s, now);
                 }
-                self.aborted = Some(closed);
                 self.refuse(&s);
                 self.held_since = None;
                 self.events.push(LinkEvent::Disconnected);
             }
         }
+    }
+
+    /// Sets up the one Disc and the answers to the aborted session `s`.
+    fn start_answers(&mut self, s: &Session, now: f64) {
+        // The session's next burst goes as the Disc, at its own time: an answer
+        // due in its slot, one we were about to start when it was due, a retry once
+        // its wait has run out. A DiscAck due stays a DiscAck: the peer is closing.
+        // A burst on the air ends first, then the wait the session would have kept
+        // after it (`after_tx_s`), also after a burst that asks for no answer: the
+        // peer, or a digipeater's repeat of our ConnectAck, comes next. If the peer
+        // has had a Disc already (DISCONNECT's), none of our own goes, but an answer
+        // due still goes as a Disc: the peer's burst shows it missed DISCONNECT's.
+        let disc = s.disc_tries == 0;
+        // Our DiscAck to the peer's Disc is due or on the air: the peer has closed,
+        // and the session is not answered after it.
+        let peer_closed =
+            matches!(s.phase, Phase::Respond { kind: Kind::DiscAck, .. } | Phase::Sending { kind: Kind::DiscAck, .. });
+        let answer = |at: f64, kind| Some(ClosedAnswer { at, kind, aborted: true });
+        let own = |at: Option<f64>| Some(AbortDisc { at, held: None });
+        self.closed_wait = f64::NEG_INFINITY;
+        (self.closed_answer, self.abort_disc) = match s.phase {
+            Phase::Respond { at, kind: Kind::DiscAck, .. } => (answer(at, Kind::DiscAck), None),
+            Phase::Respond { at, initiated: false, .. } => (answer(at, Kind::Disc), None),
+            // A direct session's Data retry may be waiting out its retry slots,
+            // which the Disc does not have: it goes after the plain back-off at
+            // the latest.
+            Phase::Respond { at, .. } if disc => {
+                let at = if s.route.hops() == 0 { at.min(now + RETRY_BACKOFF_S) } else { at };
+                (None, own(Some(at)))
+            }
+            Phase::Respond { .. } => (None, None),
+            Phase::Sending { kind, .. } => {
+                self.closed_on_air = Some(ClosedOnAir::SessionBurst { wait: self.after_tx_s(s) });
+                (None, if disc && kind != Kind::DiscAck { own(None) } else { None })
+            }
+            Phase::Wait { deadline, .. } if !disc => {
+                self.closed_wait = deadline;
+                (None, None)
+            }
+            Phase::Wait { deadline, .. } => (None, own(Some(deadline))),
+            Phase::Idle => (None, if disc { own(Some(now)) } else { None }),
+        };
+        // We have used the id until now: a new session must not pick it.
+        self.heard_ids[s.id as usize] = now;
+        let mut closed = Closed::of(s);
+        if !peer_closed {
+            closed.window = Some(AnswerWindow {
+                until: now + self.peer_horizon_s(&s.route),
+                extends_left: self.cfg.max_retries + 2,
+            });
+        }
+        self.aborted = Some(closed);
     }
 
     /// Refuses the caller's retries of an aborted session's call, if it was a call to us.

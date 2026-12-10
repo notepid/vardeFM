@@ -68,16 +68,9 @@ impl Link {
                     // Everything must match: the caller is our peer, it calls our call sign,
                     // and over our session's path (listed from the caller, so reversed if we
                     // called). A call over another path leaves the session alone.
-                    let path: Vec<String> = if s.route.caller {
-                        s.route.digis.iter().rev().cloned().collect()
-                    } else {
-                        s.route.digis.clone()
-                    };
+                    let calls = if s.route.caller { s.calls().reversed() } else { s.calls() };
                     let rejoin = parse_calls(rx).is_some_and(|(src, dst, digis)| {
-                        src == s.remote
-                            && dst == norm_call(&s.local)
-                            && digis == path
-                            && Route { digis, caller: false }.accepts(&h)
+                        calls.are(&src, &dst, &digis) && Route { digis, caller: false }.accepts(&h)
                     });
                     if rejoin {
                         self.close();
@@ -93,10 +86,7 @@ impl Link {
                         // Our ConnectAck was lost; send it again. Only to our caller: a
                         // request naming other stations or another path is another
                         // caller's that happens to use our session id.
-                        let ours = parse_calls(rx).is_some_and(|(src, dst, digis)| {
-                            src == s.remote && dst == norm_call(&s.local) && digis == s.route.digis
-                        });
-                        if !ours {
+                        if !s.calls().carried_by(rx) {
                             return;
                         }
                         s.last_heard = now;
@@ -120,13 +110,10 @@ impl Link {
         }
         let Some(local) = self.mycalls.iter().find(|c| norm_call(c) == dst).cloned() else { return };
         // The caller of a call we aborted, still retrying within its call window.
-        let aborted = self.refused.as_ref().is_some_and(|r| {
-            r.id == rx.header.session
-                && r.remote == src
-                && norm_call(&r.local) == dst
-                && r.route == route
-                && now < r.until
-        });
+        let aborted = self
+            .refused
+            .as_ref()
+            .is_some_and(|r| r.id == rx.header.session && r.calls.are(&src, &dst, &route.digis) && now < r.until);
         if aborted {
             return;
         }
@@ -307,7 +294,10 @@ impl Link {
         }
         let at = now + self.cfg.turnaround_s;
         let answer = |kind, aborted| Some(ClosedAnswer { at, kind, aborted });
-        let retries = self.aborted.as_ref().map_or(0.0, |c| self.peer_retries_s(&c.route));
+        let retries = match &self.aborted {
+            Some(c) if c.owns(rx) => self.peer_retries_s(&c.route),
+            _ => 0.0,
+        };
         if let Some(c) = self.aborted.as_mut().filter(|c| c.owns(rx)) {
             let answered = c.answered(now);
             match h.kind {

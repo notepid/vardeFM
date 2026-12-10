@@ -2,14 +2,30 @@
 //! from it.
 
 use super::wire::calls_payload;
-use super::{Session, TxInfo, OFFSET_MOD, SEGMENT_HEADER};
+use super::{norm_call, Calls, Session, TxInfo, OFFSET_MOD, SEGMENT_HEADER};
 use vardefm_modem::{Burst, Header, Kind, Modem, FLAG_POLL};
 
+/// How many keepalive intervals a station waits for its peer before a keepalive: half
+/// as long again on the called side, so the two ends do not send theirs together.
+pub(crate) fn keepalive_factor(caller: bool) -> f64 {
+    if caller {
+        1.0
+    } else {
+        1.5
+    }
+}
+
 impl Session {
-    /// True once the peer has been quiet long enough for a keepalive (half as long
-    /// again on the called side).
+    /// True once the peer has been quiet long enough for a keepalive.
     pub(crate) fn keepalive_due(&self, now: f64, keepalive: f64) -> bool {
-        now - self.last_heard > keepalive * if self.route.caller { 1.0 } else { 1.5 }
+        now - self.last_heard > keepalive * keepalive_factor(self.route.caller)
+    }
+
+    /// The calls of the session's ConnectReq and ConnectAck.
+    pub(crate) fn calls(&self) -> Calls {
+        let (local, remote) = (norm_call(&self.local), norm_call(&self.remote));
+        let (caller, called) = if self.route.caller { (local, remote) } else { (remote, local) };
+        Calls { caller, called, path: self.route.digis.clone() }
     }
 
     /// True if there are bytes the peer has not received.

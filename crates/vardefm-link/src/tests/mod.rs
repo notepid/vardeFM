@@ -761,6 +761,22 @@ fn probe(session: u8, up: bool, route: u8) -> RxBurst {
     rx(Header { kind: Kind::Data, session, flags, ..Header::default() }, Vec::new())
 }
 
+/// ABORTs the session of `link` at `t0`, with the channel clear, and puts its Disc on
+/// the air at once. Returns when the Disc ends.
+fn abort_and_send_disc(link: &mut Link, t0: f64) -> f64 {
+    link.abort(t0);
+    let disc = link.poll(t0, false).expect("the abort's Disc did not go");
+    assert_eq!(disc.header.kind, Kind::Disc);
+    let end = t0 + link.disc_s();
+    link.tx_done(end);
+    end
+}
+
+/// A burst of `kind` from the peer of a direct session `session`.
+fn from_peer(kind: Kind, session: u8) -> RxBurst {
+    rx(Header { kind, ..probe(session, false, 0).header }, Vec::new())
+}
+
 /// Every (UP, route field) a burst can carry, except `own`.
 fn all_but(own: (bool, u8)) -> Vec<(bool, u8)> {
     [false, true].into_iter().flat_map(|up| (0..4).map(move |r| (up, r))).filter(|&c| c != own).collect()

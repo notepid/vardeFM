@@ -34,7 +34,7 @@ fn connect_right_after_abort_starts_at_once_and_follows_the_disc_ack() {
             })
             .expect("A did not hear B's DiscAck");
         let link = &net.nodes[A].node.link;
-        let disc_s = link.modem.burst_seconds(0, 0) as f64;
+        let disc_s = link.disc_s();
         let answer_wait_ends = discs[0].1 + link.response_wait(digis.len() as u8, disc_s);
         assert!(
             req.0 >= ack_heard,
@@ -76,7 +76,7 @@ fn connect_right_after_abort_with_the_peer_gone_waits_one_disc_exchange() {
         let reqs = sent_by(&net, A, Kind::ConnectReq, t0);
         assert_eq!(discs.len(), 1, "{case}: A's Discs at {discs:.2?}");
         let link = &net.nodes[A].node.link;
-        let disc_s = link.modem.burst_seconds(0, 0) as f64;
+        let disc_s = link.disc_s();
         let due = discs[0].1 + link.response_wait(digis.len() as u8, disc_s);
         assert!(
             reqs.first().is_some_and(|r| r.0 >= due - DT && r.0 <= due + 3.0 * DT),
@@ -184,10 +184,8 @@ fn answers_to_the_aborted_session_do_not_restart_the_held_back_timer() {
     let t0 = net.now;
     let link = &mut net.nodes[A].node.link;
     let turnaround = link.config().turnaround_s;
-    let disc_s = link.modem.burst_seconds(0, 0) as f64;
-    link.abort(t0);
-    assert!(link.poll(t0, false).is_some_and(|b| b.header.kind == Kind::Disc), "no Disc");
-    link.tx_done(t0 + disc_s);
+    let disc_s = link.disc_s();
+    abort_and_send_disc(link, t0);
     let t1 = t0 + 5.0;
     link.connect(t1, "LA1AAA", "LA9ZZZ", &[]).unwrap();
     let bt = link.busy_timeout_s(0);
@@ -345,7 +343,7 @@ fn our_new_sessions_data_waits_for_the_aborted_sessions_disc_ack() {
         run_for(&mut net, 10.0, |n| !sent_by(n, A, Kind::Data, t).is_empty());
         let disc = *sent_by(&net, A, Kind::Disc, t).first().expect("B's burst got no Disc");
         let link = &net.nodes[A].node.link;
-        let wait = link.response_wait(0, link.modem.burst_seconds(0, 0) as f64);
+        let wait = link.response_wait(0, link.disc_s());
         let first = sent_by(&net, A, Kind::Data, t).first().expect("A's data never went").0;
         assert!(
             first >= disc.1 + wait - 1e-6,
@@ -372,7 +370,7 @@ fn abort_during_a_disconnects_answer_wait_holds_a_connect() {
         }
     };
     assert_eq!(disc.header.kind, Kind::Disc);
-    t += link.modem.burst_seconds(0, 0) as f64;
+    t += link.disc_s();
     link.tx_done(t);
     let State::Connected(s) = &link.state else { panic!("not connected") };
     let Phase::Wait { deadline, .. } = s.phase else { panic!("not waiting for the DiscAck: {:?}", s.phase) };
@@ -410,7 +408,7 @@ fn abort_during_a_disconnects_disc_holds_a_connect() {
     assert_eq!(disc.header.kind, Kind::Disc);
     link.abort(t + 0.1);
     link.connect(t + 0.1, "LA1AAA", "LA9ZZZ", &[]).unwrap();
-    let end = t + link.modem.burst_seconds(0, 0) as f64;
+    let end = t + link.disc_s();
     link.tx_done(end);
     assert!(link.poll(end + 0.01, false).is_none(), "the ConnectReq went right after the Disc");
     let mut now = end;

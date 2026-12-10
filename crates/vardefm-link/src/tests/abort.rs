@@ -697,17 +697,14 @@ fn the_aborted_session_is_answered_while_connecting_and_only_for_a_while() {
     let t0 = net.now;
     let link = &mut net.nodes[A].node.link;
     let turnaround = link.config().turnaround_s;
-    link.abort(t0);
-    let disc = link.poll(t0, false).expect("the abort's Disc did not go");
-    assert_eq!(disc.header.kind, Kind::Disc);
-    link.tx_done(t0 + link.modem.burst_seconds(0, 0) as f64);
+    abort_and_send_disc(link, t0);
     link.connect(t0 + 1.0, "LA1AAA", "LA9ZZZ", &[]).unwrap();
     let t = t0 + 1.0;
     link.on_burst(t, &probe(id, false, 0));
     assert!(link.poll(t + turnaround / 2.0, false).is_none(), "answered before its slot");
     let answer = link.poll(t + turnaround, false).expect("no answer in the slot");
     assert_eq!((answer.header.kind, answer.header.session), (Kind::Disc, id));
-    link.tx_done(t + turnaround + link.modem.burst_seconds(0, 0) as f64);
+    link.tx_done(t + turnaround + link.disc_s());
     // The CONNECT ends; a burst of the aborted session after the window gets nothing.
     link.abort(t + 5.0);
     let until = link.aborted.as_ref().unwrap().window.unwrap().until;
@@ -729,13 +726,8 @@ fn the_peers_disc_ack_or_disc_ends_the_answers() {
         let t0 = net.now;
         let link = &mut net.nodes[A].node.link;
         let turnaround = link.config().turnaround_s;
-        link.abort(t0);
-        assert!(link.poll(t0, false).is_some_and(|b| b.header.kind == Kind::Disc), "{kind:?}: no Disc");
-        let t = t0 + link.modem.burst_seconds(0, 0) as f64;
-        link.tx_done(t);
-        let from_b = |kind, at: f64| {
-            (at, RxBurst { header: Header { kind, ..probe(id, false, 0).header }, ..probe(id, false, 0) })
-        };
+        let t = abort_and_send_disc(link, t0);
+        let from_b = |kind, at: f64| (at, from_peer(kind, id));
         let (at, rx) = from_b(kind, t + 0.5);
         link.on_burst(at, &rx);
         if kind == Kind::Disc {
@@ -821,12 +813,12 @@ fn an_abort_with_a_disc_ack_due_leaves_nothing_to_answer() {
     let t0 = net.now;
     let link = &mut net.nodes[A].node.link;
     let turnaround = link.config().turnaround_s;
-    let disc = RxBurst { header: Header { kind: Kind::Disc, ..probe(id, false, 0).header }, ..probe(id, false, 0) };
+    let disc = from_peer(Kind::Disc, id);
     link.on_burst(t0, &disc);
     link.abort(t0 + turnaround / 2.0);
     let ack = link.poll(t0 + turnaround, false).expect("no DiscAck in the slot");
     assert_eq!(ack.header.kind, Kind::DiscAck);
-    link.tx_done(t0 + turnaround + link.modem.burst_seconds(0, 0) as f64);
+    link.tx_done(t0 + turnaround + link.disc_s());
     let later = t0 + 10.0;
     link.on_burst(later, &probe(id, false, 0));
     assert!(link.poll(later + turnaround, false).is_none(), "a later burst of the session got a Disc");
@@ -845,10 +837,7 @@ fn an_answer_that_missed_its_slot_is_dropped() {
     let link = &mut net.nodes[A].node.link;
     link.set_listen(true);
     let turnaround = link.config().turnaround_s;
-    let disc_s = link.modem.burst_seconds(0, 0) as f64;
-    link.abort(t0);
-    assert!(link.poll(t0, false).is_some_and(|b| b.header.kind == Kind::Disc), "no Disc");
-    link.tx_done(t0 + disc_s);
+    abort_and_send_disc(link, t0);
     let t = t0 + 5.0;
     link.on_burst(t, &connect_burst(Kind::ConnectReq, other, ("LA9ZZZ", "LA1AAA"), &[], false, 0));
     assert!(link.poll(t + turnaround, false).is_some_and(|b| b.header.kind == Kind::ConnectAck), "no ConnectAck");
@@ -892,7 +881,7 @@ fn an_answer_to_another_closed_session_keeps_the_abort_disc() {
     link.on_burst(t, &disc);
     let ack = link.poll(t + turnaround, true).expect("the first session's Disc got no answer");
     assert_eq!((ack.header.kind, ack.header.session), (Kind::DiscAck, first));
-    link.tx_done(t + turnaround + link.modem.burst_seconds(0, 0) as f64);
+    link.tx_done(t + turnaround + link.disc_s());
     let own = link.poll(t + 2.0, false).expect("the ABORT's Disc was lost");
     assert_eq!((own.header.kind, own.header.session), (Kind::Disc, second));
 }
@@ -908,9 +897,7 @@ fn an_unreadable_connect_burst_on_the_aborted_id_ends_the_answers() {
     let t0 = net.now;
     let link = &mut net.nodes[A].node.link;
     let turnaround = link.config().turnaround_s;
-    link.abort(t0);
-    assert!(link.poll(t0, false).is_some_and(|b| b.header.kind == Kind::Disc), "no Disc");
-    link.tx_done(t0 + link.modem.burst_seconds(0, 0) as f64);
+    abort_and_send_disc(link, t0);
     let mut ack = connect_burst(Kind::ConnectAck, id, ("LA1AAA", "LA2BBB-1"), &[], false, 0);
     ack.payload = vec![None];
     let t = t0 + 5.0;
@@ -988,10 +975,8 @@ fn the_aborted_session_is_still_answered_after_a_later_session_ends() {
     let link = &mut net.nodes[A].node.link;
     link.set_listen(true);
     let turnaround = link.config().turnaround_s;
-    let disc_s = link.modem.burst_seconds(0, 0) as f64;
-    link.abort(t0);
-    assert!(link.poll(t0, false).is_some_and(|b| b.header.kind == Kind::Disc), "no Disc");
-    link.tx_done(t0 + disc_s);
+    let disc_s = link.disc_s();
+    abort_and_send_disc(link, t0);
     // LA9ZZZ calls, and A answers.
     let t = t0 + 5.0;
     link.on_burst(t, &connect_burst(Kind::ConnectReq, other, ("LA9ZZZ", "LA1AAA"), &[], false, 0));
@@ -999,8 +984,7 @@ fn the_aborted_session_is_still_answered_after_a_later_session_ends() {
     assert_eq!(ack.header.kind, Kind::ConnectAck);
     link.tx_done(t + turnaround + 2.0);
     // LA9ZZZ ends its session.
-    let disc =
-        |id| RxBurst { header: Header { kind: Kind::Disc, ..probe(id, false, 0).header }, ..probe(id, false, 0) };
+    let disc = |id| from_peer(Kind::Disc, id);
     let t = t + 5.0;
     link.on_burst(t, &disc(other));
     let ack = link.poll(t + turnaround, false).expect("LA9ZZZ's Disc got no DiscAck");
@@ -1031,7 +1015,7 @@ fn the_abort_disc_still_goes_after_a_later_session_ends() {
     let link = &mut net.nodes[A].node.link;
     link.set_listen(true);
     let turnaround = link.config().turnaround_s;
-    let disc_s = link.modem.burst_seconds(0, 0) as f64;
+    let disc_s = link.disc_s();
     link.abort(t0);
     assert!(link.poll(t0, true).is_none(), "the Disc went into a busy channel");
     // LA9ZZZ calls under the carrier, and ends its session at once.
@@ -1039,8 +1023,7 @@ fn the_abort_disc_still_goes_after_a_later_session_ends() {
     link.on_burst(t, &connect_burst(Kind::ConnectReq, other, ("LA9ZZZ", "LA1AAA"), &[], false, 0));
     assert!(link.poll(t + turnaround, true).is_some_and(|b| b.header.kind == Kind::ConnectAck), "no ConnectAck");
     link.tx_done(t + turnaround + 2.0);
-    let disc =
-        RxBurst { header: Header { kind: Kind::Disc, ..probe(other, false, 0).header }, ..probe(other, false, 0) };
+    let disc = from_peer(Kind::Disc, other);
     let t = t + 3.0;
     link.on_burst(t, &disc);
     assert!(link.poll(t + turnaround, true).is_some_and(|b| b.header.kind == Kind::DiscAck), "no DiscAck");
@@ -1100,10 +1083,7 @@ fn each_burst_of_the_aborted_session_extends_the_answers() {
     let id = session_id(&net);
     let t0 = net.now;
     let link = &mut net.nodes[A].node.link;
-    let disc_s = link.modem.burst_seconds(0, 0) as f64;
-    link.abort(t0);
-    assert!(link.poll(t0, false).is_some_and(|b| b.header.kind == Kind::Disc), "no Disc");
-    link.tx_done(t0 + disc_s);
+    abort_and_send_disc(link, t0);
     let until = link.aborted.as_ref().unwrap().window.unwrap().until;
     let retries = link.peer_retries_s(&link.aborted.as_ref().unwrap().route);
     let answered = |link: &mut Link, t: f64| answered_with_a_disc(link, id, t);
@@ -1125,10 +1105,7 @@ fn the_answers_are_extended_for_max_retries_plus_two_bursts() {
     let t0 = net.now;
     let link = &mut net.nodes[A].node.link;
     let extends = link.config().max_retries + 2;
-    let disc_s = link.modem.burst_seconds(0, 0) as f64;
-    link.abort(t0);
-    assert!(link.poll(t0, false).is_some_and(|b| b.header.kind == Kind::Disc), "no Disc");
-    link.tx_done(t0 + disc_s);
+    abort_and_send_disc(link, t0);
     let until = link.aborted.as_ref().unwrap().window.unwrap().until;
     let retries = link.peer_retries_s(&link.aborted.as_ref().unwrap().route);
     let answered = |link: &mut Link, t: f64| answered_with_a_disc(link, id, t);
@@ -1168,7 +1145,7 @@ fn a_connect_burst_over_another_path_ends_the_answers() {
 /// Disc of that session in the answer slot (which then goes on the air).
 fn answered_with_a_disc(link: &mut Link, id: u8, t: f64) -> bool {
     let turnaround = link.config().turnaround_s;
-    let disc_s = link.modem.burst_seconds(0, 0) as f64;
+    let disc_s = link.disc_s();
     link.on_burst(t, &probe(id, false, 0));
     let got = link.poll(t + turnaround, false);
     if got.is_some() {
