@@ -46,12 +46,14 @@ impl Node {
             // Repeats answer a burst just heard, so they go first.
             if let Some(b) = d.poll(now) {
                 self.repeating = true;
+                self.link.unpolled();
                 return Some((b, true));
             }
             // A repeat is waiting out its turnaround. A burst of our own started now
             // would hold it back until that burst ends, past what the end stations
             // wait for.
             if d.pending() {
+                self.link.unpolled();
                 return None;
             }
         }

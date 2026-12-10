@@ -224,6 +224,54 @@ fn a_retry_that_gave_way_waits_a_slot_and_its_retry_slots_after_the_channel_clea
     assert!(late > 0 && early > 0, "random slots drawn: {early} times none, {late} times one");
 }
 
+/// Since when station 1's retry has been held back by a busy channel.
+fn held_since(net: &Net) -> Option<f64> {
+    net.nodes[1].node.link.held_since
+}
+
+#[test]
+fn only_time_polled_clear_in_the_retry_slots_is_left_out_of_the_busy_timeout() {
+    // The called station's retry is waiting out its slots. The clear time it spends in
+    // them does not count towards the busy timeout, but only the time between two polls
+    // that both found the channel clear: a stretch with no polls is not known to be
+    // clear, whatever the poll after it finds.
+    let (mut net, at) = first_retry_due(1);
+    let t = net.now;
+    assert!(at > t + 1.5, "the retry is due in {:.2} s", at - t);
+    fn node(net: &mut Net) -> &mut Node {
+        &mut net.nodes[1].node
+    }
+    assert!(node(&mut net).poll(t + 0.01, true).is_none());
+    assert_eq!(held_since(&net), Some(t + 0.01));
+    // Not polled for half a second after a busy poll: none of it is left out.
+    assert!(node(&mut net).poll(t + 0.51, false).is_none());
+    assert_eq!(held_since(&net), Some(t + 0.01));
+    // From one clear poll to the next: left out.
+    assert!(node(&mut net).poll(t + 0.52, false).is_none());
+    let held = held_since(&net).unwrap();
+    assert!((held - (t + 0.02)).abs() < 1e-9, "held since {:.3} s after", held - t);
+
+    // The station is also a digipeater, and repeats a burst of another session. Its
+    // link is not polled while the repeat waits out its turnaround, nor while it is on
+    // the air. The last poll before that found the channel clear, and so does the next.
+    node(&mut net).set_digi(&["LA3DDD".to_string()]);
+    let mut header = Header { kind: Kind::ConnectReq, session: 7, ncw: 1, ..Header::default() };
+    header.set_hop(0);
+    let request = rx(header, vec![Some(calls_payload("LA5EEE", "LA6FFF", &["LA3DDD".to_string()]))]);
+    node(&mut net).on_burst(t + 0.52, &request);
+    assert!(node(&mut net).poll(t + 0.53, false).is_none(), "the repeat waits out its turnaround");
+    let mut now = t + 0.53;
+    while !node(&mut net).poll(now, false).is_some_and(|(_, repeat)| repeat) {
+        now += DT;
+        assert!(now < t + 1.0, "no repeat");
+    }
+    node(&mut net).tx_done(now + 0.3);
+    assert!(node(&mut net).poll(now + 0.31, false).is_none());
+    assert_eq!(held_since(&net), Some(held));
+    assert!(node(&mut net).poll(now + 0.32, false).is_none());
+    assert!((held_since(&net).unwrap() - (held + 0.01)).abs() < 1e-9);
+}
+
 #[test]
 fn abort_does_not_wait_out_the_retry_slots() {
     // The called station's retry is waiting out its slots when its host aborts. The

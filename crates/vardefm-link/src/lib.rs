@@ -415,6 +415,9 @@ pub struct Link {
     held_since: Option<f64>,
     /// When `poll` last ran.
     polled_at: f64,
+    /// The channel was clear when `poll` last ran, and `poll` has not been skipped
+    /// since (see `unpolled`).
+    polled_clear: bool,
     last_tx: TxInfo,
     pub stats: LinkStats,
 }
@@ -457,6 +460,7 @@ impl Link {
             heard_ids: [f64::NEG_INFINITY; 256],
             held_since: None,
             polled_at: f64::NEG_INFINITY,
+            polled_clear: false,
             last_tx: TxInfo::default(),
             stats: LinkStats::default(),
         }

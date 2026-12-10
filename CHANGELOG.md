@@ -16,13 +16,13 @@ On-air compatible with 0.3.0 to 0.3.3: only retry timing changed.
   Now the called station waits 3 slots (2.1 s at the default `--txdelay`) longer than
   the caller before a data retry, and from the second retry on both ends also wait a
   random number of slots. A slot is 0.7 s, or `--txdelay` + 0.4 s if that is longer.
-  A retry that gave way to a busy channel waits for the answer to the burst it gave way to, so
-  two sessions on one channel no longer step on each other's answers. In the link
-  simulation 141 of 200 such sessions were lost before and none now. The cost: 2 kB
-  from the called station at 25 % burst loss takes 4.8 s instead of 4.2 s, and a dead
-  link is given up 14 to 44 s later. Works with older versions at the other end; the
-  full effect needs the called station to have it, and with a second session on the
-  channel, every station. See
+  A retry that gave way to a busy channel waits for the answer to the burst it gave
+  way to, so two sessions on one channel no longer step on each other's answers. In
+  the link simulation 141 of 200 such sessions were lost before and none now. The
+  cost: 2 kB from the called station at 25 % burst loss takes 4.8 s instead of 4.2 s,
+  and a dead link is given up about 14 s later on average, up to 44 s. Works with
+  older versions at the other end; the full effect needs the called station to have
+  it, and with a second session on the channel, every station. See
   [docs/PROTOCOL.md](docs/PROTOCOL.md) section 3.2. (#76, thanks @ar3077 and @mustig)
 
 ## [0.3.3] - 2026-12-06

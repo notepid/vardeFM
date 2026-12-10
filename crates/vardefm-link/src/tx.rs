@@ -24,9 +24,17 @@ impl Link {
         }
     }
 
+    /// `poll` is not being called for a while, though the link is not transmitting: the
+    /// station's digipeater has the radio. What the channel does until the next `poll`
+    /// is not known.
+    pub(crate) fn unpolled(&mut self) {
+        self.polled_clear = false;
+    }
+
     /// Called regularly while not transmitting. Returns a burst to transmit now.
     pub(crate) fn poll(&mut self, now: f64, busy: bool) -> Option<Burst> {
         let polled_at = std::mem::replace(&mut self.polled_at, now);
+        let was_clear = std::mem::replace(&mut self.polled_clear, !busy);
         // A new session, or a Disc too late to send, drops the parting Disc.
         if !self.is_idle() || self.parting.as_ref().is_some_and(|&(until, _)| now > until) {
             self.parting = None;
@@ -54,8 +62,10 @@ impl Link {
         } else if let (Some(held), State::Connected(s)) = (&mut self.held_since, &self.state) {
             // The retry slots of a direct session are our own choice, not the channel
             // holding us back: the time we spend in them on a clear channel does not
-            // count. The time the channel is busy during them does.
-            if let Phase::Respond { at, initiated: true, .. } = s.phase {
+            // count. The time the channel is busy during them does, and so does any time
+            // we do not know about: only the time between two polls that both found the
+            // channel clear is left out.
+            if let (true, Phase::Respond { at, initiated: true, .. }) = (was_clear, s.phase) {
                 *held += (now.min(at) - polled_at.max(s.slots_from)).max(0.0);
             }
         }
