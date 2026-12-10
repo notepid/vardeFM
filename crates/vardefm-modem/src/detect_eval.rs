@@ -345,9 +345,9 @@ fn trial(link: &Link, cnr: f32, level: u8, ncw: usize, truth: usize, t: u32) -> 
 /// [`best_timing`]. The noiseless SNR has a broad top that rises slowly towards its
 /// late edge and then falls off fast, so a narrow margin picks the late end of the
 /// top, a few samples before the cliff: in narrow mode 0.5 dB put the true position
-/// 16-32 samples before where noisy bursts stop decoding. 3 dB spans the top, and its
-/// middle lies near the middle of the timings that decode near the knee
-/// (`true_position_has_room_both_sides`).
+/// 16-32 samples before where noisy bursts stop decoding. 3 dB spans the top: near the
+/// knee its middle, and a quarter cyclic prefix either side, decode about as many bursts
+/// as the best timing, on the links `true_position_has_room_both_sides` tests.
 const BEST_TIMING_MARGIN_DB: f32 = 3.0;
 
 /// Noiseless copies, each with its own payload, that [`best_timing`] averages over.
@@ -372,8 +372,8 @@ fn header_error(m: &Modem, rx: &[f32], b: usize, known: &[Vec<Complex32>]) -> Op
 /// `Err` if none demodulates, or if the run reaches the first or last timing searched:
 /// `nominal` leaves out the channel's group delay, so a link that delays or tilts the
 /// burst enough moves the run past the edge, and the middle of what is left of it would
-/// be early or late without a sign of it (in wide mode, de-emphasis alone with a TX tilt
-/// of +6 dB/octave). A search two cyclic prefixes wide either side was tried and is no
+/// be early or late without a sign of it (in wide mode, either emphasis mismatch with a
+/// TX tilt of +6 dB/octave). A search two cyclic prefixes wide either side was tried and is no
 /// way out: on a link that clips (wide mode, pre-emphasis alone) the noiseless header
 /// came out cleanest more than half a cyclic prefix later than where Schmidl-Cox and
 /// this search put the burst, and the genie decoded fewer noisy bursts from there than
@@ -427,8 +427,8 @@ fn best_timing(m: &Modem, rxs: &[Vec<f32>], nominal: usize, h: &Header) -> Resul
 /// search ([`best_timing`]), or the genie, decoding from that timing, does
 /// not decode every noiseless copy (header and every codeword). Without noise a link
 /// that loses a burst there loses it whatever the detector, so its rows would say
-/// nothing about detection. Strong TX tilts do that (from about ±18 dB/octave), and
-/// in wide mode pre-emphasis without de-emphasis plus +6 dB/octave clips the burst.
+/// nothing about detection. Strong TX tilts do that: -18 dB/octave in wide mode, +24 in
+/// narrow mode (narrow mode at ±18 and wide mode at +18 are still measured).
 fn link_position(link: &Link, level: u8, ncw: usize) -> Result<(usize, Vec<Option<usize>>), String> {
     let clean = FmChannelConfig { cnr_db: None, ..link.chan.clone() };
     let (truth, rx) = noiseless_position(&link.tx, &link.rx, &clean, level, ncw)?;
@@ -588,9 +588,9 @@ pub(crate) fn env_flag(name: &str) -> bool {
     }
 }
 
-/// The noise case the streaming receiver's CPU load is measured on: a weak carrier
-/// keeps the detectors searching without a burst to find.
-const LOAD_CASE: &str = "weak carrier, 5 dB CNR";
+/// The noise case, an index into [`NOISE_CASES`], the streaming receiver's CPU load is
+/// measured on: a weak carrier keeps the detectors searching without a burst to find.
+const LOAD_CASE: usize = 1;
 /// The kinds of audio without a burst in the false-detection pass, for [`noise_case`].
 const NOISE_CASES: [&str; 5] =
     ["carrier at -10 dB CNR", "weak carrier, 5 dB CNR", "white noise", "keyed tones", "data without preambles"];
@@ -967,12 +967,12 @@ fn detector_eval() {
                 line += &format!(" | {d} {:7.2} / {:5.2}", n as f32 * per_min, h as f32 * per_min);
             }
             println!("{line}");
-            if *case == LOAD_CASE {
+            if c == LOAD_CASE {
                 load_audio = Some(audio);
             }
         }
-        let load_audio = load_audio.unwrap_or_else(|| panic!("LOAD_CASE {LOAD_CASE:?} is not a noise case"));
-        let mut line = format!("{mode}: streaming receiver CPU on '{LOAD_CASE}', 10 ms chunks:");
+        let load_audio = load_audio.expect("LOAD_CASE indexes NOISE_CASES");
+        let mut line = format!("{mode}: streaming receiver CPU on '{}', 10 ms chunks:", NOISE_CASES[LOAD_CASE]);
         for d in Detector::ALL {
             line += &format!(" {d} {:.2} %", 100.0 * receiver_load(mode, d, &load_audio));
         }
@@ -1086,14 +1086,17 @@ fn harness_sees_strong_bursts_and_no_false_headers() {
     }
 }
 
-/// A link the genie cannot decode without noise is refused, not measured: here a TX
-/// tilt of -18 dB/octave in wide mode, and +24 in narrow mode, for whichever reason
+/// A link the genie cannot decode without noise is refused for that reason, not
+/// measured: here a TX tilt of -18 dB/octave in wide mode, and +24 in narrow mode
 /// (`mismatched_links_still_carry_strong_bursts` shows the links that are measured).
 #[test]
 fn link_position_refuses_a_link_the_genie_cannot_decode() {
     for (mode, tilt) in [("wide", -18.0), ("narrow", 24.0)] {
         let r = link_position(&Link::new(mode, "matched", tilt), 1, 1);
-        assert!(r.is_err(), "{mode} tilt {tilt}: measured a link nothing decodes: {r:?}");
+        assert!(
+            r.as_ref().is_err_and(|e| e.contains("the genie decodes")),
+            "{mode} tilt {tilt}: not refused as a link the genie cannot decode: {r:?}"
+        );
     }
 }
 
