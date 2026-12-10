@@ -140,20 +140,25 @@ CM108-based USB interface, AIOC, Digirig or SignaLink. Then:
    | Raspberry Pi header pin (radio HATs, DIY transistor PTT) | `gpio:<pin>` with the BCM number, e.g. `gpio:17` (header pin 11); `-gpio:17` inverts |
    | VOX (SignaLink and similar) | `none` |
 
-3. **Set the transmit level.** Send a 1 kHz tone on a quiet frequency, or into a dummy load:
+3. **Set the transmit level.** The target is about 2.5 kHz deviation on the mic
+   input (narrow) or 3 kHz on the radio's data port (wide). With an SDR, set it
+   exactly with a carrier null, see
+   [Calibrating with a carrier null](#calibrating-with-a-carrier-null) below.
+   Otherwise send a tone on a quiet frequency, or into a dummy load:
    ```sh
    vardefm tone --audio-out "USB" --ptt cm108 --seconds 10
    ```
    Adjust the sound card's playback volume (Windows sound settings, `alsamixer` on
-   Linux, Audio MIDI Setup on macOS) until the radio deviates about 2.5 kHz. Too much audio is worse than too
-   little. Without a deviation meter, start low and raise it until another radio
-   running `vardefm monitor` sees a clean, steady signal.
+   Linux, Audio MIDI Setup on macOS) until a deviation meter shows the target.
+   Too much audio is worse than too little. Without a deviation meter or SDR,
+   start low and raise it until another radio running `vardefm monitor` sees a
+   clean, steady signal.
 
    Then check it with real modem audio. A connect request is the loudest
    transmission VardeFM makes: slow, robust transmissions go out louder than fast
    ones. Start the modem (section 4) and connect from your program to a callsign
    that will not answer; VardeFM sends the request 5 times. The peaks should
-   reach about 2.5 kHz and not more. If your radio has a mic compressor or AGC,
+   reach the target deviation and not more. If your radio has a mic compressor or AGC,
    set the level on the connect request rather than on the tone.
 
 4. **Set the receive level.** While another station transmits:
@@ -163,6 +168,39 @@ CM108-based USB interface, AIOC, Digirig or SignaLink. Then:
    Adjust the recording level so peaks stay around −6 dB and never reach 0 dB. The
    monitor also decodes VardeFM bursts it hears and shows their signal-to-noise
    ratio (SNR). Set the radio's squelch low or open. VardeFM finds its own signals.
+
+### Calibrating with a carrier null
+
+An FM carrier disappears when the deviation is 2.4048 × the tone frequency (the
+first zero of the Bessel function J₀). An SDR such as an RTL-SDR shows the
+carrier drop out in its waterfall or spectrum view, so the tone frequency sets
+an exact deviation:
+
+| Tone | Deviation at the first null |
+|---|---|
+| 1000 Hz (the `tone` default) | 2405 Hz |
+| 1040 Hz | 2501 Hz |
+| 1247.5 Hz | 3000 Hz |
+| 1500 Hz | 3607 Hz |
+
+**Wide, data port.**
+```sh
+vardefm tone --audio-out "USB" --ptt cm108 --freq 1247.5 --seconds 60
+```
+Leave `--level` at 1.0 (full scale, the modem's peak level). Start with the
+gain low and raise the sound card or data-port gain until the carrier disappears
+for the first time. That is 3 kHz deviation at the modem's peak level.
+
+**Narrow, mic input.** `--freq 1040` gives a null at about 2.5 kHz. Treat it as
+approximate:
+- Pre-emphasis makes the deviation depend on the tone frequency, so the null is
+  right only at that one tone.
+- The radio's deviation limiter, at about 2.5 kHz, can clip the tone, so the
+  null blurs or never shows up.
+
+Take the **first** null. Raising the gain further passes through more nulls
+(β ≈ 5.52, 8.65, ..., i.e. 2.3 and 3.6 times the deviation you want).
+Afterwards check the level on a connect request as in step 3.
 
 ## 4. Run the modem
 
