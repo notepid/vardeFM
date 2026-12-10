@@ -59,14 +59,16 @@ your user needs to be in group `gpio` (the default user already is):
    ```
 
 3. **Set the transmit level.** The target is about 2.5 kHz deviation (narrow,
-   mic input) or 3 kHz (wide, data port). With an SDR, set it exactly with a
-   carrier null, see
+   mic input) or 3 kHz (wide, data port). With an SDR, set it with a carrier
+   null (exact on the data port, approximate on the mic input), see
    [Calibrating with a carrier null](#calibrating-with-a-carrier-null) below.
    Otherwise send a full-scale tone into a dummy load or a quiet frequency and
    adjust the sound card's output level (Windows sound settings / `alsamixer`),
-   the radio's data/mic gain or `--tx-gain` until a deviation meter shows the
-   target. Without a deviation meter or SDR, start low and raise it until a
-   second radio's `monitor` shows a clean, steady level.
+   or the radio's data/mic gain until a deviation meter shows the target.
+   (`tone` ignores the modem's `--tx-gain`, which multiplies the modem's output
+   on top of this level: leave it at 1 when you calibrate with `tone`.)
+   Without a deviation meter or SDR, start low and raise it until a second
+   radio's `monitor` shows a clean, steady level.
    ```powershell
    .\vardefm tone --audio-out "USB Audio" --ptt cm108 --seconds 10
    ```
@@ -116,7 +118,8 @@ your user needs to be in group `gpio` (the default user already is):
 An FM carrier disappears when the deviation is 2.4048 × the tone frequency (the
 first zero of the Bessel function J₀). An SDR such as an RTL-SDR shows the
 carrier drop out in its waterfall or spectrum view, so the tone frequency sets
-an exact deviation:
+an exact deviation. The sidebands are only 1–1.5 kHz from the carrier, so zoom
+the SDR in until its bins are well under 100 Hz wide:
 
 | Tone | Deviation at the first null |
 |---|---|
@@ -142,7 +145,9 @@ approximate:
 
 Take the **first** null. Raising the gain further passes through more nulls
 (β ≈ 5.52, 8.65, ..., i.e. 2.3 and 3.6 times the deviation you want).
-Afterwards check the level on a connect request as in step 3.
+Run the modem with `--tx-gain 1` (the default), since `--tx-gain` multiplies
+the level you just set. Afterwards check the level on a connect request as in
+step 3.
 
 ## 3. Timing options
 

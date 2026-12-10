@@ -142,7 +142,8 @@ CM108-based USB interface, AIOC, Digirig or SignaLink. Then:
 
 3. **Set the transmit level.** The target is about 2.5 kHz deviation on the mic
    input (narrow) or 3 kHz on the radio's data port (wide). With an SDR, set it
-   exactly with a carrier null, see
+   with a carrier null (exact on the data port, approximate on the mic input),
+   see
    [Calibrating with a carrier null](#calibrating-with-a-carrier-null) below.
    Otherwise send a tone on a quiet frequency, or into a dummy load:
    ```sh
@@ -174,7 +175,8 @@ CM108-based USB interface, AIOC, Digirig or SignaLink. Then:
 An FM carrier disappears when the deviation is 2.4048 × the tone frequency (the
 first zero of the Bessel function J₀). An SDR such as an RTL-SDR shows the
 carrier drop out in its waterfall or spectrum view, so the tone frequency sets
-an exact deviation:
+an exact deviation. The sidebands are only 1–1.5 kHz from the carrier, so zoom
+the SDR in until its bins are well under 100 Hz wide:
 
 | Tone | Deviation at the first null |
 |---|---|
@@ -200,7 +202,9 @@ approximate:
 
 Take the **first** null. Raising the gain further passes through more nulls
 (β ≈ 5.52, 8.65, ..., i.e. 2.3 and 3.6 times the deviation you want).
-Afterwards check the level on a connect request as in step 3.
+Run the modem with `--tx-gain 1` (the default), since `--tx-gain` multiplies
+the level you just set. Afterwards check the level on a connect request as in
+step 3.
 
 ## 4. Run the modem
 
