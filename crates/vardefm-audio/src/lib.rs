@@ -41,14 +41,30 @@ fn err(e: impl std::fmt::Display) -> io::Error {
     io::Error::other(e.to_string())
 }
 
-/// Names of input and output devices.
-pub fn list_devices() -> io::Result<(Vec<String>, Vec<String>)> {
+/// A sound card as `vardefm devices` shows it.
+pub struct DeviceInfo {
+    /// Display name. Several devices can share one (e.g. ALSA's hw, plughw,
+    /// dmix... of one card).
+    pub name: String,
+    /// The audio system's own id (ALSA PCM name, WASAPI endpoint id, CoreAudio
+    /// UID), unique on this machine; empty if the system gives none.
+    pub id: String,
+}
+
+/// The audio system's id of a device, without cpal's "host:" prefix.
+fn device_id(d: &cpal::Device) -> Option<String> {
+    d.id().ok().map(|id| id.id().to_string())
+}
+
+/// Input and output devices.
+pub fn list_devices() -> io::Result<(Vec<DeviceInfo>, Vec<DeviceInfo>)> {
     let host = cpal::default_host();
-    let names = |it: Result<Box<dyn Iterator<Item = cpal::Device>>, _>| -> Vec<String> {
-        it.map(|d| d.map(|d| d.to_string()).collect()).unwrap_or_default()
+    let info = |it: Result<Box<dyn Iterator<Item = cpal::Device>>, _>| -> Vec<DeviceInfo> {
+        it.map(|d| d.map(|d| DeviceInfo { name: d.to_string(), id: device_id(&d).unwrap_or_default() }).collect())
+            .unwrap_or_default()
     };
-    let ins = names(host.input_devices().map(|d| Box::new(d) as Box<dyn Iterator<Item = _>>));
-    let outs = names(host.output_devices().map(|d| Box::new(d) as Box<dyn Iterator<Item = _>>));
+    let ins = info(host.input_devices().map(|d| Box::new(d) as Box<dyn Iterator<Item = _>>));
+    let outs = info(host.output_devices().map(|d| Box::new(d) as Box<dyn Iterator<Item = _>>));
     Ok((ins, outs))
 }
 
@@ -63,6 +79,10 @@ fn pick(
         Some(want) => {
             let want_l = want.to_lowercase();
             let all: Vec<cpal::Device> = devices.collect();
+            // An id names exactly one device; compared as given (ALSA names are case-sensitive).
+            if let Some(d) = all.iter().find(|d| device_id(d).as_deref() == Some(want)) {
+                return Ok(d.clone());
+            }
             if let Some(d) = all.iter().find(|d| d.to_string().to_lowercase() == want_l) {
                 return Ok(d.clone());
             }
@@ -72,8 +92,15 @@ fn pick(
                 1 => Ok(matches[0].clone()),
                 0 => Err(err(format!("no {what} device matches '{want}' (see `vardefm devices`)"))),
                 _ => Err(err(format!(
-                    "'{want}' matches several {what} devices: {}",
-                    matches.iter().map(|d| d.to_string()).collect::<Vec<_>>().join(", ")
+                    "'{want}' matches several {what} devices; give more of the name, or the id in [ ]: {}",
+                    matches
+                        .iter()
+                        .map(|d| match device_id(d) {
+                            Some(id) => format!("{d} [{id}]"),
+                            None => d.to_string(),
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", ")
                 ))),
             }
         }
