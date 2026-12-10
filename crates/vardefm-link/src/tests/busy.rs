@@ -151,6 +151,42 @@ fn short_quiet_gaps_do_not_keep_a_jammed_session_open() {
 }
 
 #[test]
+fn quiet_gaps_too_short_for_the_retry_slots_do_not_stretch_the_busy_timeout() {
+    // A direct session's retry gave way to a carrier that drops out for half a second
+    // every 6 s. Each gap sends the retry into its slots again, which are longer than
+    // the gap. The slots are the link's own choice and do not count towards the busy
+    // timeout, but only while the channel is clear: each gap may put the drop off by
+    // its own length at most, not by the slots it started.
+    for seed in 90..96 {
+        let mut net = Net::new(seed, 0.0, 0.0);
+        let b = net.b();
+        net.connect(A, "LA1AAA", "LA2BBB-1", &[]);
+        net.run_until(60.0, |n| n.both_connected());
+        net.nodes[b].dead = true;
+        net.write(A, &data(500, seed));
+        net.expect(10.0, keyed(A, Kind::Data));
+        // The retry comes due on a clear channel, and the carrier is up before it goes out.
+        let due = |n: &Net| match &n.nodes[A].node.link.state {
+            State::Connected(s) => matches!(s.phase, Phase::Respond { initiated: true, .. }),
+            _ => false,
+        };
+        net.run_until(10.0, due);
+        let (t0, every, gap) = (net.now, 6.0, 0.5);
+        let limit = net.nodes[A].node.link.busy_timeout_s(0);
+        let gaps = (limit / every).ceil() + 2.0;
+        for k in 0..gaps as usize + 2 {
+            let start = t0 + every * k as f64;
+            // Heard 0.1 s after it starts: the first one at once.
+            net.carrier(b, start - 0.1, start + every - gap);
+        }
+        let Event::Host { t, .. } = net.expect(limit + 60.0, host(A, LinkEvent::Disconnected)) else { unreachable!() };
+        assert_eq!(net.sent.iter().filter(|s| s.0 == A && s.3 == Kind::Data).count(), 1, "seed {seed}");
+        let took = t - t0;
+        assert!(took > limit && took < limit + gaps * gap + 1.0, "seed {seed}: took {took:.1} s, limit {limit:.1} s");
+    }
+}
+
+#[test]
 fn a_long_keepalive_does_not_delay_the_drop_when_something_is_held_back() {
     // The keepalive matters only to an idle session. With data or a Disc held back, the
     // busy timeout alone decides.

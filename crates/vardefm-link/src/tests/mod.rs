@@ -152,6 +152,15 @@ fn keyed(from: usize, kind: Kind) -> impl Fn(&Event) -> bool {
     move |e| matches!(e, Event::Keyed { from: f, header, .. } if *f == from && header.kind == kind)
 }
 
+/// A station keyed up a burst of `kind` that it started itself: not an answer, and not
+/// a repeat.
+fn started(from: usize, kind: Kind) -> impl Fn(&Event) -> bool {
+    move |e| {
+        matches!(e, Event::Keyed { from: f, header, initiated: true, repeat: false, .. }
+            if *f == from && header.kind == kind)
+    }
+}
+
 /// A burst of `kind` was handed to station `to`.
 fn heard(to: usize, kind: Kind) -> impl Fn(&Event) -> bool {
     move |e| matches!(e, Event::Heard { to: t, header, .. } if *t == to && header.kind == kind)
@@ -216,7 +225,8 @@ impl Net {
         Self::of(nodes, hears, modem, seed, burst_loss, cw_loss)
     }
 
-    /// Stations with the call signs `calls`, all listening, that all hear each other.
+    /// Stations A, B, C... with the call signs `calls`, all listening, that all hear
+    /// each other.
     fn open(seed: u32, burst_loss: f64, calls: &[&str]) -> Self {
         let modem = Arc::new(Modem::new(OfdmParams::narrow(), 0.1));
         let nodes: Vec<Peer> = calls
@@ -226,7 +236,8 @@ impl Net {
                 let mut node = Node::new(Link::new(modem.clone(), LinkConfig::default(), seed + i as u32));
                 node.link.set_mycalls(vec![call.to_string()]);
                 node.link.set_listen(true);
-                Peer { name: call.to_string(), node, tx: None, host_rx: Vec::new(), events: Vec::new(), dead: false }
+                let name = char::from(b'A' + i as u8).to_string();
+                Peer { name, node, tx: None, host_rx: Vec::new(), events: Vec::new(), dead: false }
             })
             .collect();
         let hears = (0..calls.len()).map(|to| (0..calls.len()).map(|from| to != from).collect()).collect();

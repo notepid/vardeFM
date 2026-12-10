@@ -26,6 +26,7 @@ impl Link {
 
     /// Called regularly while not transmitting. Returns a burst to transmit now.
     pub(crate) fn poll(&mut self, now: f64, busy: bool) -> Option<Burst> {
+        let polled_at = std::mem::replace(&mut self.polled_at, now);
         // A new session, or a Disc too late to send, drops the parting Disc.
         if !self.is_idle() || self.parting.as_ref().is_some_and(|&(until, _)| now > until) {
             self.parting = None;
@@ -50,6 +51,13 @@ impl Link {
             self.held_since = None;
         } else if busy {
             self.held_since.get_or_insert(now);
+        } else if let (Some(held), State::Connected(s)) = (&mut self.held_since, &self.state) {
+            // The retry slots of a direct session are our own choice, not the channel
+            // holding us back: the time we spend in them on a clear channel does not
+            // count. The time the channel is busy during them does.
+            if let Phase::Respond { at, initiated: true, .. } = s.phase {
+                *held += (now.min(at) - polled_at.max(s.slots_from)).max(0.0);
+            }
         }
         // A busy channel holds back everything we would start ourselves: a connect
         // request, retries, data, keepalives, a pending Disc. If it has held something
@@ -151,6 +159,7 @@ impl Link {
                             // differ by less than a burst.
                             let hops = s.route.hops();
                             let mut at = now + backoff * Self::retry_spread(hops);
+                            s.slots_from = f64::INFINITY;
                             // On a direct session the two ends can start within the time
                             // it takes to hear each other, where giving way does not help:
                             // see `direct_retry_wait`. Not for a ConnectAck, which the
@@ -158,10 +167,8 @@ impl Link {
                             // for a Disc, whose few tries an abort's deadline counts on.
                             if hops == 0 && kind == Kind::Data {
                                 let (caller, retry, draw) = (s.route.caller, s.retries, self.rng.next_u32());
-                                let slots = Self::direct_retry_wait(slot_s, caller, retry, draw);
-                                at += slots;
-                                // Our own choice, not the channel holding us back.
-                                self.held_since = self.held_since.map(|t| t + slots);
+                                s.slots_from = at;
+                                at += Self::direct_retry_wait(slot_s, caller, retry, draw);
                             }
                             s.phase = Phase::Respond { at, kind, initiated: true };
                         } else {
@@ -182,6 +189,7 @@ impl Link {
                         } else if s.has_data() || s.keepalive_due(now, keepalive) {
                             // Start a burst on a quiet channel, after a short random wait.
                             let mut at = now + 0.05 + backoff * 0.5;
+                            s.slots_from = f64::INFINITY;
                             // A retry that gave way to a busy channel, with nothing from the
                             // peer since: the channel was another station's, or the peer's
                             // burst was lost. Every station that gave way sees the channel
@@ -190,11 +198,10 @@ impl Link {
                             // for the next retry. Not while the caller may still be waiting
                             // for our ConnectAck: the sooner this burst fails, the sooner
                             // the ConnectAck goes again.
-                            if s.route.hops() == 0 && s.retries > 0 && now >= s.ack_until {
+                            if s.route.hops() == 0 && s.gave_way && now >= s.ack_until {
                                 let (caller, retry, draw) = (s.route.caller, s.retries + 1, self.rng.next_u32());
-                                let slots = slot_s + Self::direct_retry_wait(slot_s, caller, retry, draw);
-                                at += slots;
-                                self.held_since = self.held_since.map(|t| t + slots);
+                                s.slots_from = at;
+                                at += slot_s + Self::direct_retry_wait(slot_s, caller, retry, draw);
                             }
                             s.phase = Phase::Respond { at, kind: Kind::Data, initiated: true };
                         }
@@ -213,6 +220,7 @@ impl Link {
                 }
                 if busy && initiated {
                     // Someone else started talking; go back to listening.
+                    s.gave_way = kind == Kind::Data && s.retries > 0;
                     s.phase = Phase::Idle;
                     return None;
                 }
@@ -226,6 +234,7 @@ impl Link {
                     s.disc_tries += 1;
                 }
                 s.answered = true;
+                s.gave_way = false;
                 s.phase = Phase::Sending { kind, retry: needs_reply, initiated };
                 self.stats.bursts_sent += 1;
                 self.stats.payload_bytes_sent += info.bytes as u64;

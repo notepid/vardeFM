@@ -25,6 +25,45 @@ fn trial(seed: u32, key_up_s: f64, burst_loss: f64, senders: &[usize], third: bo
     trial_with(seed, key_up_s, burst_loss, senders, third, [2000; 4], 0.25)
 }
 
+/// A (the caller) and B in a direct session, and with `third` C (the caller) and D in
+/// another on the same channel, all quiet, past the time a called station still
+/// resends its ConnectAck.
+fn quiet_sessions(seed: u32, third: bool) -> Net {
+    let mut net = Net::open(seed, 0.0, &CALLS[..if third { 4 } else { 2 }]);
+    for (a, b) in [(0, 1), (2, 3)].into_iter().take(if third { 2 } else { 1 }) {
+        net.connect(a, CALLS[a], CALLS[b], &[]);
+        net.run_until(120.0, |n| n.nodes[a].node.link.is_connected() && n.nodes[b].node.link.is_connected());
+    }
+    let quiet = net.now + net.nodes[0].node.link.connect_window_s(0).max(20.0);
+    net.run_until(600.0, |n| n.now >= quiet && n.air_clear() && !n.busy(0));
+    net
+}
+
+/// When the burst station `at` is about to start itself is due, if it has one.
+fn due(net: &Net, at: usize) -> Option<f64> {
+    match &net.nodes[at].node.link.state {
+        State::Connected(s) => match s.phase {
+            Phase::Respond { at, initiated: true, .. } => Some(at),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// A and B in a quiet direct session; A is then switched off, B (the called station)
+/// sends data that nobody answers, and its first retry is about to go out. Returns
+/// when that retry is due.
+fn first_retry_due(seed: u32) -> (Net, f64) {
+    let mut net = quiet_sessions(seed, false);
+    net.nodes[0].dead = true;
+    net.write(1, &data(200, seed));
+    net.expect(5.0, started(1, Kind::Data));
+    net.expect(5.0, |e| matches!(e, Event::Unkeyed { from: 1, .. }));
+    net.run_until(5.0, |n| due(n, 1).is_some());
+    let at = due(&net, 1).unwrap();
+    (net, at)
+}
+
 /// As `trial`, with `bytes[s]` for station `s` to send, and the channel heard busy
 /// for `tail_s` after a burst ends.
 fn trial_with(
@@ -36,18 +75,7 @@ fn trial_with(
     bytes: [usize; 4],
     tail_s: f64,
 ) -> Outcome {
-    let mut net = Net::open(seed, 0.0, &CALLS[..if third { 4 } else { 2 }]);
-    let mut pairs = vec![(0, 1)];
-    if third {
-        pairs.push((2, 3));
-    }
-    for &(a, b) in &pairs {
-        net.nodes[a].node.link.connect(net.now, CALLS[a], CALLS[b], &[]).unwrap();
-        net.run_until(120.0, |n| n.nodes[a].node.link.is_connected() && n.nodes[b].node.link.is_connected());
-    }
-    // Past the time a called station still resends its ConnectAck.
-    let quiet = net.now + net.nodes[0].node.link.connect_window_s(0).max(20.0);
-    net.run_until(600.0, |n| n.now >= quiet && n.nodes.iter().all(|x| x.tx.is_none()) && !n.busy(0));
+    let mut net = quiet_sessions(seed, third);
     net.key_up_s = key_up_s;
     net.tail_s = tail_s;
     net.burst_loss = burst_loss;
@@ -60,11 +88,11 @@ fn trial_with(
     let mut want = Vec::new();
     for &s in senders.iter().chain(third.then_some(&2)) {
         let d = data(bytes[s], seed + s as u32);
-        net.nodes[s].node.link.send_data(&d);
+        net.write(s, &d);
         want.push((s ^ 1, d));
-        for n in &mut net.nodes {
-            n.host_rx.clear();
-        }
+    }
+    for n in &mut net.nodes {
+        n.host_rx.clear();
     }
     let before: u64 = net.nodes.iter().map(|n| n.node.link.stats.retries).sum();
     let from = net.now;
@@ -75,6 +103,19 @@ fn trial_with(
     Outcome { dropped: lost(&net), first, done: net.now - from, retries }
 }
 
+/// One trial for each of `seeds` seeds, in seed order, run on every core.
+fn trials(seeds: u32, trial: impl Fn(u32) -> Outcome + Sync) -> Vec<Outcome> {
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get() as u32);
+    let trial = &trial;
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..threads)
+            .map(|k| scope.spawn(move || (k..seeds).step_by(threads as usize).map(trial).collect::<Vec<_>>()))
+            .collect();
+        let mut parts: Vec<_> = workers.into_iter().map(|w| w.join().unwrap().into_iter()).collect();
+        (0..seeds).map(|seed| parts[(seed % threads) as usize].next().unwrap()).collect()
+    })
+}
+
 /// The figures in docs/PROTOCOL.md 3.2 and the changelog:
 /// `cargo test --release -p vardefm-link numbers -- --ignored --nocapture`.
 #[test]
@@ -82,7 +123,7 @@ fn trial_with(
 fn numbers() {
     let seeds: u32 = std::env::var("SEEDS").map_or(200, |s| s.parse().unwrap());
     let row = |name: &str, key_up_s: f64, loss: f64, senders: &[usize], third: bool| {
-        let all: Vec<Outcome> = (0..seeds).map(|seed| trial(seed, key_up_s, loss, senders, third)).collect();
+        let all = trials(seeds, |seed| trial(seed, key_up_s, loss, senders, third));
         let kept: Vec<&Outcome> = all.iter().filter(|o| !o.dropped).collect();
         let mean = |f: fn(&Outcome) -> f64| kept.iter().map(|o| f(o)).sum::<f64>() / kept.len().max(1) as f64;
         let worst = |f: fn(&Outcome) -> f64| kept.iter().map(|o| f(o)).fold(0.0, f64::max);
@@ -104,8 +145,7 @@ fn numbers() {
         [("caller 2 kB, called 50 B", [2000, 50, 0, 0]), ("caller 50 B, called 2 kB", [50, 2000, 0, 0])]
     {
         for tail_s in [0.25, 0.05] {
-            let all: Vec<Outcome> =
-                (0..seeds).map(|seed| trial_with(seed, 0.6, 0.0, &[0, 1], false, bytes, tail_s)).collect();
+            let all = trials(seeds, |seed| trial_with(seed, 0.6, 0.0, &[0, 1], false, bytes, tail_s));
             println!(
                 "{name}, tail {tail_s}: dropped {}, retries {:.2}, worst {:.1} s",
                 all.iter().filter(|o| o.dropped).count(),
@@ -127,14 +167,76 @@ fn numbers() {
 fn direct_ends_starting_together_recover_at_the_first_retry() {
     // Both ends start a burst within the time it takes to hear each other, so both
     // bursts are lost. The caller retries first, the called station hears that and
-    // answers it: one retry counted at each end, and the data through in the time of
-    // the lost bursts, the wait and one exchange. With equal waits at both ends, 141
+    // answers it instead of sending its own retry. With equal waits at both ends, 141
     // of 200 seeds lost the session here.
+    for seed in 0..40 {
+        let mut net = quiet_sessions(seed, false);
+        net.write(0, &data(2000, seed));
+        net.write(1, &data(2000, seed + 1));
+        let collided =
+            |e: &Event| matches!(e, Event::Lost { header, why: Lost::Collision, .. } if header.kind == Kind::Data);
+        net.expect(5.0, collided);
+        net.expect(1.0, collided);
+        // The first burst either end starts after that is the caller's first retry.
+        let Event::Keyed { from, info, .. } =
+            net.expect(10.0, |e| started(0, Kind::Data)(e) || started(1, Kind::Data)(e))
+        else {
+            unreachable!()
+        };
+        assert_eq!((from, info.unwrap().retry), (0, 1), "seed {seed}");
+        // The called station hears it, and what it sends next is its answer.
+        net.expect(10.0, heard(1, Kind::Data));
+        let Event::Keyed { initiated, .. } = net.expect(1.0, keyed(1, Kind::Data)) else { unreachable!() };
+        assert!(!initiated, "seed {seed}: the called station sent its own retry");
+    }
+    // One retry counted at each end, and the data through in the time of the lost
+    // bursts, the wait and one exchange.
     for seed in 0..40 {
         let o = trial(seed, 0.6, 0.0, &[0, 1], false);
         assert!(!o.dropped, "seed {seed}: session lost");
         assert!(o.retries <= 2, "seed {seed}: {} retries", o.retries);
         assert!(o.done < 11.0, "seed {seed}: took {:.1} s", o.done);
+    }
+}
+
+#[test]
+fn a_retry_that_gave_way_waits_a_slot_and_its_retry_slots_after_the_channel_clears() {
+    // The called station's first retry is due under a carrier, so it gives way. Once
+    // the channel is clear it waits one slot for an answer to whatever just ended,
+    // then as for its second retry: its 3 slots and 0 or 1 more.
+    let (mut late, mut early) = (0, 0);
+    for seed in 0..12 {
+        let (mut net, at) = first_retry_due(seed);
+        let end = at + 1.0;
+        net.carrier(0, net.now - 0.1, end);
+        let Event::Keyed { t, busy, info, .. } = net.expect(20.0, started(1, Kind::Data)) else { unreachable!() };
+        assert!(!busy && info.unwrap().retry == 1, "seed {seed}");
+        let slot = net.nodes[1].node.link.retry_slot_s();
+        let clear = end + net.tail_s;
+        let random = (t - clear - 0.05 - (1.0 + CALLED_RETRY_SLOTS) * slot) / slot;
+        assert!(random > -2.0 * DT && random < 1.0 + (0.2 + 2.0 * DT) / slot, "seed {seed}: {random:.2} slots over");
+        if random > 0.5 {
+            late += 1;
+        } else {
+            early += 1;
+        }
+    }
+    assert!(late > 0 && early > 0, "random slots drawn: {early} times none, {late} times one");
+}
+
+#[test]
+fn abort_does_not_wait_out_the_retry_slots() {
+    // The called station's retry is waiting out its slots when its host aborts. The
+    // Disc has no slots: it goes after the plain back-off at the latest.
+    for seed in 0..6 {
+        let (mut net, at) = first_retry_due(seed);
+        assert!(at > net.now + 1.0, "seed {seed}: the retry is due in {:.2} s", at - net.now);
+        let now = net.now;
+        net.abort(1);
+        net.expect_next(1.0, aborted(1));
+        net.expect_next(1.0, host(1, LinkEvent::Disconnected));
+        let Event::Keyed { t, .. } = net.expect(5.0, keyed(1, Kind::Disc)) else { unreachable!() };
+        assert!(t - now < 0.4 + 2.0 * DT, "seed {seed}: Disc after {:.2} s", t - now);
     }
 }
 
@@ -197,22 +299,45 @@ fn a_resent_connect_ack_waits_no_slots() {
     // The caller never hears the ConnectAck and keeps asking with its own timer, so
     // the called station's ConnectAck must not hang back: resent 1.2 s after the last
     // one ended, plus the random back-off, as before.
-    let mut net = Net::new(5, 0.0, 0.0);
-    let b = net.b();
-    net.nodes[A].node.link.connect(0.0, "LA1AAA", "LA2BBB-1", &[]).unwrap();
-    net.run_until(60.0, |n| n.nodes[n.b()].node.link.is_connected());
-    net.nodes[A].dead = true;
-    net.nodes[b].node.link.send_data(b"banner");
-    let window = net.nodes[b].node.link.connect_window_s(0);
-    net.run_until(window + 60.0, |n| n.nodes[n.b()].node.link.is_idle());
-    // Each unanswered Data burst is followed by the ConnectAck again.
-    let sent: Vec<_> = net.sent.iter().filter(|s| s.0 == b).collect();
-    let resent: Vec<f64> = sent.windows(2).filter(|w| w[1].3 == Kind::ConnectAck).map(|w| w[1].1 - w[0].2).collect();
-    assert!(resent.len() >= 4, "{resent:.2?}");
-    for gap in &resent {
-        assert!(
-            *gap > 1.2 - 5.0 * DT && *gap < 1.2 + 0.4 + 5.0 * DT,
-            "ConnectAck resent after {gap:.2} s: {resent:.2?}"
-        );
+    // The Data burst that follows a ConnectAck is no retry that gave way, so it waits
+    // no slots either, also when the ConnectAck was the last one: with more retries
+    // than usual, the called station is still trying when its ConnectAck window ends.
+    for seed in 0..8 {
+        let cfg = LinkConfig { max_retries: 20, ..LinkConfig::default() };
+        let mut net = Net::chain(seed, 0.0, &[], cfg);
+        let b = net.b();
+        net.connect(A, "LA1AAA", "LA2BBB-1", &[]);
+        net.run_until(60.0, |n| n.nodes[n.b()].node.link.is_connected());
+        net.nodes[A].dead = true;
+        net.write(b, b"banner");
+        let window = net.nodes[b].node.link.connect_window_s(0);
+        net.run_until(window + 400.0, |n| n.nodes[n.b()].node.link.is_idle());
+        // B's bursts: (kind, key-up, time since its last burst ended).
+        let (mut bursts, mut unkeyed) = (Vec::new(), 0.0);
+        for e in &net.log {
+            match e {
+                Event::Unkeyed { t, from } if *from == b => unkeyed = *t,
+                Event::Keyed { t, from, header, .. } if *from == b => bursts.push((header.kind, *t, *t - unkeyed)),
+                _ => {}
+            }
+        }
+        // Each unanswered Data burst is followed by the ConnectAck again.
+        let resent: Vec<f64> = bursts[1..].iter().filter(|x| x.0 == Kind::ConnectAck).map(|x| x.2).collect();
+        assert!(resent.len() >= 4, "seed {seed}: {resent:.2?}");
+        assert_eq!(bursts.last().unwrap().0, Kind::Data, "seed {seed}: still resending the ConnectAck at the end");
+        for gap in &resent {
+            assert!(
+                *gap > 1.2 - 5.0 * DT && *gap < 1.2 + 0.4 + 5.0 * DT,
+                "seed {seed}: ConnectAck resent after {gap:.2} s: {resent:.2?}"
+            );
+        }
+        for pair in bursts.windows(2).filter(|w| w[0].0 == Kind::ConnectAck && w[1].0 == Kind::Data) {
+            let gap = pair[1].2;
+            assert!(
+                gap < 0.05 + 0.2 + 5.0 * DT,
+                "seed {seed}: Data {gap:.2} s after the ConnectAck, at {:.2}",
+                pair[1].1
+            );
+        }
     }
 }

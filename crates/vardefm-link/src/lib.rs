@@ -84,7 +84,8 @@ const RETRY_BACKOFF_S: f64 = 0.4;
 /// while the caller waits its whole `response_timeout_s`.
 const CALLED_RETRY_SLOTS: f64 = 3.0;
 /// Shortest retry slot. A slot is longer than the time from one station's decision to
-/// send until the other hears the channel busy.
+/// send until the other hears the channel busy. It does not cover the random back-off
+/// that each retry also has: see [`Link::retry_slot_s`].
 const RETRY_SLOT_S: f64 = 0.7;
 /// Time allowed, beyond our own leader, for the other station's busy detector and its
 /// last look at the channel before it keys up.
@@ -289,6 +290,12 @@ struct Session {
     req_level: u8,
     phase: Phase,
     retries: u32,
+    /// A Data retry of ours found the channel busy when it was due and went back to
+    /// listening, and we have neither sent nor decoded a burst since.
+    gave_way: bool,
+    /// Where the retry slots begin in the wait before the burst we are about to start
+    /// (they end at `Phase::Respond::at`). `INFINITY` if that wait has none.
+    slots_from: f64,
     closing: Option<f64>,
     disc_tries: u32,
     /// We have sent a burst of this session, so the peer may have heard of it: the
@@ -406,6 +413,8 @@ pub struct Link {
     /// accepted. A quiet moment does not, as it may be too short for the burst to go out.
     /// It is cleared whenever nothing waits to be sent.
     held_since: Option<f64>,
+    /// When `poll` last ran.
+    polled_at: f64,
     last_tx: TxInfo,
     pub stats: LinkStats,
 }
@@ -447,6 +456,7 @@ impl Link {
             queued_connect: None,
             heard_ids: [f64::NEG_INFINITY; 256],
             held_since: None,
+            polled_at: f64::NEG_INFINITY,
             last_tx: TxInfo::default(),
             stats: LinkStats::default(),
         }
