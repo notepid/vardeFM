@@ -1,7 +1,10 @@
 //! How long the link waits: a random time, answer and retry waits, keepalives, and the
 //! busy timeout, and how long an aborted session's peer may stay in it.
 
-use super::{Link, Phase, Route, Session, BUSY_RECHECK_S, CONNECT_JITTER_S, RETRY_BACKOFF_S};
+use super::{
+    Link, Phase, Route, Session, BUSY_LAG_S, BUSY_RECHECK_S, CALLED_RETRY_SLOTS, CONNECT_JITTER_S, RETRY_BACKOFF_S,
+    RETRY_SLOTS, RETRY_SLOT_S,
+};
 use vardefm_modem::Kind;
 
 impl Link {
@@ -68,6 +71,55 @@ impl Link {
     /// digipeaters a retry has further to go, so the spread is wider.
     pub(crate) fn retry_spread(hops: u8) -> f64 {
         1.0 + 2.0 * hops as f64
+    }
+
+    /// Length of a retry slot on a direct session. A station that keys up is heard as a
+    /// busy channel only after its leader has started and the other station's busy
+    /// detector has reacted. Two stations that decide to send within that time of each
+    /// other collide, so retries are moved apart by whole slots, each longer than that
+    /// time. The peer's leader is taken to be as long as ours, as we cannot know it: if
+    /// it is longer than `RETRY_SLOT_S - BUSY_LAG_S` and than ours, a slot is shorter
+    /// than the time to hear the peer.
+    ///
+    /// Each retry also keeps its random back-off of up to `RETRY_BACKOFF_S`, so two
+    /// retries one slot apart start between `slot - RETRY_BACKOFF_S` and
+    /// `slot + RETRY_BACKOFF_S` apart: closer than 0.6 s for 28 % of the draws, with the
+    /// shortest slot. A slot that covered the back-off, or no back-off on these retries,
+    /// would rule that out for stations heard after 0.6 s. But the back-off is what
+    /// parts two stations that drew the same slot and hear each other sooner, and the
+    /// link simulation is worse without it for those (three stations at 0.1 s: 16 s
+    /// becomes 21 s) by more than it gains at 0.6 s (34 s becomes 31 s); the longer slot
+    /// gains as much there, but costs the called station 1.2 s more on every retry, and
+    /// takes 21 s instead of 14 s when a called station and another session's caller
+    /// start together.
+    pub(crate) fn retry_slot_s(&self) -> f64 {
+        RETRY_SLOT_S.max(self.modem.txdelay as f64 + BUSY_LAG_S)
+    }
+
+    /// Extra wait before a direct session's Data retry number `retry` (1 = the first),
+    /// on top of the random back-off, with slots of `slot_s`; `draw` is a random
+    /// number. If both ends start a burst within a slot of each other, neither hears
+    /// the other in time, and both would retry after the same wait and collide again,
+    /// every time. So the called station always waits a few slots longer than the
+    /// caller: the caller's retry is on the air by then, and the called station answers
+    /// it instead. If the retry fails as well, something else is wrong (a third
+    /// station, a burst lost, a peer without this rule), so from the second retry on
+    /// both ends also wait a random number of slots, from a range that doubles twice.
+    ///
+    /// The roles order the two ends only at the same retry number. An end counts from
+    /// the last burst it decoded, so after a lost answer the caller can be at its third
+    /// or a later retry with the called station at its first, and the caller's random
+    /// slots then include the called station's `CALLED_RETRY_SLOTS`. Slots of their own
+    /// for each role (even for the caller, odd for the called station) would rule that
+    /// out, at twice the caller's random wait; in the link simulation at 25 % burst loss
+    /// they made no difference to the time or to the sessions lost.
+    pub(crate) fn direct_retry_wait(slot_s: f64, caller: bool, retry: u32, draw: u32) -> f64 {
+        let role = if caller { 0.0 } else { CALLED_RETRY_SLOTS };
+        let random = match retry.checked_sub(2) {
+            None => 0,
+            Some(i) => (draw as u64 * RETRY_SLOTS[(i as usize).min(RETRY_SLOTS.len() - 1)] as u64) >> 32,
+        };
+        (role + random as f64) * slot_s
     }
 
     /// Wait before resending a burst of `own_s` that we started ourselves (not an answer

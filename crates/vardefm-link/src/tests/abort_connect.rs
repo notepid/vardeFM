@@ -225,7 +225,7 @@ fn a_connect_after_abort_survives_a_carrier_that_ends_just_before_the_busy_timeo
         let t0 = net.now;
         let bt = net.nodes[A].node.link.busy_timeout_s(0);
         let end = t0 + bt - before;
-        net.history.push((b, t0 - 0.2, end));
+        net.carrier(b, t0 - 0.2, end);
         net.nodes[A].node.link.abort(t0);
         net.nodes[A].node.link.connect(t0, "LA1AAA", "LA9CCC-1", &[]).unwrap();
         run_for(&mut net, bt + 30.0, |n| n.nodes[A].node.link.is_connected() || disconnects(n, A) >= 2);
@@ -254,7 +254,7 @@ fn a_connect_after_abort_fails_under_a_carrier_that_outlasts_the_busy_timeout() 
         let t0 = net.now;
         let bt = net.nodes[A].node.link.busy_timeout_s(0);
         let end = t0 + bt + after;
-        net.history.push((b, t0 - 0.2, end));
+        net.carrier(b, t0 - 0.2, end);
         net.nodes[A].node.link.abort(t0);
         net.nodes[A].node.link.connect(t0, "LA1AAA", "LA9CCC-1", &[]).unwrap();
         net.run_until(bt + 60.0, |n| n.now >= end + 30.0);

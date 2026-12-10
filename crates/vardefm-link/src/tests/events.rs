@@ -299,6 +299,8 @@ fn both_ends_abort() {
     for delay in [0.0, 0.1] {
         let mut net = quiet_session(30, &[]);
         let b = net.b();
+        // A delay of 0.1 s must be long enough for B to hear A's Disc start.
+        net.key_up_s = 0.1;
         let from = net.log.len();
         net.abort(A);
         let t = net.now;

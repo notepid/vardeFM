@@ -174,6 +174,8 @@ impl Link {
             req_level: req,
             phase: Phase::Idle,
             retries: 0,
+            gave_way: false,
+            slots_from: f64::INFINITY,
             closing: None,
             disc_tries: 0,
             answered,
@@ -191,6 +193,7 @@ impl Link {
         s.last_heard = now;
         s.ack_until = f64::NEG_INFINITY;
         s.retries = 0;
+        s.gave_way = false;
         s.peer_level = h.req_level.min(self.cfg.max_level);
         s.req_level = req;
 

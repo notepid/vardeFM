@@ -3,6 +3,7 @@
 
 use super::{
     digi, norm_call, AbortDisc, AnswerWindow, Closed, ClosedAnswer, Link, LinkEvent, Phase, Refused, Session, State,
+    RETRY_BACKOFF_S,
 };
 use vardefm_modem::{Burst, Header, Kind, MAX_DIGIS};
 
@@ -105,7 +106,13 @@ impl Link {
                 (self.closed_answer, self.abort_disc) = match s.phase {
                     Phase::Respond { at, kind: Kind::DiscAck, .. } => (answer(at, Kind::DiscAck), None),
                     Phase::Respond { at, initiated: false, .. } => (answer(at, Kind::Disc), None),
-                    Phase::Respond { at, .. } if disc => (None, own(Some(at))),
+                    // A direct session's Data retry may be waiting out its retry slots,
+                    // which the Disc does not have: it goes after the plain back-off at
+                    // the latest.
+                    Phase::Respond { at, .. } if disc => {
+                        let at = if s.route.hops() == 0 { at.min(now + RETRY_BACKOFF_S) } else { at };
+                        (None, own(Some(at)))
+                    }
                     Phase::Respond { .. } => (None, None),
                     Phase::Sending { kind, .. } => {
                         self.closed_on_air = Some((None, self.after_tx_s(&s)));

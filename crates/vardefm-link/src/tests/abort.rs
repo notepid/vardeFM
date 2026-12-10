@@ -289,7 +289,7 @@ fn a_jammed_channel_after_the_first_abort_disc_sends_no_parting_disc() {
     net.run_until(30.0, |n| !sent_by(n, A, Kind::Disc, t0).is_empty() && n.nodes[A].tx.is_none());
     let start = net.now;
     let end = t0 + net.nodes[A].node.link.busy_timeout_s(0) + 5.0;
-    net.history.push((b, start, end));
+    net.carrier(b, start, end);
     net.run_until(200.0, |n| n.now >= end + 30.0);
     let discs = sent_by(&net, A, Kind::Disc, t0);
     assert_eq!(discs.len(), 1, "A's Discs at {discs:.2?}, carrier from {start:.2} to {end:.2}");
@@ -394,7 +394,7 @@ fn the_abort_disc_waits_out_a_carrier() {
     let t0 = net.now;
     let end = t0 + net.nodes[A].node.link.busy_timeout_s(0) - 5.0;
     // B's carrier, from just before the ABORT: A hears the channel busy, B hears nothing.
-    net.history.push((b, t0 - 0.2, end));
+    net.carrier(b, t0 - 0.2, end);
     net.nodes[A].node.link.abort(t0);
     net.run_until(200.0, |n| n.now >= end + 30.0);
     let discs = sent_by(&net, A, Kind::Disc, t0);
@@ -417,7 +417,7 @@ fn the_abort_disc_is_dropped_at_the_busy_timeout() {
         let limit = if busy_timeout_s.is_finite() { link.busy_timeout_s(0) } else { link.busy_floor_s(0) };
         let t0 = net.now;
         let end = t0 + limit + 10.0;
-        net.history.push((b, t0 - 0.2, end));
+        net.carrier(b, t0 - 0.2, end);
         net.nodes[A].node.link.abort(t0);
         net.run_until(limit + 10.0, |n| n.now >= t0 + limit - 1.0);
         assert!(!net.nodes[A].node.link.is_idle(), "busy timeout {busy_timeout_s}: the Disc went before {limit:.1} s");
@@ -565,7 +565,7 @@ fn the_abort_disc_goes_once_in_the_first_gap_of_a_jammed_channel() {
     let t0 = net.now;
     for k in 0..10 {
         let start = t0 - 0.2 + 20.0 * k as f64;
-        net.history.push((b, start, start + 19.0));
+        net.carrier(b, start, start + 19.0);
     }
     net.nodes[A].node.link.abort(t0);
     net.run_until(300.0, |n| n.now >= t0 + 150.0);
@@ -613,7 +613,7 @@ fn a_busy_timer_running_before_abort_does_not_drop_its_disc() {
     let timeout = net.nodes[A].node.link.busy_timeout_s(0);
     let start = net.now;
     let end = start + timeout + 2.0;
-    net.history.push((b, start - 0.2, end));
+    net.carrier(b, start - 0.2, end);
     net.nodes[A].node.link.send_data(&data(100, 333));
     net.run_until(120.0, |n| n.now >= start + timeout - 10.0);
     assert!(sent_by(&net, A, Kind::Data, start).is_empty(), "A's data went out into the carrier");
@@ -680,7 +680,7 @@ fn the_abort_disc_is_dropped_when_the_answers_end() {
     let until = net.nodes[A].node.link.aborted.as_ref().and_then(|c| c.window).map(|w| w.until).unwrap();
     assert!(until - t0 < 300.0, "window {:.1} s", until - t0);
     let end = until + 30.0;
-    net.history.push((b, t0 - 0.2, end));
+    net.carrier(b, t0 - 0.2, end);
     net.run_until(end - t0 + 60.0, |n| n.now >= end + 30.0);
     let discs = sent_by(&net, A, Kind::Disc, t0);
     assert!(discs.is_empty(), "A's Discs at {discs:.2?}, window until {until:.1}, carrier until {end:.1}");
