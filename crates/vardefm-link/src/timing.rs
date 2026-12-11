@@ -1,10 +1,12 @@
 //! How long the link waits: a random time, answer and retry waits, keepalives, and the
-//! busy and abort deadlines.
+//! busy timeout, and how long an aborted session's peer may stay in it.
 
+use super::session::keepalive_factor;
 use super::{
-    Link, Route, BUSY_LAG_S, BUSY_RECHECK_S, CALLED_RETRY_SLOTS, CONNECT_JITTER_S, MAX_DISC_TRIES, RETRY_BACKOFF_S,
+    Link, Phase, Route, Session, BUSY_LAG_S, BUSY_RECHECK_S, CALLED_RETRY_SLOTS, CONNECT_JITTER_S, RETRY_BACKOFF_S,
     RETRY_SLOTS, RETRY_SLOT_S,
 };
+use vardefm_modem::Kind;
 
 impl Link {
     pub(crate) fn rand_s(&mut self, max: f64) -> f64 {
@@ -34,6 +36,11 @@ impl Link {
         self.modem.burst_seconds(0, 1) as f64
     }
 
+    /// Airtime of a Disc or DiscAck.
+    pub(crate) fn disc_s(&self) -> f64 {
+        self.modem.burst_seconds(0, 0) as f64
+    }
+
     /// Wait after a ConnectReq through `hops` digipeaters before retrying it, not counting
     /// the jitter.
     pub(crate) fn connect_wait_s(&self, hops: u8) -> f64 {
@@ -44,6 +51,26 @@ impl Link {
     /// Wait after our burst of `own_s` before retrying.
     pub(crate) fn response_wait(&self, hops: u8, own_s: f64) -> f64 {
         self.cfg.response_timeout_s + self.relay_s(hops, own_s, self.max_burst_s)
+    }
+
+    /// How long the session starts nothing itself after its burst on the air
+    /// (`Phase::Sending`) ends: the wait for the peer's answer, or for the peer to speak
+    /// next. 0 if no burst is on the air, and after a DiscAck, which ends the session.
+    pub(crate) fn after_tx_s(&self, s: &Session) -> f64 {
+        let Phase::Sending { kind, retry, initiated } = s.phase else { return 0.0 };
+        let hops = s.route.hops();
+        match kind {
+            Kind::DiscAck => 0.0,
+            // Time for every digipeater to repeat our ConnectAck: after it we may speak
+            // first, but our burst would collide with a repeat.
+            Kind::ConnectAck => hops as f64 * (self.connect_s() + self.cfg.turnaround_s + self.cfg.hop_margin_s),
+            // A burst we started ourselves, or a retry, may have met one of the peer's.
+            // Not a Disc: the digipeaters forget a session soon after its DiscAck, so
+            // a Disc resent much later would no longer be repeated. A Disc and the
+            // peer's burst can still meet, but the Disc is tried only 4 times.
+            _ if retry && initiated && kind != Kind::Disc => self.retry_wait(hops, s.route.caller, s.last_tx_s),
+            _ => self.response_wait(hops, s.last_tx_s),
+        }
     }
 
     /// Retries are spread by a random 0..RETRY_BACKOFF_S s times this. Through
@@ -131,28 +158,6 @@ impl Link {
         }
     }
 
-    /// How long an abort may last from the ABORT: the busy timeout for its route, or the
-    /// longest an unanswered abort takes on a clear channel if that is longer. That
-    /// clear-channel case is the rest of our longest burst and its answer wait, then
-    /// `MAX_DISC_TRIES` Discs, each after a backoff and followed by its wait for a
-    /// DiscAck. With the busy timeout turned off, the abort still ends, at the
-    /// clear-channel case (the host already has its DISCONNECTED, so only our Disc is
-    /// left, and that must not wait forever). The route's floor stands in for an infinite
-    /// busy timeout only as a guard: with today's timing the clear-channel case is always
-    /// longer (`with_the_busy_timeout_off_the_abort_deadline_is_the_clear_channel_case`).
-    pub(crate) fn abort_s(&self, route: &Route) -> f64 {
-        let hops = route.hops();
-        let answer =
-            self.response_wait(hops, self.max_burst_s).max(self.retry_wait(hops, route.caller, self.max_burst_s));
-        let disc = self.modem.burst_seconds(0, 0) as f64;
-        let backoff = RETRY_BACKOFF_S * Self::retry_spread(hops);
-        let clear =
-            self.max_burst_s + answer + MAX_DISC_TRIES as f64 * (backoff + disc + self.response_wait(hops, disc));
-        let busy = self.busy_timeout_s(hops);
-        let busy = if busy.is_finite() { busy } else { self.busy_floor_s(hops) };
-        busy.max(clear)
-    }
-
     /// How long a busy channel may hold back a burst we want to start before we give up:
     /// the configured value, but at least `busy_floor_s`. `f64::INFINITY` turns the drop
     /// off.
@@ -166,5 +171,31 @@ impl Link {
     /// repeats before we decode the answer.
     pub(crate) fn busy_floor_s(&self, hops: u8) -> f64 {
         self.max_burst_s + 2.0 * self.retry_wait(hops, false, 0.0)
+    }
+
+    /// How long the peer of an aborted session through `route` may still be in it, from
+    /// the ABORT, if it missed our Disc: until it declares the link lost. A quiet peer
+    /// first waits out its keepalive interval (see [`keepalive_factor`]), then sends [`Self::peer_retries_s`] worth of unanswered
+    /// bursts. Assumes the peer uses our settings.
+    pub(crate) fn peer_horizon_s(&self, route: &Route) -> f64 {
+        let keepalive = self.keepalive_s(route.hops()) * keepalive_factor(!route.caller);
+        keepalive + self.peer_retries_s(route)
+    }
+
+    /// How long the peer of a session through `route` keeps sending after a burst of its
+    /// that we heard, if it hears nothing from us:
+    ///
+    /// `(max_retries + 2) × (max_burst_s + retry_wait(hops, peer's role, max_burst_s) +
+    /// RETRY_BACKOFF_S × retry_spread(hops))`
+    ///
+    /// That is `max_retries` + 1 periods of its longest burst, its wait and its random
+    /// backoff before it declares the link lost, plus one more period as a margin (a busy
+    /// channel can stretch its waits).
+    pub(crate) fn peer_retries_s(&self, route: &Route) -> f64 {
+        let hops = route.hops();
+        let period = self.max_burst_s
+            + self.retry_wait(hops, !route.caller, self.max_burst_s)
+            + RETRY_BACKOFF_S * Self::retry_spread(hops);
+        (self.cfg.max_retries + 2) as f64 * period
     }
 }
