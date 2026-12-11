@@ -15,8 +15,10 @@
 //! - `OFF`: median and worst time from the carrier drop to the end of the busy spell
 //!   it falls in, ms, over the `held` trials still busy at the drop. It includes the
 //!   simulator's 100 ms squelch tail. A detector that learned the signal as
-//!   background before the drop is not counted, and neither is busy that comes back
-//!   later (hiss returning after the burst).
+//!   background before the drop is not counted;
+//! - `back`: median and worst time reported busy after that spell, ms, to the end of
+//!   the clip (hiss returning after the burst). Nothing is on the air then. A
+//!   detector that had let go before the drop reads the squelch tail here.
 //!
 //! Must stay idle: `false`, the fraction of the interference time reported busy (mean
 //! and worst trial), and `in`, how many trials were busy at all.
@@ -28,6 +30,11 @@
 //! 1500 Hz deviation (twice the usual), hum at -20 dBFS under a voice at -30 dBFS, and
 //! hiss above the band, which is added after the simulator because its receive
 //! filter ends at 7 kHz while a data port's discriminator output need not.
+//!
+//! The cases under hiss have a carrier that quiets the hiss while it is up, with no
+//! squelch tail. A dead carrier (keyed, no audio, with or without a CTCSS tone) must
+//! stay idle, and so must the hiss that returns when it drops: a repeater holds its
+//! carrier between transmissions, and stations answer under it.
 //!
 //! Every case draws its audio from a seed made of its name and the trial number, so
 //! adding or reordering cases leaves the others unchanged.
@@ -45,7 +52,7 @@ use std::sync::Arc;
 use vardefm_dsp::filter::Chain;
 use vardefm_dsp::prng::Prng;
 use vardefm_dsp::CTCSS_HZ;
-use vardefm_sim::{transmit, FmChannelConfig};
+use vardefm_sim::{transmit, Ctcss, FmChannelConfig};
 
 /// A busy detector for the mode with these parameters.
 pub(crate) type MakeFn = fn(&OfdmParams) -> BusyDetector;
@@ -64,6 +71,15 @@ const HISS_RMS: f32 = 0.045;
 const HUM_RMS: f32 = 0.0316;
 /// Voice into the transmitter.
 const VOICE_RMS: f32 = 0.1;
+/// Another modem's signal into the transmitter.
+const STEADY_RMS: f32 = 0.25;
+/// Carrier with no audio before and after a burst, seconds: a slow key-up, and a PTT
+/// or VOX hang.
+const DEAD_LEAD_S: f32 = 0.3;
+const DEAD_HANG_S: f32 = 0.4;
+/// A repeater's carrier before a burst and its hang after it, seconds.
+const REPEATER_LEAD_S: f32 = 3.0;
+const REPEATER_HANG_S: f32 = 2.0;
 /// Received level of the quiet voice under strong hum, and of that hum.
 const QUIET_VOICE_RMS: f32 = 0.03;
 const STRONG_HUM_RMS: f32 = 0.1;
@@ -109,6 +125,9 @@ const CASES: &[Case] = &[
     Case { name: "quiet voice under strong hum", expect: Expect::Busy, wide_only: false, make: voice_under_hum },
     Case { name: "burst with CTCSS", expect: Expect::Busy, wide_only: true, make: burst_with_ctcss },
     Case { name: "voice with CTCSS", expect: Expect::Busy, wide_only: true, make: voice_with_ctcss },
+    Case { name: "burst, dead carrier, under hiss", expect: Expect::Busy, wide_only: false, make: burst_dead_carrier },
+    Case { name: "burst on a repeater carrier", expect: Expect::Busy, wide_only: false, make: burst_on_repeater },
+    Case { name: "other modem, 5 s", expect: Expect::Busy, wide_only: false, make: other_modem },
     Case { name: "open-squelch hiss", expect: Expect::Idle, wide_only: false, make: hiss_case },
     Case { name: "mains hum 50 Hz", expect: Expect::Idle, wide_only: false, make: hum_50 },
     Case { name: "mains hum 60 Hz", expect: Expect::Idle, wide_only: false, make: hum_60 },
@@ -117,6 +136,18 @@ const CASES: &[Case] = &[
     Case { name: "carrier with CTCSS only", expect: Expect::Idle, wide_only: true, make: ctcss_carrier },
     Case { name: "strong carrier, no audio", expect: Expect::Idle, wide_only: false, make: strong_silent_carrier },
     Case { name: "strong carrier, CTCSS only", expect: Expect::Idle, wide_only: true, make: strong_ctcss_carrier },
+    Case {
+        name: "carrier, no audio, under hiss",
+        expect: Expect::Idle,
+        wide_only: false,
+        make: silent_carrier_under_hiss,
+    },
+    Case {
+        name: "carrier with CTCSS, under hiss",
+        expect: Expect::Idle,
+        wide_only: false,
+        make: ctcss_carrier_under_hiss,
+    },
     Case { name: "hiss above the band", expect: Expect::Idle, wide_only: true, make: hiss_above_band },
     Case { name: "hiss above band, chattering", expect: Expect::Idle, wide_only: true, make: hiss_above_band_chatter },
 ];
@@ -303,10 +334,10 @@ fn voice_case(ctx: &Ctx, rng: &mut Prng, _: u32) -> Clip {
     on_air(ctx, rng, &a)
 }
 
-/// Listening to open-squelch hiss when a station sends a burst. Its carrier quiets
-/// the hiss; the hiss is back when the carrier drops.
-fn burst_under_hiss(ctx: &Ctx, rng: &mut Prng, _: u32) -> Clip {
-    let a = burst_audio(ctx, rng);
+/// Listening to open-squelch hiss when a station keys up for as long as `tx` runs.
+/// Its carrier quiets the hiss; the hiss is back, for `after_s`, when the carrier
+/// drops. Returns the audio and where the carrier starts.
+fn carrier_under_hiss(ctx: &Ctx, rng: &mut Prng, tx: &[f32], ctcss: Option<Ctcss>, after_s: f32) -> (Vec<f32>, usize) {
     let cfg = FmChannelConfig {
         cnr_db: Some(ctx.cnr),
         seed: seed(rng),
@@ -314,14 +345,82 @@ fn burst_under_hiss(ctx: &Ctx, rng: &mut Prng, _: u32) -> Clip {
         squelch_tail_s: 0.0,
         lead_silence_s: 0.0,
         trail_silence_s: 0.0,
+        ctcss,
         ..FmChannelConfig::by_name(ctx.mode).unwrap()
     };
     let mut audio = hiss(ctx, seed(rng), lead(rng));
     let start = audio.len();
-    audio.extend(transmit(&cfg, &a));
-    let signal = start..audio.len();
-    audio.extend(hiss(ctx, seed(rng), samples(2.0)));
-    Clip { audio, signal }
+    audio.extend(transmit(&cfg, tx));
+    audio.extend(hiss(ctx, seed(rng), samples(after_s)));
+    (audio, start)
+}
+
+fn burst_under_hiss(ctx: &Ctx, rng: &mut Prng, _: u32) -> Clip {
+    let a = burst_audio(ctx, rng);
+    let (audio, start) = carrier_under_hiss(ctx, rng, &a, None, 2.0);
+    Clip { audio, signal: start..start + a.len() }
+}
+
+/// `audio` with the transmitter keyed and silent for `lead_s` before it and `hang_s`
+/// after it.
+fn keyed(lead_s: f32, audio: &[f32], hang_s: f32) -> Vec<f32> {
+    let mut tx = vec![0.0; samples(lead_s)];
+    tx.extend_from_slice(audio);
+    tx.resize(tx.len() + samples(hang_s), 0.0);
+    tx
+}
+
+/// Trial `t`'s CTCSS tone at the usual 750 Hz deviation, from the radio's encoder.
+fn encoder_tone(t: u32) -> Ctcss {
+    Ctcss { hz: CTCSS_HZ[t as usize % CTCSS_HZ.len()], deviation_hz: 750.0, phase: 0.0 }
+}
+
+/// As `burst_under_hiss`, from a station whose carrier is up before its audio starts
+/// and hangs after it.
+fn burst_dead_carrier(ctx: &Ctx, rng: &mut Prng, _: u32) -> Clip {
+    let a = burst_audio(ctx, rng);
+    let (audio, start) = carrier_under_hiss(ctx, rng, &keyed(DEAD_LEAD_S, &a, DEAD_HANG_S), None, 3.0);
+    let start = start + samples(DEAD_LEAD_S);
+    Clip { audio, signal: start..start + a.len() }
+}
+
+/// A burst through a repeater, heard with the squelch closed until the repeater keys
+/// up: its carrier and tone are there before the burst and hang after it.
+fn burst_on_repeater(ctx: &Ctx, rng: &mut Prng, t: u32) -> Clip {
+    let a = burst_audio(ctx, rng);
+    let lead = lead(rng);
+    let cfg = FmChannelConfig {
+        cnr_db: Some(ctx.cnr),
+        seed: seed(rng),
+        lead_silence_s: lead as f32 / FS,
+        trail_silence_s: 2.0,
+        squelch_tail_s: 0.0,
+        ctcss: Some(encoder_tone(t)),
+        ..FmChannelConfig::by_name(ctx.mode).unwrap()
+    };
+    let start = lead + samples(REPEATER_LEAD_S);
+    Clip { audio: transmit(&cfg, &keyed(REPEATER_LEAD_S, &a, REPEATER_HANG_S)), signal: start..start + a.len() }
+}
+
+/// A steady signal that is not ours: noise over 500-2500 Hz for 5 s.
+fn other_modem(ctx: &Ctx, rng: &mut Prng, _: u32) -> Clip {
+    let mut bp = Chain::bandpass4(FS, 500.0, 2500.0);
+    let mut a: Vec<f32> = (0..samples(5.0)).map(|_| bp.process(rng.uniform())).collect();
+    let k = STEADY_RMS / rms(&a);
+    scale(&mut a, k);
+    on_air(ctx, rng, &a)
+}
+
+/// Open-squelch hiss, a carrier with no audio for 3 s, hiss again for 3 s.
+fn silent_carrier_under_hiss(ctx: &Ctx, rng: &mut Prng, _: u32) -> Clip {
+    let (audio, start) = carrier_under_hiss(ctx, rng, &vec![0.0; samples(3.0)], None, 3.0);
+    Clip { signal: start..audio.len(), audio }
+}
+
+/// As `silent_carrier_under_hiss`, with a CTCSS tone on the carrier.
+fn ctcss_carrier_under_hiss(ctx: &Ctx, rng: &mut Prng, t: u32) -> Clip {
+    let (audio, start) = carrier_under_hiss(ctx, rng, &vec![0.0; samples(3.0)], Some(encoder_tone(t)), 3.0);
+    Clip { signal: start..audio.len(), audio }
 }
 
 /// A quiet voice received under strong hum from the sound card's ground loop.
@@ -434,6 +533,8 @@ struct Metrics {
     on_ms: Option<f32>,
     /// From the signal end to the end of the busy spell it falls in, if busy then.
     off_ms: Option<f32>,
+    /// Time busy after that spell (after the signal end, if not busy then).
+    back_ms: f32,
 }
 
 fn measure(timeline: &[bool], signal: &Range<usize>) -> Metrics {
@@ -441,13 +542,13 @@ fn measure(timeline: &[bool], signal: &Range<usize>) -> Metrics {
     let b = signal.end.div_ceil(STEP).min(timeline.len());
     let ms = |n: usize| n as f32 / FS * 1000.0;
     let during = &timeline[a..b];
+    let held = b > a && timeline[b - 1];
+    let run = if held { timeline[b..].iter().take_while(|&&x| x).count() } else { 0 };
     Metrics {
         busy: during.iter().filter(|&&x| x).count() as f32 / during.len().max(1) as f32,
         on_ms: during.iter().position(|&x| x).map(|i| ms(((a + i + 1) * STEP).saturating_sub(signal.start))),
-        off_ms: (b > a && timeline[b - 1]).then(|| {
-            let run = timeline[b..].iter().take_while(|&&x| x).count();
-            ms((b + run) * STEP - signal.end)
-        }),
+        off_ms: held.then(|| ms((b + run) * STEP - signal.end)),
+        back_ms: ms(timeline[b + run..].iter().filter(|&&x| x).count() * STEP),
     }
 }
 
@@ -518,7 +619,8 @@ fn summary(expect: Expect, name: &str, res: &[Vec<Metrics>], d: usize) -> String
             let held = offs.len();
             let off = median_max(offs);
             let missed = m.iter().filter(|x| x.on_ms.is_none()).count();
-            format!(" | {name} {mean_busy:5.1}% ON {on} OFF {off} held {held:2} missed {missed:2}")
+            let back = median_max(m.iter().map(|x| x.back_ms).collect());
+            format!(" | {name} {mean_busy:5.1}% ON {on} OFF {off} held {held:2} missed {missed:2} back {back}")
         }
         Expect::Idle => {
             let worst = 100.0 * m.iter().map(|x| x.busy).fold(0.0, f32::max);
@@ -547,7 +649,7 @@ fn busy_eval() {
     for mode in modes {
         let ctx = ctx(mode, cnr);
         for (expect, title) in [
-            (Expect::Busy, "must be busy: busy % of signal time, ON and OFF ms median/worst, held at the drop"),
+            (Expect::Busy, "must be busy: busy % of signal time, ON, OFF and back ms median/worst, held at the drop"),
             (Expect::Idle, "must stay idle: busy % of interference time, mean and worst trial"),
         ] {
             println!("\n{}, {title}", ctx.mode);
@@ -619,6 +721,40 @@ fn in_band_ignores_sound_outside_the_band() {
     }
 }
 
+/// Issue 102, with the squelch open: a carrier with no audio is idle, with a CTCSS tone
+/// or without, and so is the hiss that comes back when it drops, after a burst too.
+#[test]
+fn in_band_is_idle_on_dead_carriers_and_returning_hiss() {
+    let d = DETECTORS.iter().position(|(n, _)| *n == "in-band").unwrap();
+    for mode in ["narrow", "wide"] {
+        let ctx = ctx(mode, 20.0);
+        for name in ["carrier, no audio, under hiss", "carrier with CTCSS, under hiss"] {
+            for r in run_case(&ctx, case(name), 2) {
+                assert!(r[d].busy < 0.02, "{mode}: in-band busy for {:.3} of {name}", r[d].busy);
+            }
+        }
+        for name in ["burst, dead carrier, under hiss", "burst on a repeater carrier"] {
+            for r in run_case(&ctx, case(name), 2) {
+                let m = r[d];
+                assert!(m.on_ms.is_some_and(|t| t < 50.0), "{mode}: {name}: in-band missed the burst: {m:?}");
+                assert!(m.back_ms < 50.0, "{mode}: {name}: in-band busy again after the burst: {m:?}");
+            }
+        }
+    }
+}
+
+/// A signal at one level for longer than the history is busy to its end.
+#[test]
+fn in_band_stays_busy_on_a_steady_signal() {
+    let d = DETECTORS.iter().position(|(n, _)| *n == "in-band").unwrap();
+    for mode in ["narrow", "wide"] {
+        let ctx = ctx(mode, 20.0);
+        for r in run_case(&ctx, case("other modem, 5 s"), 2) {
+            assert!(r[d].busy > 0.95, "{mode}: in-band busy for {:.2} of a steady signal", r[d].busy);
+        }
+    }
+}
+
 /// The CTCSS case the low band edge is designed for: 254.1 Hz, the highest tone, at
 /// every deviation up to 1500 Hz on a clean carrier. Only the click when the squelch
 /// opens may read busy.
@@ -652,9 +788,13 @@ fn measure_reads_the_timeline() {
     assert_eq!(m.busy, 0.8);
     assert_eq!(m.on_ms, Some(2.5));
     assert_eq!(m.off_ms, Some(2.0));
+    assert_eq!(m.back_ms, 2.0);
     // Busy only before the drop: it let go early, so there is no turn-off time.
     let tl: Vec<bool> = (0..40).map(|i| (12..15).contains(&i)).collect();
     assert_eq!(measure(&tl, &(10 * STEP..20 * STEP)).off_ms, None);
+    // Not busy at the drop: all of the later spell is busy that came back.
+    let tl: Vec<bool> = (0..40).map(|i| (12..15).contains(&i) || (20..23).contains(&i)).collect();
+    assert_eq!(measure(&tl, &(10 * STEP..20 * STEP)).back_ms, 3.0);
     let m = measure(&[false; 40], &(10 * STEP..20 * STEP));
-    assert_eq!((m.busy, m.on_ms, m.off_ms), (0.0, None, None));
+    assert_eq!((m.busy, m.on_ms, m.off_ms, m.back_ms), (0.0, None, None, 0.0));
 }

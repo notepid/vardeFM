@@ -374,4 +374,102 @@ mod tests {
         d.push(&tone_hz(254.1, 0.177, 0.1));
         assert!(d.busy());
     }
+
+    // What an FM receiver gives with the squelch open: hiss with no carrier, and
+    // what a strong carrier leaves of it. Only modulation in the band is busy; the
+    // step between these two levels is not, in either direction.
+    const HISS: f32 = 0.045;
+    const QUIETED: f32 = 0.003;
+
+    /// Busy after every 10 ms of `audio`.
+    fn trace(d: &mut BusyDetector, audio: &[f32]) -> Vec<bool> {
+        audio
+            .chunks(480)
+            .map(|c| {
+                d.push(c);
+                d.busy()
+            })
+            .collect()
+    }
+
+    fn busy_ms(t: &[bool]) -> usize {
+        10 * t.iter().filter(|&&b| b).count()
+    }
+
+    /// A tone on a carrier that quiets the hiss.
+    fn on_carrier(seed: &mut u32, rms: f32, seconds: f32) -> Vec<f32> {
+        add(&noise(seed, QUIETED, seconds), &tone(rms, seconds))
+    }
+
+    #[test]
+    fn a_dead_carrier_and_the_hiss_after_it_are_not_busy() {
+        // A repeater's hang, or a station keyed up with no audio.
+        for dead_s in [0.3, 0.5, 1.0, 3.0] {
+            let mut seed = 5;
+            let mut d = narrow();
+            d.push(&noise(&mut seed, HISS, 3.0));
+            let carrier = trace(&mut d, &noise(&mut seed, QUIETED, dead_s));
+            let after = trace(&mut d, &noise(&mut seed, HISS, 3.0));
+            assert_eq!(busy_ms(&carrier), 0, "busy during a dead carrier of {dead_s} s");
+            assert_eq!(busy_ms(&after), 0, "busy after a dead carrier of {dead_s} s");
+        }
+    }
+
+    #[test]
+    fn hiss_returning_after_a_burst_with_dead_carrier_is_not_busy() {
+        // Issue 102: 0.2 s of carrier before the audio and a 0.3 s hang after it.
+        let mut seed = 6;
+        let mut d = narrow();
+        d.push(&noise(&mut seed, HISS, 3.0));
+        d.push(&noise(&mut seed, QUIETED, 0.2));
+        let burst = trace(&mut d, &on_carrier(&mut seed, 0.2, 0.5));
+        assert!(burst[3..].iter().all(|&b| b), "not busy for the whole burst");
+        let hang = trace(&mut d, &noise(&mut seed, QUIETED, 0.3));
+        assert!(!hang[20..].iter().any(|&b| b), "busy more than 200 ms into the hang");
+        let after = trace(&mut d, &noise(&mut seed, HISS, 3.0));
+        assert_eq!(busy_ms(&after), 0, "busy when the hiss came back");
+    }
+
+    #[test]
+    fn hiss_returning_after_our_answer_is_not_busy() {
+        // The peer's burst with its dead carrier, then our own transmission: none of
+        // it is received, however long it is, and the hiss is back when it ends.
+        let mut seed = 7;
+        let mut d = narrow();
+        d.push(&noise(&mut seed, HISS, 3.0));
+        d.push(&noise(&mut seed, QUIETED, 0.2));
+        d.push(&on_carrier(&mut seed, 0.2, 0.5));
+        d.push(&noise(&mut seed, QUIETED, 0.3));
+        d.resume();
+        let after = trace(&mut d, &noise(&mut seed, HISS, 3.0));
+        assert_eq!(busy_ms(&after), 0, "busy after our own transmission");
+    }
+
+    #[test]
+    fn a_steady_signal_stays_busy() {
+        // Another modem, or a burst whose header did not decode: 5 s at one level.
+        for open in [false, true] {
+            let mut seed = 8;
+            let mut d = narrow();
+            d.push(&noise(&mut seed, if open { HISS } else { 0.0 }, 3.0));
+            let signal = trace(&mut d, &on_carrier(&mut seed, 0.1, 5.0));
+            let idle = signal[3..].iter().filter(|&&b| !b).count();
+            assert_eq!(idle, 0, "squelch open {open}: idle for {} ms of the signal", 10 * idle);
+        }
+    }
+
+    #[test]
+    fn a_signal_no_louder_than_the_hiss_is_busy() {
+        // In the narrow band the hiss is about 0.014 RMS and this signal 0.02: 3 dB
+        // more, well over the minimum. Its carrier has quieted the hiss.
+        for dead_s in [0.0, 0.2, 1.0] {
+            let mut seed = 9;
+            let mut d = narrow();
+            d.push(&noise(&mut seed, HISS, 3.0));
+            d.push(&noise(&mut seed, QUIETED, dead_s));
+            let signal = trace(&mut d, &on_carrier(&mut seed, 0.02, 1.0));
+            let idle = signal[3..].iter().filter(|&&b| !b).count();
+            assert_eq!(idle, 0, "{dead_s} s of dead carrier first: idle for {} ms of the signal", 10 * idle);
+        }
+    }
 }
