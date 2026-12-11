@@ -205,6 +205,10 @@ enum Cmd {
         mode: String,
         #[arg(long = "in")]
         input: String,
+        /// Also print what the channel-busy detector does: BUSY ON and OFF, the
+        /// noises it learns, and the levels in and above the carrier band every second
+        #[arg(long)]
+        busy: bool,
     },
     /// Two VardeFM modems (A and B) joined by a simulated FM link, each with its
     /// own VARA-compatible TCP ports. Runs until stopped with Ctrl-C.
@@ -427,7 +431,7 @@ fn main() {
         Cmd::Monitor { audio_in, in_channel, mode } => {
             radio_cmds::monitor(audio_in.as_deref(), in_channel, &mode).unwrap_or_else(|m| die(&m))
         }
-        Cmd::Decode { mode, input } => radio_cmds::decode(&input, &mode).unwrap_or_else(|m| die(&m)),
+        Cmd::Decode { mode, input, busy } => radio_cmds::decode(&input, &mode, busy).unwrap_or_else(|m| die(&m)),
         Cmd::SimPair {
             mode,
             cnr,

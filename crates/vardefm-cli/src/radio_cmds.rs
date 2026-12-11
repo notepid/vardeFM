@@ -149,7 +149,7 @@ pub fn monitor(audio_in: Option<&str>, channel: Channel, mode: &str) -> Res {
     Ok(())
 }
 
-pub fn decode(path: &str, mode: &str) -> Res {
+pub fn decode(path: &str, mode: &str, busy: bool) -> Res {
     let params = OfdmParams::by_name(mode).ok_or("mode must be narrow or wide")?;
     let (fs, samples) = vardefm_cli::read_wav(path).map_err(e)?;
     if fs != RATE {
@@ -157,12 +157,56 @@ pub fn decode(path: &str, mode: &str) -> Res {
     }
     let mut rx = Receiver::new(Arc::new(Modem::new(params, 0.1)));
     let mut count = 0;
-    for chunk in samples.chunks(480).chain(std::iter::once(&vec![0.0; RATE as usize][..])) {
+    let mut report = BusyReport::default();
+    for (i, chunk) in samples.chunks(480).chain(std::iter::once(&vec![0.0; RATE as usize][..])).enumerate() {
         for b in rx.push(chunk) {
             print_burst(b.end_sample as f64 / RATE as f64, &b);
             count += 1;
         }
+        if busy {
+            report.step(0.01 * (i + 1) as f64, &rx);
+        }
     }
     println!("{count} bursts decoded");
     Ok(())
+}
+
+/// Prints what the busy detector does with a recording: when BUSY goes on and off,
+/// each noise it takes for the receiver's own or forgets, and every second the mean
+/// levels in the carrier band and above it with the time BUSY was on.
+#[derive(Default)]
+struct BusyReport {
+    busy: bool,
+    noises: Vec<(f32, f32)>,
+    /// Sums of the block powers in the band and above it, blocks and busy blocks,
+    /// since the last line.
+    second: (f64, f64, u32, u32),
+}
+
+impl BusyReport {
+    fn step(&mut self, t: f64, rx: &Receiver) {
+        if rx.busy() != self.busy {
+            self.busy = rx.busy();
+            println!("{t:8.2}s BUSY {}", if self.busy { "ON" } else { "OFF" });
+        }
+        let noises = rx.known_noises();
+        if noises.len() != self.noises.len() {
+            let list: Vec<String> = noises.iter().map(|(band, above)| format!("{band:.1}/{above:.1}")).collect();
+            println!(
+                "{t:8.2}s noises known (band/above dBFS): {}",
+                if list.is_empty() { "none".into() } else { list.join(", ") }
+            );
+        }
+        self.noises = noises;
+        let (band, above) = rx.band_levels();
+        let power = |db: f32| 10f64.powf(db as f64 / 10.0);
+        let (b, a, n, on) = self.second;
+        self.second = (b + power(band), a + power(above), n + 1, on + self.busy as u32);
+        if self.second.2 == 100 {
+            let (b, a, n, on) = self.second;
+            let db = |sum: f64| 10.0 * (sum / n as f64).log10();
+            println!("{t:8.2}s band {:6.1} dBFS  above {:6.1} dBFS  busy {on:3} %", db(b), db(a));
+            self.second = (0.0, 0.0, 0, 0);
+        }
+    }
 }

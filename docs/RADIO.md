@@ -95,10 +95,23 @@ your user needs to be in group `gpio` (the default user already is):
    (on many handhelds a low setting such as 1–3). VardeFM waits for a free
    channel before it transmits, and with the squelch closed any signal counts,
    including someone talking.
-   An open squelch also works: VardeFM learns the steady hiss as background
-   within about 2 s and does not count it as busy, and it finds its own frames
-   in the noise. But a voice or other signal that is not clearly louder than the
-   hiss is then not noticed. Squelch tail noise is fine.
+   An open squelch also works, and VardeFM finds its own frames in the noise.
+   It takes a sound for the receiver's own noise only once that sound has lasted
+   10 s, longer than any burst. So the first time it hears the hiss, at start-up
+   too, the channel reads busy for 10 s. After that the hiss does not count, a
+   carrier with no audio (a repeater's hang) does not count, and a signal counts
+   even when it is quieter than the hiss, as a signal on a strong carrier is.
+   Turning the volume up by more than about 4 dB, or down by more than 6 dB,
+   makes the hiss a new sound: busy for 10 s once more. A signal that stays at
+   one level for more than 10 s is taken for noise too, and the modem may then
+   transmit over it. A squelch that keeps opening on the hiss for a few seconds
+   at a time never lets the modem learn it: set it clearly closed or leave it
+   open.
+   A repeater's carrier with no audio counts as noise once a burst has been
+   heard on it. If that carrier is weak, the wait after each burst can be as
+   long as the repeater's hang time.
+   To see what the detector does with your radio, record its audio at 48 kHz
+   and run `vardefm decode --busy --in recording.wav`.
 
 5. **Run the modem.**
    ```powershell

@@ -132,6 +132,9 @@ vardefm bench
 # Over real radios: play test.wav into one radio, record the other at 48 kHz, decode
 vardefm tx-wav --mode narrow --mod qpsk --out test.wav
 vardefm rx-wav --mode narrow --mod qpsk --in recording.wav
+
+# What the channel-busy detector does with a recording of a radio's output
+vardefm decode --mode narrow --busy --in recording.wav
 ```
 
 Useful options: `--txdelay` (leader length; it must exceed the radio's key-up time),

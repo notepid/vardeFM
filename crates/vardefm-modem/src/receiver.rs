@@ -73,10 +73,14 @@ pub struct Receiver {
     /// as its header states it, at most a burst's worth. Nothing in it is decoded, but
     /// the search for preambles goes on through it.
     hold_until: Option<u64>,
-    /// Whether something louder than the background is heard.
+    /// Whether something that is not the receiver's own noise is heard.
     detector: BusyDetector,
     /// The last good sample pushed.
     last: f32,
+}
+
+fn power_dbfs(power: f32) -> f32 {
+    10.0 * power.max(1e-12).log10()
 }
 
 impl Receiver {
@@ -90,11 +94,24 @@ impl Receiver {
         self.base + self.buf.len() as u64
     }
 
-    /// True while a signal louder than the background is heard (a steady
-    /// open-squelch hiss does not count) or a burst is being received, of a kind
-    /// this version knows or not.
+    /// True while a signal is heard (open-squelch hiss that has been heard before
+    /// does not count) or a burst is being received, of a kind this version knows
+    /// or not.
     pub fn busy(&self) -> bool {
         self.pending.is_some() || self.detector.busy() || self.hold_until.is_some_and(|t| self.position() < t)
+    }
+
+    /// What the busy detector measured in the last 10 ms: the level in the carrier
+    /// band and the level above it, dBFS RMS.
+    pub fn band_levels(&self) -> (f32, f32) {
+        let (band, above) = self.detector.levels();
+        (power_dbfs(band), power_dbfs(above))
+    }
+
+    /// The noises the busy detector now takes for the receiver's own, each as its
+    /// level in the carrier band and above it, dBFS RMS.
+    pub fn known_noises(&self) -> Vec<(f32, f32)> {
+        self.detector.noises().into_iter().map(|(band, above)| (power_dbfs(band), power_dbfs(above))).collect()
     }
 
     /// Drop all buffered audio (e.g. when our own transmitter keys up). The audio
