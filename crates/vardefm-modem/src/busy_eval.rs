@@ -76,6 +76,11 @@ const HISS_RMS: f32 = 0.045;
 /// The hiss a carrier keys up under (-15 dBFS): at the receiver gain that puts it at
 /// `HISS_RMS`, a burst would lie at the detector's minimum level.
 const CARRIER_HISS_RMS: f32 = 0.178;
+/// Hiss before a carrier keys up under it, seconds: long enough for a detector to
+/// take it for noise.
+const KNOWN_HISS_S: f32 = 12.0;
+/// How long the hiss lasts where it is the first sound heard, seconds.
+const FIRST_HISS_S: f32 = 25.0;
 const HUM_RMS: f32 = 0.0316;
 /// Voice into the transmitter.
 const VOICE_RMS: f32 = 0.1;
@@ -362,7 +367,7 @@ fn carrier_under_hiss(ctx: &Ctx, rng: &mut Prng, tx: &[f32], ctcss: Option<Ctcss
         ctcss,
         ..FmChannelConfig::by_name(ctx.mode).unwrap()
     };
-    let mut audio = raw_hiss(ctx, seed(rng), lead(rng));
+    let mut audio = raw_hiss(ctx, seed(rng), lead(rng) + samples(KNOWN_HISS_S));
     let gain = CARRIER_HISS_RMS / rms(&audio);
     let start = audio.len();
     audio.extend(transmit(&cfg, tx));
@@ -409,7 +414,7 @@ fn burst_on_repeater(ctx: &Ctx, rng: &mut Prng, t: u32) -> Clip {
     let a = burst_audio(ctx, rng);
     let lead = lead(rng);
     let cfg = FmChannelConfig {
-        cnr_db: Some(ctx.cnr),
+        cnr_db: Some(STRONG_CNR),
         seed: seed(rng),
         lead_silence_s: lead as f32 / FS,
         trail_silence_s: 2.0,
@@ -475,7 +480,7 @@ fn voice_with_ctcss(ctx: &Ctx, rng: &mut Prng, t: u32) -> Clip {
 
 /// The squelch opens on hiss and stays open.
 fn hiss_case(ctx: &Ctx, rng: &mut Prng, _: u32) -> Clip {
-    let h = hiss(ctx, seed(rng), samples(INTERFERENCE_S));
+    let h = hiss(ctx, seed(rng), samples(FIRST_HISS_S));
     after_silence(rng, h)
 }
 
@@ -720,9 +725,12 @@ fn harness_sees_a_burst_and_learns_hiss() {
                 assert!(m.on_ms.unwrap() < 50.0 && m.off_ms.is_none_or(|o| o < 400.0), "{mode}: {name} {m:?}");
             }
         }
-        for r in run_case(&ctx, case("open-squelch hiss"), 2) {
-            for (m, (name, _)) in r.iter().zip(DETECTORS) {
-                assert!(m.busy < 0.25, "{mode}: {name} busy for {:.2} of steady hiss", m.busy);
+        for t in 0..2 {
+            let c = clip(&ctx, case("open-squelch hiss"), t);
+            for (name, make) in DETECTORS {
+                let tl = timeline(*make, &ctx.modem.ofdm.p, &c.audio);
+                let late = tl[(c.signal.start + samples(KNOWN_HISS_S)) / STEP..].iter().filter(|&&b| b).count();
+                assert_eq!(late, 0, "{mode}: {name} busy for {late} ms of hiss it has heard for {KNOWN_HISS_S} s");
             }
         }
     }
