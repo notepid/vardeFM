@@ -14,9 +14,10 @@ On-air compatible with 0.3.0 to 0.3.3: only retry timing changed.
   hiss was never busy, and any steady signal went idle after 1.6 s. The modem now
   remembers the receiver's noises by their level in the carrier band and above it,
   and everything else over -40 dBFS is busy. A carrier with no audio, such as a
-  repeater's hang, is idle. The cost: hiss reads busy for 10 s the first time it is
-  heard, at start-up too, and again after the volume is turned up by more than about
-  4 dB or down by more than 6 dB.
+  repeater's hang, is idle once its noise is known or when it is quieter than that.
+  The cost: hiss reads busy for 10 s the first time it is heard without a break, at
+  start-up too, and again after the volume is turned up by more than about 4 dB or
+  down by more than 6 dB.
   BUSY ON comes 10 ms later. `vardefm decode --busy` shows what the detector does
   with a recording. See [docs/RADIO.md](docs/RADIO.md). (#102, thanks @ar3077)
 - **Both ends sending at the same moment no longer lose the session.** A station that

@@ -96,22 +96,29 @@ your user needs to be in group `gpio` (the default user already is):
    channel before it transmits, and with the squelch closed any signal counts,
    including someone talking.
    An open squelch also works, and VardeFM finds its own frames in the noise.
-   It takes a sound for the receiver's own noise only once that sound has lasted
-   10 s, longer than any burst. So the first time it hears the hiss, at start-up
-   too, the channel reads busy for 10 s. After that the hiss does not count, a
-   carrier with no audio (a repeater's hang) does not count, and a signal counts
-   even when it is quieter than the hiss, as a signal on a strong carrier is.
+   It takes the hiss for the receiver's own noise only once the hiss has lasted
+   10 s without a break, longer than any burst. So the first time it hears the
+   hiss, at start-up too, the channel reads busy for 10 s. If the channel is in
+   use at that time, it reads busy until the first pause of 10 s. After that the
+   hiss does not count, and a signal counts even when it is quieter than the
+   hiss, as a signal on a strong carrier is, down to -40 dBFS. Set the volume so
+   that a received burst reads well above that.
    Turning the volume up by more than about 4 dB, or down by more than 6 dB,
-   makes the hiss a new sound: busy for 10 s once more. A signal that stays at
-   one level for more than 10 s is taken for noise too, and the modem may then
+   makes the hiss a new sound: busy for 10 s once more. So does a very weak
+   carrier that quiets the hiss by about that much. A signal that stays at one
+   level for more than 10 s is taken for noise too, and the modem may then
    transmit over it. A squelch that keeps opening on the hiss for a few seconds
    at a time never lets the modem learn it: set it clearly closed or leave it
    open.
-   A repeater's carrier with no audio counts as noise once a burst has been
-   heard on it. If that carrier is weak, the wait after each burst can be as
+   A carrier with no audio, such as a repeater's hang, is quieter than -40 dBFS
+   when the carrier is strong, and then it never counts. A weaker carrier leaves
+   noise that the modem has to learn: the first time, that carrier reads busy
+   until 0.3 s after a burst has been heard on it, or for 10 s. When its noise is
+   less than 10 dB quieter than the bursts, the wait after each burst can be as
    long as the repeater's hang time.
    To see what the detector does with your radio, record its audio at 48 kHz
-   and run `vardefm decode --busy --in recording.wav`.
+   and run `vardefm decode --busy --mode narrow --in recording.wav` (or
+   `--mode wide`).
 
 5. **Run the modem.**
    ```powershell

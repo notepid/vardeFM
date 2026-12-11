@@ -172,7 +172,7 @@ pub fn decode(path: &str, mode: &str, busy: bool) -> Res {
 }
 
 /// Prints what the busy detector does with a recording: when BUSY goes on and off,
-/// each noise it takes for the receiver's own or forgets, and every second the mean
+/// the noises it knows whenever their number changes, and every second the mean
 /// levels in the carrier band and above it with the time BUSY was on.
 #[derive(Default)]
 struct BusyReport {

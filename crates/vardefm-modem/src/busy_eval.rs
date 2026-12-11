@@ -724,7 +724,7 @@ fn case(name: &str) -> usize {
 }
 
 /// The harness itself: every detector is busy for a whole burst and lets go soon
-/// after it, and is idle again within the history on a steady open-squelch hiss.
+/// after it, and is idle on a steady open-squelch hiss once it is known.
 #[test]
 fn harness_sees_a_burst_and_learns_hiss() {
     for mode in ["narrow", "wide"] {
@@ -818,7 +818,7 @@ fn in_band_is_busy_for_the_burst_only_on_a_longer_carrier() {
     }
 }
 
-/// A signal at one level for longer than the history is busy to its end.
+/// A signal at one level for a few seconds is busy to its end.
 #[test]
 fn in_band_stays_busy_on_a_steady_signal() {
     let d = DETECTORS.iter().position(|(n, _)| *n == "in-band").unwrap();
