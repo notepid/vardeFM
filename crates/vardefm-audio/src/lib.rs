@@ -180,6 +180,14 @@ fn buffer_size_for(device_rate: u32, supported: &SupportedBufferSize) -> BufferS
     }
 }
 
+/// For a device line: ", period <frames> (<ms> ms)", or "" if the period is unknown.
+pub fn period_note(period_frames: Option<u32>, rate: u32) -> String {
+    match period_frames {
+        Some(n) => format!(", period {n} ({:.1} ms)", n as f64 * 1000.0 / rate as f64),
+        None => String::new(),
+    }
+}
+
 /// Delays counts of samples handed to the sound card until they have been played: a
 /// period written in one callback has played once `depth` more callbacks have run.
 struct PlayoutLag {
@@ -462,6 +470,13 @@ mod tests {
     #[test]
     fn buffer_size_is_default_when_the_device_does_not_say() {
         assert_eq!(buffer_size_for(48_000, &SupportedBufferSize::Unknown), BufferSize::Default);
+    }
+
+    #[test]
+    fn period_note_shows_frames_and_milliseconds() {
+        assert_eq!(period_note(Some(960), 48_000), ", period 960 (20.0 ms)");
+        assert_eq!(period_note(Some(241), 48_000), ", period 241 (5.0 ms)");
+        assert_eq!(period_note(None, 48_000), "");
     }
 
     #[test]

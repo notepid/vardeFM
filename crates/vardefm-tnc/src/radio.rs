@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
-use vardefm_audio::{open_input, open_output, AudioIn, AudioOut, Channel, RATE};
+use vardefm_audio::{open_input, open_output, period_note, AudioIn, AudioOut, Channel, RATE};
 use vardefm_engine::{EngineConfig, HostOut, LEVEL_WINDOW_S};
 use vardefm_modem::{Modem, OfdmParams, LEVELS};
 use vardefm_ptt::PttSpec;
@@ -241,13 +241,6 @@ fn drive<S: AudioSink>(
     Ok(())
 }
 
-fn period_note(period_frames: Option<u32>, rate: u32) -> String {
-    match period_frames {
-        Some(n) => format!(", period {n} ({:.1} ms)", n as f64 * 1000.0 / rate as f64),
-        None => String::new(),
-    }
-}
-
 fn resample_note(rate: u32) -> &'static str {
     if rate == RATE {
         ""
@@ -264,16 +257,4 @@ fn write_wav(path: &Path, samples: &[f32]) -> Result<(), hound::Error> {
         w.write_sample((v.clamp(-1.0, 1.0) * 32767.0) as i16)?;
     }
     w.finalize()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn period_note_shows_frames_and_milliseconds() {
-        assert_eq!(period_note(Some(960), 48_000), ", period 960 (20.0 ms)");
-        assert_eq!(period_note(Some(241), 48_000), ", period 241 (5.0 ms)");
-        assert_eq!(period_note(None, 48_000), "");
-    }
 }

@@ -28,7 +28,8 @@ On-air compatible with 0.3.0 to 0.3.3: only retry timing changed.
   and no errors were seen in the same test. Received audio reaches the modem up to
   about 20 ms later. PTT release is now timed from when the last sample has played, not
   from when it was handed to the sound card, so `--txtail` does not lose time to the
-  larger buffer. `modem` prints the period of each sound card at startup.
+  larger buffer. `modem`, `monitor` and `tone` print
+  the sound card period at startup.
 - **Both ends sending at the same moment no longer lose the session.** A station that
   keys up is heard as a busy channel only about half a second later. When both ends of
   a direct session started a burst within that time, both retried after the same wait
