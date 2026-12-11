@@ -423,11 +423,16 @@ fn burst_on_repeater(ctx: &Ctx, rng: &mut Prng, t: u32) -> Clip {
 
 /// A steady signal that is not ours: noise over 500-2500 Hz for 5 s.
 fn other_modem(ctx: &Ctx, rng: &mut Prng, _: u32) -> Clip {
+    let a = other_modem_audio(rng);
+    on_air(ctx, rng, &a)
+}
+
+fn other_modem_audio(rng: &mut Prng) -> Vec<f32> {
     let mut bp = Chain::bandpass4(FS, 500.0, 2500.0);
     let mut a: Vec<f32> = (0..samples(5.0)).map(|_| bp.process(rng.uniform())).collect();
     let k = STEADY_RMS / rms(&a);
     scale(&mut a, k);
-    on_air(ctx, rng, &a)
+    a
 }
 
 /// Open-squelch hiss, a carrier with no audio for 3 s, hiss again for 3 s.
@@ -852,4 +857,90 @@ fn measure_reads_the_timeline() {
     assert_eq!(measure(&tl, &(10 * STEP..20 * STEP)).back_ms, 3.0);
     let m = measure(&[false; 40], &(10 * STEP..20 * STEP));
     assert_eq!((m.busy, m.on_ms, m.off_ms, m.before_ms, m.back_ms), (0.0, None, None, 0.0, 0.0));
+}
+
+/// Power (variance) of every whole 10 ms block of `audio[range]` after `chain`, which
+/// runs from the start of the clip.
+fn block_powers(mut chain: Chain, audio: &[f32], range: Range<usize>) -> Vec<f32> {
+    let y: Vec<f32> = audio.iter().map(|&x| chain.process(x)).collect();
+    y[range]
+        .chunks_exact(480)
+        .map(|b| {
+            let m = b.iter().sum::<f32>() / b.len() as f32;
+            b.iter().map(|x| (x - m) * (x - m)).sum::<f32>() / b.len() as f32
+        })
+        .collect()
+}
+
+fn percentile(v: &[f32], q: f32) -> f32 {
+    let mut v = v.to_vec();
+    v.sort_by(f32::total_cmp);
+    v[((v.len() - 1) as f32 * q) as usize]
+}
+
+/// What separates noise from modulation: the ratio of the power in the carrier band
+/// to the power above it, per 10 ms block, for hiss, dead carriers and signals.
+///
+/// `cargo test --release -p vardefm-modem busy_spectrum -- --ignored --nocapture`
+#[test]
+#[ignore]
+fn busy_spectrum() {
+    let db = |x: f32| 10.0 * x.max(1e-20).log10();
+    for mode in ["narrow", "wide"] {
+        let ctx = ctx(mode, 20.0);
+        let p = &ctx.modem.ofdm.p;
+        let top = p.carrier_freq(p.num_carriers - 1);
+        let on = |cnr: f32, tx: &[f32]| {
+            let cfg = FmChannelConfig {
+                cnr_db: Some(cnr),
+                seed: 7,
+                keyup_delay_s: 0.0,
+                squelch_tail_s: 0.0,
+                lead_silence_s: 0.0,
+                trail_silence_s: 0.0,
+                ..FmChannelConfig::by_name(mode).unwrap()
+            };
+            transmit(&cfg, tx)
+        };
+        let mut rng = Prng::new(1);
+        let burst = burst_audio(&ctx, &mut rng);
+        let speech = voice(&mut rng, 4.0);
+        let other = other_modem_audio(&mut rng);
+        let silent = vec![0.0; samples(3.0)];
+        let mut clips: Vec<(String, Vec<f32>)> = vec![("hiss".into(), raw_hiss(&ctx, 7, samples(3.0)))];
+        for cnr in [6.0, 10.0, 20.0, 40.0] {
+            clips.push((format!("dead carrier {cnr} dB"), on(cnr, &silent)));
+        }
+        for cnr in [8.0, 10.0, 12.0, 15.0, 20.0, 40.0] {
+            clips.push((format!("burst {cnr} dB"), on(cnr, &burst)));
+        }
+        clips.push(("voice 20 dB".into(), on(20.0, &speech)));
+        clips.push(("other modem 20 dB".into(), on(20.0, &other)));
+        let hp = |f: f32| Chain::highpass8(FS, f * top).then(Chain::highpass8(FS, f * top));
+        let lp = |f: f32| Chain::lowpass4(FS, f * top).then(Chain::lowpass4(FS, f * top));
+        let refs: [(&str, Chain); 4] = [
+            ("hp 1.3", hp(1.3)),
+            ("hp 1.5", hp(1.5)),
+            ("bp 1.3-2.0", hp(1.3).then(lp(2.0))),
+            ("bp 1.5-2.5", hp(1.5).then(lp(2.5))),
+        ];
+        println!("\n{mode}: in-band dBFS | per reference band: ratio dB p1/p50/p99, reference dBFS");
+        for (name, audio) in &clips {
+            let range = samples(0.3)..audio.len() - samples(0.1);
+            let inb = block_powers(crate::busy::BusyDetector::band_filter(p), audio, range.clone());
+            let mut line = format!("  {name:20} {:6.1}", db(percentile(&inb, 0.5)));
+            for (rname, chain) in &refs {
+                let refp = block_powers(chain.clone(), audio, range.clone());
+                let r: Vec<f32> = inb.iter().zip(&refp).map(|(a, b)| db(*a) - db(*b)).collect();
+                line += &format!(
+                    " | {rname} {:5.1}/{:5.1}/{:5.1} {:6.1}",
+                    percentile(&r, 0.01),
+                    percentile(&r, 0.5),
+                    percentile(&r, 0.99),
+                    db(percentile(&refp, 0.5))
+                );
+            }
+            println!("{line}");
+        }
+    }
 }

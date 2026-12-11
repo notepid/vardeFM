@@ -78,6 +78,11 @@ impl BusyDetector {
         Self::with_band(p.fs, band)
     }
 
+    #[cfg(test)]
+    pub(crate) fn band_filter(p: &OfdmParams) -> Chain {
+        Self::new(p).band
+    }
+
     /// Measures all of the audio, as before the band was limited (for comparison).
     #[cfg(test)]
     pub(crate) fn broadband(fs: f32) -> Self {
