@@ -35,7 +35,9 @@
 //! filter ends at 7 kHz while a data port's discriminator output need not.
 //!
 //! The cases under hiss have a carrier that quiets the hiss while it is up, with no
-//! squelch tail. A dead carrier (keyed, no audio, with or without a CTCSS tone) must
+//! squelch tail. The whole clip is at one receiver gain, which puts the hiss at
+//! -15 dBFS: the simulator's hiss is about 11 dB louder than a burst, which then lies
+//! near -26 dBFS. This level is not measured. A dead carrier (keyed, no audio, with or without a CTCSS tone) must
 //! stay idle, and so must the hiss that returns when it drops: a repeater holds its
 //! carrier between transmissions, and stations answer under it.
 //!
@@ -71,6 +73,9 @@ const STEP: usize = 48;
 const LEAD_S: f32 = 3.0;
 const INTERFERENCE_S: f32 = 10.0;
 const HISS_RMS: f32 = 0.045;
+/// The hiss a carrier keys up under (-15 dBFS): at the receiver gain that puts it at
+/// `HISS_RMS`, a burst would lie at the detector's minimum level.
+const CARRIER_HISS_RMS: f32 = 0.178;
 const HUM_RMS: f32 = 0.0316;
 /// Voice into the transmitter.
 const VOICE_RMS: f32 = 0.1;
@@ -206,8 +211,8 @@ fn on_air_at(cnr: f32, ctx: &Ctx, rng: &mut Prng, audio: &[f32]) -> Clip {
     Clip { audio: transmit(&cfg, audio), signal: start..lead + audio.len() }
 }
 
-/// Open-squelch hiss: a carrier far below the noise, scaled to `HISS_RMS`.
-fn hiss(ctx: &Ctx, seed: u64, n: usize) -> Vec<f32> {
+/// Open-squelch hiss at the simulator's own level: a carrier far below the noise.
+fn raw_hiss(ctx: &Ctx, seed: u64, n: usize) -> Vec<f32> {
     let cfg = FmChannelConfig {
         cnr_db: Some(-10.0),
         seed,
@@ -216,7 +221,12 @@ fn hiss(ctx: &Ctx, seed: u64, n: usize) -> Vec<f32> {
         trail_silence_s: 0.0,
         ..FmChannelConfig::by_name(ctx.mode).unwrap()
     };
-    let mut h = transmit(&cfg, &vec![0.0; n]);
+    transmit(&cfg, &vec![0.0; n])
+}
+
+/// Open-squelch hiss scaled to `HISS_RMS`.
+fn hiss(ctx: &Ctx, seed: u64, n: usize) -> Vec<f32> {
+    let mut h = raw_hiss(ctx, seed, n);
     let k = HISS_RMS / rms(&h);
     scale(&mut h, k);
     h
@@ -339,7 +349,8 @@ fn voice_case(ctx: &Ctx, rng: &mut Prng, _: u32) -> Clip {
 
 /// Listening to open-squelch hiss when a station keys up for as long as `tx` runs.
 /// Its carrier quiets the hiss; the hiss is back, for `after_s`, when the carrier
-/// drops. Returns the audio and where the carrier starts.
+/// drops. One receiver gain applies to all of it, set by the hiss before the carrier.
+/// Returns the audio and where the carrier starts.
 fn carrier_under_hiss(ctx: &Ctx, rng: &mut Prng, tx: &[f32], ctcss: Option<Ctcss>, after_s: f32) -> (Vec<f32>, usize) {
     let cfg = FmChannelConfig {
         cnr_db: Some(ctx.cnr),
@@ -351,13 +362,16 @@ fn carrier_under_hiss(ctx: &Ctx, rng: &mut Prng, tx: &[f32], ctcss: Option<Ctcss
         ctcss,
         ..FmChannelConfig::by_name(ctx.mode).unwrap()
     };
-    let mut audio = hiss(ctx, seed(rng), lead(rng));
+    let mut audio = raw_hiss(ctx, seed(rng), lead(rng));
+    let gain = CARRIER_HISS_RMS / rms(&audio);
     let start = audio.len();
     audio.extend(transmit(&cfg, tx));
-    audio.extend(hiss(ctx, seed(rng), samples(after_s)));
+    audio.extend(raw_hiss(ctx, seed(rng), samples(after_s)));
+    scale(&mut audio, gain);
     (audio, start)
 }
 
+/// Listening to open-squelch hiss when a station sends a burst.
 fn burst_under_hiss(ctx: &Ctx, rng: &mut Prng, _: u32) -> Clip {
     let a = burst_audio(ctx, rng);
     let (audio, start) = carrier_under_hiss(ctx, rng, &a, None, 2.0);
