@@ -3,9 +3,11 @@
 //! Every detector sees exactly the same audio, read back every millisecond. Each
 //! case is either a signal the channel must be busy for or interference it must stay
 //! idle on. Signals go through the FM channel simulator and arrive after 3 s of
-//! closed squelch (or open-squelch hiss), with a random sub-block offset. Interference
-//! starts after 3 s of closed squelch and lasts 10 s; a dead carrier under hiss starts
-//! after 3 s of hiss and lasts 3 s, and the 3 s of hiss after it count too.
+//! closed squelch, or after 15 s of open-squelch hiss, long enough for a detector to
+//! have taken the hiss for noise, with a random sub-block offset. Interference
+//! starts after 3 s of closed squelch and lasts 10 s (hiss as the first sound heard:
+//! 25 s); a dead carrier under hiss starts after 15 s of hiss and lasts 3 s, and the
+//! 3 s of hiss after it count too.
 //!
 //! Must be busy, per detector:
 //! - `busy`: the fraction of the signal time (squelch open to carrier drop) reported
@@ -37,9 +39,12 @@
 //! The cases under hiss have a carrier that quiets the hiss while it is up, with no
 //! squelch tail. The whole clip is at one receiver gain, which puts the hiss at
 //! -15 dBFS: the simulator's hiss is about 11 dB louder than a burst, which then lies
-//! near -26 dBFS. This level is not measured. A dead carrier (keyed, no audio, with or without a CTCSS tone) must
-//! stay idle, and so must the hiss that returns when it drops: a repeater holds its
-//! carrier between transmissions, and stations answer under it.
+//! near -26 dBFS. This level is not measured. A dead carrier (keyed, no audio, with
+//! or without a CTCSS tone) must stay idle, and so must the hiss that returns when
+//! it drops: a repeater holds its carrier between transmissions, and stations answer
+//! under it. The burst on a repeater carrier is the repeater's second transmission
+//! in the clip: a carrier's noise is a sound of its own, which a detector may need
+//! to hear once before it reads idle.
 //!
 //! Every case draws its audio from a seed made of its name and the trial number, so
 //! adding or reordering cases leaves the others unchanged.
@@ -413,17 +418,22 @@ fn burst_dead_carrier(ctx: &Ctx, rng: &mut Prng, _: u32) -> Clip {
 fn burst_on_repeater(ctx: &Ctx, rng: &mut Prng, t: u32) -> Clip {
     let a = burst_audio(ctx, rng);
     let lead = lead(rng);
-    let cfg = FmChannelConfig {
-        cnr_db: Some(STRONG_CNR),
-        seed: seed(rng),
-        lead_silence_s: lead as f32 / FS,
+    let tx = keyed(REPEATER_LEAD_S, &a, REPEATER_HANG_S);
+    let cfg = |lead_silence_s: f32, seed: u64| FmChannelConfig {
+        cnr_db: Some(ctx.cnr),
+        seed,
+        lead_silence_s,
         trail_silence_s: 2.0,
         squelch_tail_s: 0.0,
         ctcss: Some(encoder_tone(ctx, t)),
         ..FmChannelConfig::by_name(ctx.mode).unwrap()
     };
-    let start = lead + samples(REPEATER_LEAD_S);
-    Clip { audio: transmit(&cfg, &keyed(REPEATER_LEAD_S, &a, REPEATER_HANG_S)), signal: start..start + a.len() }
+    // The measured transmission is the repeater's second: a detector may need to
+    // hear a carrier's noise once before it knows it.
+    let mut audio = transmit(&cfg(lead as f32 / FS, seed(rng)), &tx);
+    let start = audio.len() + samples(REPEATER_LEAD_S);
+    audio.extend(transmit(&cfg(0.0, seed(rng)), &tx));
+    Clip { audio, signal: start..start + a.len() }
 }
 
 /// A steady signal that is not ours: noise over 500-2500 Hz for 5 s.

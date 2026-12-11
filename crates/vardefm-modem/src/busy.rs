@@ -8,30 +8,35 @@
 //! |---|---|---|---|
 //! | squelch closed | silence | silence | idle |
 //! | squelch open, no carrier | hiss | hiss | idle once the hiss is known |
-//! | carrier, no audio | what the carrier leaves of the hiss | the same | idle under the minimum level |
+//! | carrier, no audio | what the carrier leaves of the hiss | the same | idle under the minimum level, or once known |
 //! | carrier with modulation | the signal, often quieter than the hiss | what the carrier leaves | busy |
 //!
 //! One level cannot tell these apart: a signal may be quieter than the hiss it
 //! replaces, and the hiss that returns when a carrier drops is louder than the carrier.
-//! So noise is remembered as a pair of levels ([`Noise`]), in the band and above it,
-//! and a block is that noise only while both are close to it. The transmitter cuts
-//! every burst off just above the top carrier, so a carrier's audio adds nothing above
-//! the band while the carrier itself takes the hiss away there.
+//! So a noise is remembered as a pair of levels ([`Noise`]), in the band and above it.
+//! The transmitter cuts every burst off just above the top carrier, so a carrier's
+//! audio adds little above the band, while the carrier itself takes the hiss away
+//! there.
 //!
 //! Nothing is assumed about what a radio's noise looks like. A sound becomes a noise
-//! in one of two ways. It is forgotten `FORGET_S` after it was last heard, unless it
-//! has come back and stayed (`CONFIRM_S`), as the hiss between transmissions does:
+//! in one of two ways:
 //!
-//! - It lasts longer than a burst can (`ACCEPT_S`). Hiss therefore reads busy the
-//!   first time it is heard, at start-up too.
-//! - It is a steady level that follows straight on something louder, with the same
-//!   level above the band and more than nothing there (`FLOOR_S`): what a carrier
-//!   leaves when its audio stops. A noisy carrier's hang therefore reads busy for
-//!   that long, once. On a radio that passes nothing above the band it reads busy
-//!   for all of the hang.
+//! - The channel has been busy for longer than a burst can last (`ACCEPT_S`). Then
+//!   the background of what was heard is a noise: of the sounds with the most power
+//!   above the band, which no carrier has quieted, the quietest. Hiss therefore reads
+//!   busy the first time it is heard, at start-up too.
+//! - It is a steady level that follows straight on something much louder on the same
+//!   carrier (`FLOOR_S`): what a carrier leaves when its audio stops. A noisy
+//!   carrier's hang therefore reads busy for that long. On a radio that passes
+//!   nothing above the band it reads busy for all of the hang.
+//!
+//! A noise is forgotten once the channel has been idle without it for `FORGET_S`, or
+//! for `KEEP_S` if it has gone away, come back and stayed, as the hiss between
+//! transmissions does. Time in which something else keeps the channel busy does not
+//! count: hiss is not forgotten because someone talks for a minute.
 //!
 //! Only the carrier band can make the channel busy. Sound outside it (a CTCSS tone,
-//! mains hum, hiss above the band) cannot.
+//! mains hum, hiss or a whistle above the band) cannot.
 
 use std::collections::VecDeque;
 use vardefm_dsp::filter::Chain;
@@ -39,32 +44,41 @@ use vardefm_dsp::OfdmParams;
 
 /// Busy needs at least this level (RMS, full scale = 1).
 const MIN_RMS: f32 = 0.01;
-/// A block is a remembered noise while both its powers are within this factor of
-/// the noise's (6 dB).
+/// Two powers within this factor of each other are at one level (6 dB).
 const WITHIN: f32 = 4.0;
+/// A block is a remembered noise while its power in the band is at most this many
+/// times the noise's (4 dB). Less than `WITHIN`, which bounds it downwards: a signal
+/// on top of a noise adds power, and a quiet voice adds little.
+const OVER: f32 = 2.5;
 /// Level measurement block, seconds.
 const BLOCK_S: f32 = 0.01;
 /// How long the channel stays busy after the last loud block, seconds.
 const HOLD_S: f32 = 0.15;
-/// A sound that has kept the channel busy for this long is taken for noise, seconds.
-/// Longer than a burst, so that no burst is.
+/// Once the channel has been busy for this long, the background of what was heard
+/// is taken for noise, seconds. Longer than a burst, so that no burst is.
 const ACCEPT_S: f32 = 10.0;
+/// The background is this quantile of the levels in the band: pauses in speech are
+/// a carrier's noise, the speech is not.
+const BACKGROUND: f32 = 0.2;
 /// A level that has held for this long straight after something louder on the same
 /// carrier is that carrier's noise, seconds.
 const FLOOR_S: f32 = 0.3;
-/// How much of the `FLOOR_S` before it must have been louder, seconds. More than a
-/// click or the thump of a transmitter keying up.
+/// How much louder (10 dB), and for how much of the `FLOOR_S` before it, seconds.
+/// More than a click or the thump of a transmitter keying up, and more than the
+/// step between the parts of one signal.
+const LOUDER: f32 = 10.0;
 const LOUDER_S: f32 = 0.1;
-/// A noise that has not been heard for this long is forgotten, seconds.
+/// A noise is forgotten when the channel has been idle without it for this long,
+/// seconds.
 const FORGET_S: f32 = 10.0;
-/// A noise that has gone away, come back and then lasted this long is kept for
-/// `KEEP_S`, seconds. Hiss does that after a transmission. Longer than a burst: a
-/// long signal that was taken for a noise must not be kept because bursts at its
-/// level follow it.
+/// A stay of this length sets that time back, seconds. Longer than a burst: bursts
+/// at the level of a long signal that was taken for a noise must not keep it alive.
 const CONFIRM_S: f32 = crate::MAX_PAYLOAD_SECONDS + 1.0;
+/// What a noise that has gone away, come back and stayed for `CONFIRM_S` gets in
+/// place of `FORGET_S`, seconds.
 const KEEP_S: f32 = 300.0;
-/// How far a noise moves towards each block that is heard as it: it follows a slow
-/// drift, such as a receiver warming up.
+/// How far a noise moves, in dB, towards each block that is heard as it: it follows
+/// a slow drift, such as a receiver warming up.
 const TRACK: f32 = 0.05;
 /// Noises remembered at once: the hiss, and one more (a repeater's noisy carrier).
 const MAX_NOISES: usize = 2;
@@ -88,28 +102,39 @@ const SETTLE_BLOCKS: usize = 2;
 /// is an ordinary onset.
 const RETURN_BLOCKS: usize = 100;
 
-/// A steady sound that is not a signal: its power in the band and above it.
-#[derive(Clone, Copy, Debug)]
-struct Noise {
-    band: f32,
-    above: f32,
-    /// Blocks since it was last heard.
-    age: usize,
-    /// Blocks it has now been heard for, not counting breaks shorter than the hold.
-    run: usize,
-    /// It has gone away and come back.
-    back: bool,
-    /// It has come back and stayed.
-    kept: bool,
+fn blocks(seconds: f32) -> usize {
+    (seconds / BLOCK_S).round() as usize
 }
 
 fn near(a: f32, b: f32) -> bool {
     a < WITHIN * b && b < WITHIN * a
 }
 
+/// A steady sound that is not a signal: its power in the band and above it.
+#[derive(Clone, Copy, Debug)]
+struct Noise {
+    band: f32,
+    above: f32,
+    /// Blocks since it was last heard.
+    gone: usize,
+    /// Blocks it has now been heard for, not counting breaks shorter than the hold.
+    stay: usize,
+    /// Blocks the channel has been idle without it since it last stayed for `renew`.
+    age: usize,
+    /// One block for a carrier's noise, which is heard between the bursts on that
+    /// carrier and only then. `CONFIRM_S` for a background.
+    renew: usize,
+    /// It has gone away and come back.
+    back: bool,
+    /// It has come back and stayed.
+    kept: bool,
+}
+
 impl Noise {
+    /// More power above the band than the noise has is no carrier: a carrier takes
+    /// power away there, a whistle or a pop adds it.
     fn is(&self, band: f32, above: f32) -> bool {
-        near(band, self.band) && near(above, self.above)
+        band < OVER * self.band && self.band < WITHIN * band && self.above < WITHIN * above
     }
 }
 
@@ -129,6 +154,7 @@ pub struct BusyDetector {
     band: Chain,
     /// High-pass filter above the band (none: only the level in the band is known).
     above: Option<Chain>,
+    /// Samples in a block, and in the hold.
     block: usize,
     hold: usize,
     /// Sum and sum of squares of the current partial block in the band, and the sum
@@ -138,17 +164,16 @@ pub struct BusyDetector {
     above_sq: f64,
     n: usize,
     noises: Vec<Noise>,
-    /// The last block was not a known noise and was over the minimum level.
-    odd: bool,
+    /// Power of the last block in the band and above it.
+    last: (f32, f32),
+    /// The last block was over the minimum level and no known noise.
+    unknown: bool,
     /// Samples since the last loud block.
     quiet: usize,
-    /// Received blocks since the last loud block. Our own transmissions do not
-    /// reset it: a sound heard between them is still one sound.
-    silent: usize,
-    /// Blocks the channel has now been busy for, and of the blocks in them that were
-    /// no known noise the sums of the logarithms of both powers, and their number.
-    busy_run: usize,
-    heard: (f64, f64, usize),
+    /// Blocks the channel has now been busy for, and the powers of those of them
+    /// that were no known noise, newest last (`ACCEPT_S` of them).
+    busy_blocks: usize,
+    spell: VecDeque<(f32, f32)>,
     run: Run,
     /// The last blocks that were no known noise, newest last (`FLOOR_S` of them).
     recent: VecDeque<(f32, f32)>,
@@ -198,11 +223,11 @@ impl BusyDetector {
             above_sq: 0.0,
             n: 0,
             noises: Vec::new(),
-            odd: false,
+            last: (0.0, ABOVE_FLOOR),
+            unknown: false,
             quiet: usize::MAX / 2,
-            silent: usize::MAX / 2,
-            busy_run: 0,
-            heard: (0.0, 0.0, 0),
+            busy_blocks: 0,
+            spell: VecDeque::new(),
             run: Run::default(),
             recent: VecDeque::new(),
             // The stream starts as the audio does after a gap.
@@ -216,20 +241,32 @@ impl BusyDetector {
         self.quiet < self.hold
     }
 
+    /// Power of the last measured block in the band and above it (full scale = 1).
+    /// The power above the band is never under that of the sound card's own noise.
+    pub fn levels(&self) -> (f32, f32) {
+        self.last
+    }
+
+    /// The powers, in the band and above it, of the noises now remembered.
+    pub fn noises(&self) -> Vec<(f32, f32)> {
+        self.noises.iter().map(|z| (z.band, z.above)).collect()
+    }
+
     /// We transmitted, and the next audio does not follow on from the last. Nothing is
     /// measured while the audio stays where it starts (the muted radio, maybe with a
     /// DC offset), for at most `RETURN_BLOCKS`, nor for `SETTLE_BLOCKS` after it moves.
     /// A sound that moves less than `MIN_RMS` cannot read busy anyway. The filters
     /// keep running: reset, they would click the same way when a tone comes back.
     ///
-    /// A busy hold from before the transmission ends here: it bridges short pauses in
-    /// what we hear, and what we heard before we keyed up says nothing about now. What
-    /// is known of the receiver's noise stays.
+    /// A busy spell from before the transmission ends here: the hold bridges short
+    /// pauses in what we hear, and what we heard before we keyed up says nothing about
+    /// now. Bursts that we answer one by one do not add up to `ACCEPT_S`. What is
+    /// known of the receiver's noise stays.
     pub fn resume(&mut self) {
         self.quiet = usize::MAX / 2;
-        self.odd = false;
-        self.run = Run::default();
-        self.recent.clear();
+        self.unknown = false;
+        self.end_spell();
+        self.end_run();
         (self.sum, self.sq, self.above_sq, self.n) = (0.0, 0.0, 0.0, 0);
         self.wait = RETURN_BLOCKS * self.block;
         self.muted = None;
@@ -278,10 +315,6 @@ impl BusyDetector {
         &[]
     }
 
-    fn blocks(&self, seconds: f32) -> usize {
-        (seconds / BLOCK_S).round() as usize
-    }
-
     fn end_block(&mut self) {
         let n = self.n as f64;
         // Variance: a DC offset from the sound card is not a signal.
@@ -300,8 +333,56 @@ impl BusyDetector {
             return;
         }
         let (power, above) = (power.max(0.0), above.max(ABOVE_FLOOR));
+        self.last = (power, above);
 
-        let (confirm, forget, keep) = (self.blocks(CONFIRM_S), self.blocks(FORGET_S), self.blocks(KEEP_S));
+        let known = self.hear_noises(power, above);
+        // One such block alone is not a signal: where a noise starts or stops, one
+        // block holds part of it and fits nothing, and a squelch clicks as it closes.
+        let unknown = power > MIN_RMS * MIN_RMS && !known;
+        let loud = unknown && self.unknown;
+        self.unknown = unknown;
+        self.quiet = if loud { 0 } else { self.quiet.saturating_add(self.block) };
+        if !self.busy() {
+            for z in &mut self.noises {
+                z.age += (z.gone > 0) as usize;
+            }
+            self.noises.retain(|z| z.age <= blocks(if z.kept { KEEP_S } else { FORGET_S }));
+        }
+
+        if known {
+            self.end_run();
+        } else {
+            self.follow(power, above, unknown);
+        }
+        let run = self.run;
+        if run.len > blocks(ACCEPT_S) {
+            // Also when the channel was not busy all that time: a level at the
+            // minimum is over it in some blocks and under it in others.
+            return self.learn(run.band, run.above, blocks(CONFIRM_S));
+        }
+        if !self.busy() {
+            return self.end_spell();
+        }
+        self.busy_blocks += 1;
+        if unknown {
+            if self.spell.len() == blocks(ACCEPT_S) {
+                self.spell.pop_front();
+            }
+            self.spell.push_back((power, above));
+        }
+        // Noise has power above the band. Without it this could be a quiet station
+        // straight after a loud one.
+        let noise = run.above > WITHIN * ABOVE_FLOOR;
+        if noise && run.len == blocks(FLOOR_S) && run.louder_before >= blocks(LOUDER_S) {
+            self.learn(run.band, run.above, 1);
+        } else if self.busy_blocks > blocks(ACCEPT_S) {
+            let (band, above) = self.background();
+            self.learn(band, above, blocks(CONFIRM_S));
+        }
+    }
+
+    /// Whether the block is a remembered noise. Noises follow what is heard as them.
+    fn hear_noises(&mut self, power: f32, above: f32) -> bool {
         let away = self.hold / self.block;
         let mut known = false;
         for z in &mut self.noises {
@@ -309,101 +390,86 @@ impl BusyDetector {
                 known = true;
                 // In dB: a sound that swings then ends up with the noise in its middle.
                 z.band *= (power / z.band).powf(TRACK);
-                z.above *= (above / z.above).powf(TRACK);
-                z.back |= z.age >= away;
-                z.age = 0;
-                z.run += 1;
-                z.kept |= z.back && z.run >= confirm;
+                if near(above, z.above) {
+                    z.above *= (above / z.above).powf(TRACK);
+                }
+                z.back |= z.gone >= away;
+                z.gone = 0;
+                z.stay += 1;
+                if z.stay >= z.renew {
+                    z.age = 0;
+                }
+                z.kept |= z.back && z.stay >= blocks(CONFIRM_S);
             } else {
-                z.age += 1;
-                if z.age >= away {
-                    z.run = 0;
+                z.gone += 1;
+                if z.gone >= away {
+                    z.stay = 0;
                 }
             }
         }
-        self.noises.retain(|z| z.age <= if z.kept { keep } else { forget });
-
-        // No known noise, and over the minimum level. One such block alone is not a
-        // signal: where a noise starts or stops, one block holds part of it and fits
-        // nothing, and a squelch clicks as it closes.
-        let odd = power > MIN_RMS * MIN_RMS && !known;
-        let loud = odd && self.odd;
-        self.odd = odd;
-        if loud {
-            self.quiet = 0;
-            self.silent = 0;
-        } else {
-            self.quiet = self.quiet.saturating_add(self.block);
-            self.silent = self.silent.saturating_add(1);
-        }
-        if known {
-            self.run = Run::default();
-            self.recent.clear();
-        } else {
-            self.follow(power, above, odd);
-        }
-        if self.silent.saturating_mul(self.block) >= self.hold {
-            (self.busy_run, self.heard) = (0, (0.0, 0.0, 0));
-            return;
-        }
-        self.busy_run += 1;
-        if odd {
-            let (band, over, n) = self.heard;
-            self.heard = (band + (power as f64).ln(), over + (above as f64).ln(), n + 1);
-        }
-        let run = self.run;
-        // Noise has power above the band. Without it this could be a quiet station
-        // straight after a loud one, or a signal that drops in level.
-        let noise = run.above > WITHIN * ABOVE_FLOOR;
-        if noise && run.len == self.blocks(FLOOR_S) && run.louder_before >= self.blocks(LOUDER_S) {
-            self.learn(run.band, run.above);
-        } else if self.busy_run > self.blocks(ACCEPT_S) {
-            // What is there now if that has held for a second. Otherwise the middle,
-            // in dB, of all that was heard: a sound that swings is then inside
-            // `WITHIN` of it both ways.
-            let (band, over, n) = self.heard;
-            if run.len >= self.blocks(1.0) {
-                self.learn(run.band, run.above);
-            } else if n > 0 {
-                self.learn((band / n as f64).exp() as f32, (over / n as f64).exp() as f32);
-            }
-        }
+        known
     }
 
     /// Adds a block to the run of blocks at one level, or starts a run with it if it
-    /// is `odd`. A block of the run that dips under the minimum level does not end it.
-    fn follow(&mut self, power: f32, above: f32, odd: bool) {
+    /// is `unknown`. A block of the run that dips under the minimum level does not
+    /// end it.
+    fn follow(&mut self, power: f32, above: f32, unknown: bool) {
         let run = &mut self.run;
         if run.len > 0 && near(power, run.band) && near(above, run.above) {
             run.len += 1;
             // The mean of the run, and of its last second once it is longer.
-            let n = run.len.min((1.0 / BLOCK_S) as usize) as f32;
+            let n = run.len.min(blocks(1.0)) as f32;
             run.band += (power - run.band) / n;
             run.above += (above - run.above) / n;
-        } else if odd {
-            let louder_before = self.recent.iter().filter(|&&(b, a)| b > WITHIN * power && near(a, above)).count();
-            *run = Run { band: power, above, len: 1, louder_before };
+        } else if unknown {
+            // A burst adds some power above the band to what its carrier leaves
+            // there, so the louder sound may have more of it, not less.
+            let louder = |&&(b, a): &&(f32, f32)| b > LOUDER * power && a * WITHIN > above;
+            *run = Run { band: power, above, len: 1, louder_before: self.recent.iter().filter(louder).count() };
         } else {
-            *run = Run::default();
-            self.recent.clear();
-            return;
+            return self.end_run();
         }
-        if self.recent.len() == (FLOOR_S / BLOCK_S).round() as usize {
+        if self.recent.len() == blocks(FLOOR_S) {
             self.recent.pop_front();
         }
         self.recent.push_back((power, above));
     }
 
+    /// The background of the busy spell: of its blocks with the most power above the
+    /// band (within `WITHIN` of the 90th percentile), the `BACKGROUND` quantile of
+    /// the power in the band, and the median above it. With hiss and bursts in the
+    /// spell that is the hiss, whichever is louder in the band.
+    fn background(&self) -> (f32, f32) {
+        let quantile = |v: &mut Vec<f32>, q: f32| {
+            v.sort_by(f32::total_cmp);
+            v[(q * (v.len() - 1) as f32) as usize]
+        };
+        let top = quantile(&mut self.spell.iter().map(|x| x.1).collect(), 0.9);
+        let unquieted = || self.spell.iter().filter(|x| x.1 * WITHIN > top);
+        let band = quantile(&mut unquieted().map(|x| x.0).collect(), BACKGROUND);
+        (band, quantile(&mut unquieted().map(|x| x.1).collect(), 0.5))
+    }
+
     /// Takes a sound for a noise: the channel is idle at once.
-    fn learn(&mut self, band: f32, above: f32) {
+    fn learn(&mut self, band: f32, above: f32, renew: usize) {
         if self.noises.len() == MAX_NOISES {
-            // The one least worth keeping: not confirmed, then longest unheard.
+            // The one least worth keeping: not confirmed, then nearest to forgotten.
             let i = (0..MAX_NOISES).min_by_key(|&i| (self.noises[i].kept, usize::MAX - self.noises[i].age)).unwrap();
             self.noises.swap_remove(i);
         }
-        self.noises.push(Noise { band, above, age: 0, run: 0, back: false, kept: false });
+        self.noises.push(Noise { band, above, gone: 0, stay: 0, age: 0, renew, back: false, kept: false });
         self.quiet = usize::MAX / 2;
-        (self.busy_run, self.heard) = (0, (0.0, 0.0, 0));
+        self.end_spell();
+        self.end_run();
+    }
+
+    /// The channel is idle. A run of blocks at one level may go on: see `ACCEPT_S`.
+    fn end_spell(&mut self) {
+        self.busy_blocks = 0;
+        self.spell.clear();
+    }
+
+    fn end_run(&mut self) {
         self.run = Run::default();
         self.recent.clear();
     }
@@ -669,7 +735,7 @@ mod tests {
         for (gain, open) in GAINS.into_iter().flat_map(|g| [false, true].map(|o| (g, o))) {
             let mut seed = 8;
             let mut d = narrow();
-            d.push(&noise(&mut seed, if open { gain * HISS } else { 0.0 }, 3.0));
+            d.push(&noise(&mut seed, if open { gain * HISS } else { 0.0 }, ACCEPT_S + 1.0));
             let signal = trace(&mut d, &on_carrier(&mut seed, gain, 0.1, 5.0));
             let idle = signal[3..].iter().filter(|&&b| !b).count();
             assert_eq!(idle, 0, "gain {gain}, squelch open {open}: idle for {} ms of the signal", 10 * idle);
@@ -684,7 +750,7 @@ mod tests {
         for dead_s in [0.0, 0.2, 1.0] {
             let mut seed = 9;
             let mut d = narrow();
-            d.push(&noise(&mut seed, GAIN * HISS, 3.0));
+            d.push(&noise(&mut seed, GAIN * HISS, ACCEPT_S + 1.0));
             d.push(&noise(&mut seed, GAIN * QUIETED, dead_s));
             let signal = trace(&mut d, &on_carrier(&mut seed, GAIN, 0.02 / GAIN, 1.0));
             let idle = signal[3..].iter().filter(|&&b| !b).count();
@@ -767,16 +833,94 @@ mod tests {
     }
 
     #[test]
-    fn a_sound_that_swings_is_not_busy_for_good() {
-        // 10 dB peak to peak at 2 Hz: no run of blocks at one level.
+    fn a_noise_that_wavers_is_learned() {
+        // 6 dB peak to peak at 2 Hz: no run of blocks at one level.
         let mut d = narrow();
         d.push(&vec![0.0; FS as usize]);
         let w = 2.0 * std::f32::consts::PI * 2.0 / FS;
         let audio: Vec<f32> =
-            tone(0.1, 60.0).iter().enumerate().map(|(i, x)| x * 10f32.powf(0.25 * (i as f32 * w).sin())).collect();
+            tone(0.1, 60.0).iter().enumerate().map(|(i, x)| x * 10f32.powf(0.15 * (i as f32 * w).sin())).collect();
         let t = trace(&mut d, &audio);
         let late = busy_ms(&t[t.len() / 2..]);
-        assert!(late < 3000, "busy for {late} ms of the last 30 s");
+        assert!(late < 1000, "busy for {late} ms of the last 30 s");
+    }
+
+    #[test]
+    fn traffic_before_the_hiss_is_known_teaches_the_hiss() {
+        // Bursts quieter in the band than the hiss, from 3 s after start-up.
+        const GAIN: f32 = 3.0;
+        let mut seed = 24;
+        let mut d = narrow();
+        d.push(&noise(&mut seed, GAIN * HISS, 3.0));
+        let mut last = (vec![], vec![]);
+        for _ in 0..12 {
+            let burst = trace(&mut d, &on_carrier(&mut seed, GAIN, 0.02 / GAIN, 2.0));
+            last = (burst, trace(&mut d, &noise(&mut seed, GAIN * HISS, 1.0)));
+        }
+        assert!(last.0[3..].iter().all(|&b| b), "idle during a burst");
+        assert!(busy_ms(&last.1) <= HOLD_MS, "hiss busy for {} ms after a burst", busy_ms(&last.1));
+    }
+
+    #[test]
+    fn bursts_after_a_long_signal_are_heard_again() {
+        // The long signal was taken for a noise. Bursts at its level do not keep it.
+        let mut d = narrow();
+        d.push(&vec![0.0; FS as usize]);
+        d.push(&tone(0.1, ACCEPT_S + 2.0));
+        let mut last = vec![];
+        for _ in 0..8 {
+            d.push(&vec![0.0; 2 * FS as usize]);
+            last = trace(&mut d, &tone(0.1, 2.0));
+        }
+        assert!(last[3..].iter().all(|&b| b), "idle during a burst {} s after the long signal", 8 * 4);
+    }
+
+    #[test]
+    fn hiss_heard_once_is_remembered_while_someone_talks() {
+        let mut seed = 25;
+        let mut d = narrow();
+        d.push(&noise(&mut seed, HISS, ACCEPT_S + 1.0));
+        // 30 s at two levels, like speech: never idle for long.
+        for _ in 0..75 {
+            d.push(&on_carrier(&mut seed, 1.0, 0.3, 0.2));
+            d.push(&on_carrier(&mut seed, 1.0, 0.05, 0.2));
+        }
+        let back = trace(&mut d, &noise(&mut seed, HISS, 5.0));
+        assert!(busy_ms(&back) <= HOLD_MS, "hiss busy for {} ms after a long transmission", busy_ms(&back));
+    }
+
+    #[test]
+    fn a_whistle_above_the_band_is_not_busy_on_known_hiss() {
+        let mut seed = 26;
+        let mut d = narrow();
+        d.push(&noise(&mut seed, HISS, ACCEPT_S + 1.0));
+        let hiss = noise(&mut seed, HISS, 5.0);
+        let with = trace(&mut d, &add(&hiss, &tone_hz(8000.0, 0.1, 5.0)));
+        let after = trace(&mut d, &noise(&mut seed, HISS, 5.0));
+        assert_eq!((busy_ms(&with), busy_ms(&after)), (0, 0));
+    }
+
+    #[test]
+    fn a_level_at_the_minimum_is_learned() {
+        // White noise that is at MIN_RMS in the narrow band: over it in half the blocks.
+        let mut seed = 27;
+        let mut d = narrow();
+        let t = trace(&mut d, &noise(&mut seed, 0.0327, 40.0));
+        let late = busy_ms(&t[2500..]);
+        assert_eq!(late, 0, "busy for {late} ms of the last 15 s");
+    }
+
+    #[test]
+    fn bursts_that_we_answer_do_not_add_up_to_a_noise() {
+        let mut d = narrow();
+        d.push(&vec![0.0; FS as usize]);
+        for i in 0..8 {
+            let burst = trace(&mut d, &tone(0.1, 3.0));
+            assert!(burst[SETTLE_BLOCKS + 4..].iter().all(|&b| b), "idle during burst {i}");
+            d.push(&vec![0.0; (0.05 * FS) as usize]);
+            d.resume();
+            d.push(&vec![0.0; (0.2 * FS) as usize]);
+        }
     }
 
     #[test]
