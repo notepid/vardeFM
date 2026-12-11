@@ -864,7 +864,9 @@ fn measure_reads_the_timeline() {
 fn block_powers(mut chain: Chain, audio: &[f32], range: Range<usize>) -> Vec<f32> {
     let y: Vec<f32> = audio.iter().map(|&x| chain.process(x)).collect();
     y[range]
-        .chunks_exact(480)
+        .as_chunks::<480>()
+        .0
+        .iter()
         .map(|b| {
             let m = b.iter().sum::<f32>() / b.len() as f32;
             b.iter().map(|x| (x - m) * (x - m)).sum::<f32>() / b.len() as f32
