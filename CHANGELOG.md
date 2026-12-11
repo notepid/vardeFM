@@ -20,6 +20,16 @@ On-air compatible with 0.3.0 to 0.3.3: only retry timing changed.
   names.
 
 ### Fixed
+- **No more "audio input/output error: A buffer underrun or overrun occurred."** On
+  Linux, a sound card opened directly (e.g. `plughw:CARD=...`) got 5 ms periods with
+  only two in the ring buffer, so any small scheduling delay dropped audio, even on a
+  silent channel: with an IC-9700's USB codec, 45 input and about 1000 output errors a
+  minute. The sound card now runs with 20 ms periods (or the nearest the device allows),
+  and no errors were seen in the same test. Received audio reaches the modem up to
+  about 20 ms later. PTT release is now timed from when the last sample has played, not
+  from when it was handed to the sound card, so `--txtail` does not lose time to the
+  larger buffer. `modem`, `monitor` and `tone` print
+  the sound card period at startup.
 - **Both ends sending at the same moment no longer lose the session.** A station that
   keys up is heard as a busy channel only about half a second later. When both ends of
   a direct session started a burst within that time, both retried after the same wait

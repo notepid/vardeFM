@@ -3,7 +3,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use vardefm_audio::{open_input, open_output, Channel, RATE};
+use vardefm_audio::{open_input, open_output, period_note, Channel, RATE};
 use vardefm_modem::{Modem, OfdmParams, Receiver, RxBurst, LEVELS};
 use vardefm_ptt::PttSpec;
 use vardefm_tnc::level::{meter_line, LevelMeter, Verdict};
@@ -93,9 +93,11 @@ pub fn tone(audio_out: Option<&str>, channel: Channel, spec: &str, freq: f32, le
     let mut ptt = vardefm_ptt::open(&spec).map_err(e)?;
     let mut out = open_output(audio_out, channel).map_err(e)?;
     println!(
-        "Tone {freq} Hz at {:.1} dBFS on '{}' for {seconds} s, PTT {}",
+        "Tone {freq} Hz at {:.1} dBFS on '{}' ({} Hz{}) for {seconds} s, PTT {}",
         20.0 * level.log10(),
         out.name,
+        out.device_rate,
+        period_note(out.period_frames, out.device_rate),
         ptt.describe()
     );
     println!("Set the sound card or radio level so this tone gives full FM deviation:");
@@ -137,7 +139,12 @@ pub fn monitor(audio_in: Option<&str>, channel: Channel, mode: &str) -> Res {
     let mut rx = Receiver::new(modem);
     let input = open_input(audio_in, channel).map_err(e)?;
     let stop = stop_flag();
-    println!("Listening on '{}' ({} Hz). Ctrl-C to stop.", input.name, input.device_rate);
+    println!(
+        "Listening on '{}' ({} Hz{}). Ctrl-C to stop.",
+        input.name,
+        input.device_rate,
+        period_note(input.period_frames, input.device_rate)
+    );
     println!("Aim for received modem audio peaks around -6 dBFS, never at 0 dBFS (clipping).");
     let mut meter = LevelMeter::new(RATE as usize / 2);
     let mut pos = 0u64;
