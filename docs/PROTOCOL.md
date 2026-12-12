@@ -78,10 +78,10 @@ The reference receiver:
    the same way.
 
    Steps 1 and 2 are the default detector. The receiver can instead
-   (`Detector::MatchedFilter`) cross-correlate the audio with the known waveform of
-   preambles A and B (a matched filter, normalized by the audio's energy) and take the
-   largest value within one symbol of the first that exceeds 0.4. Nothing on the air
-   changes.
+   (`Detector::MatchedFilter`) cross-correlate the high-passed audio of step 1 with the
+   known waveform of preambles A and B, filtered the same way (a matched filter,
+   normalized by the audio's energy), and take the largest value within one symbol of
+   the first that exceeds 0.4. Nothing on the air changes.
 3. Places the FFT window mid cyclic prefix, which absorbs clock drift of ±ncp/2 samples
    over the frame.
 4. Estimates the channel from preamble B, smoothed across frequency, and decodes the
