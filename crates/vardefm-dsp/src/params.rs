@@ -30,8 +30,8 @@ pub struct OfdmParams {
     pub level_snr_ceiling_db: [f32; 7],
     /// Band the received audio is filtered to before searching for preamble A: an
     /// 8th-order high-pass at the first frequency (Hz) and, if given, a 4th-order
-    /// low-pass at the second. Preamble B is confirmed on the high-passed audio.
-    /// Only the Schmidl-Cox search uses this band; the matched filter does not.
+    /// low-pass at the second. Preamble B is confirmed, and the matched filter searches,
+    /// on the high-passed audio.
     ///
     /// The high-pass attenuates CTCSS tones (67.0-254.1 Hz). A tone adds all its power
     /// to the Schmidl-Cox metric's energy term but only part of it, or a negative

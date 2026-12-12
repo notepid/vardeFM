@@ -115,8 +115,8 @@ pub struct Detection {
     /// the plateau it scanned. `from <= resume <= max(from, rx.len())`, with
     /// `resume == from` when `from` is at or past the end, and `resume > from` when a
     /// frame was found. A caller that drops old audio keeps [`Ofdm::detect_history`]
-    /// samples before `resume`: the next Schmidl-Cox search warms its filters on them,
-    /// and on cold filters a CTCSS tone rings at the search's start.
+    /// samples before `resume`: the next search warms its filters on them, and on cold
+    /// filters a CTCSS tone rings at the search's start.
     pub resume: usize,
 }
 
@@ -331,9 +331,15 @@ impl Ofdm {
         self.detector
     }
 
+    /// The matched filter for preambles A and B, high-passed like the audio. The same
+    /// filter on both sides adds its symmetric autocorrelation, so the peak stays put.
     fn mf(&self) -> &MatchedFilter {
         self.mf.get_or_init(|| {
-            MatchedFilter::new(self.symbol_time(&self.pre_a), self.symbol_time(&self.pre_b), self.p.nfft)
+            let mut hp = Chain::highpass8(self.p.fs, self.p.detect_band_hz.0);
+            let (mut pre_a, mut pre_b) = (self.symbol_time(&self.pre_a), self.symbol_time(&self.pre_b));
+            hp.process_buf(&mut pre_a);
+            hp.process_buf(&mut pre_b);
+            MatchedFilter::new(pre_a, pre_b, self.p.nfft)
         })
     }
 
@@ -498,9 +504,8 @@ impl Ofdm {
     /// within float rounding of `MF_THRESHOLD`, or for two peaks in the window within
     /// float rounding of each other, where the other one may win.
     ///
-    /// Samples are expected within a sound card's range. From about 1e34 the f32 FFT
-    /// loses the correlation of the block they fall in, which can then give a false
-    /// detection (whose header fails) or none.
+    /// Samples are clamped to [`MAX_SAMPLE`](crate::MAX_SAMPLE), so none can overflow
+    /// the FFT.
     fn detect_mf(&self, rx: &[f32], from: usize) -> Detection {
         let l = self.p.symbol_len();
         let mut peak: Option<(usize, f32, usize)> = None;
@@ -541,8 +546,9 @@ impl Ofdm {
         peak
     }
 
-    /// The normalized correlation of the preamble template with `rx` at every window
-    /// start `from + d`, in order, passed to `visit(d, value)` until it returns false.
+    /// The normalized correlation of the preamble template with the high-passed `rx` at
+    /// every window start `from + d`, in order, passed to `visit(d, value)` until it
+    /// returns false.
     fn mf_scan(&self, rx: &[f32], from: usize, mut visit: impl FnMut(usize, f32) -> bool) {
         let mf = self.mf();
         let t = mf.len;
@@ -551,29 +557,44 @@ impl Ofdm {
         let Some(count) = rx.len().checked_sub(from).and_then(|r| (r + 1).checked_sub(t)) else {
             return;
         };
-        let x = &rx[from..];
-        // A NaN or infinity would spoil a whole FFT block and the running energy, so
-        // it counts as silence.
-        let at = |i: usize| x.get(i).copied().filter(|v| v.is_finite()).unwrap_or(0.0);
-        let sq = |i: usize| (at(i) as f64).powi(2);
+        // Not `sanitize` alone: an infinity clamped would ring through the filter.
+        let clean = |v: f32| if v.is_finite() { sanitize(v) } else { 0.0 };
+        let (fs, lo) = (self.p.fs, self.p.detect_band_hz.0);
+        let mut hp = Chain::highpass8(fs, lo);
+        for &v in &rx[from.saturating_sub(detect_warmup(fs, lo))..from] {
+            hp.process(clean(v));
+        }
+        let src = &rx[from..];
+        // The block's high-passed audio; the `t - 1` samples blocks share are carried over.
+        let mut x = vec![0f32; n];
         // Windows quieter than -90 dBFS RMS, exact silence among them, score 0 rather
         // than whatever rounding leaves in the running energy.
         let floor = 1e-9 * t as f64;
         let mut buf = vec![Complex32::new(0.0, 0.0); n];
         let mut start = 0;
         while start < count {
-            for (i, c) in buf.iter_mut().enumerate() {
-                *c = Complex32::new(at(start + i), 0.0);
+            let carried = if start == 0 {
+                0
+            } else {
+                x.copy_within(hop.., 0);
+                t - 1
+            };
+            for (i, y) in x.iter_mut().enumerate().skip(carried) {
+                *y = src.get(start + i).map_or(0.0, |&v| hp.process(clean(v)));
+            }
+            let sq = |i: usize| (x[i] as f64).powi(2);
+            for (c, &v) in buf.iter_mut().zip(&x) {
+                *c = Complex32::new(v, 0.0);
             }
             mf.fft.process(&mut buf);
             buf.iter_mut().zip(&mf.spec).for_each(|(c, s)| *c *= s);
             mf.ifft.process(&mut buf);
             // Window energy, exact at each block start and then updated sample by sample.
-            let mut energy: f64 = (start..start + t).map(sq).sum();
+            let mut energy: f64 = (0..t).map(sq).sum();
             for (j, c) in buf.iter().take(hop.min(count - start)).enumerate() {
                 let d = start + j;
                 if j > 0 {
-                    energy += sq(d + t - 1) - sq(d - 1);
+                    energy += sq(j + t - 1) - sq(j - 1);
                 }
                 let v = if energy > floor { c.re.abs() / (mf.norm * energy.sqrt() as f32) } else { 0.0 };
                 if !visit(d, v) {
@@ -589,8 +610,8 @@ impl Ofdm {
         self.detect_traced(rx, from, |_| {})
     }
 
-    /// Samples before `from` that a Schmidl-Cox search reads to settle its filters.
-    /// A caller that drops old audio should keep this much before where it searches next.
+    /// Samples before `from` that a search reads to settle its filters. A caller that
+    /// drops old audio should keep this much before where it searches next.
     pub fn detect_history(&self) -> usize {
         detect_warmup(self.p.fs, self.p.detect_band_hz.0)
     }
