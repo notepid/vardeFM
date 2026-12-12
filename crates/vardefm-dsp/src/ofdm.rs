@@ -2,7 +2,8 @@
 //!
 //! Frame layout: `[preamble A][preamble B][data symbol 0] ... [data symbol n-1]`
 //! - Preamble A uses only even FFT bins, so its time signal repeats every nfft/2
-//!   samples. The receiver finds it with a Schmidl-Cox autocorrelation.
+//!   samples. By default the receiver finds it with a Schmidl-Cox autocorrelation;
+//!   a matched filter for preambles A and B is the alternative ([`Detector`]).
 //! - Preamble B is a known BPSK symbol on every carrier. It gives exact timing
 //!   (cross-correlation) and the initial channel estimate.
 //! - Data symbols carry scattered pilots used to track gain, phase and timing drift
@@ -14,7 +15,7 @@ use crate::prng::Prng;
 use num_complex::Complex32;
 use rustfft::{Fft, FftPlanner};
 use std::f32::consts::SQRT_2;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 const PILOT_TABLE_LEN: usize = 32;
 const DETECT_THRESHOLD: f64 = 0.3;
@@ -53,6 +54,12 @@ const MIN_FAR_PREAMBLE_CORR: f32 = 0.45;
 /// noise scale. Normal symbols almost never get there (the per-symbol estimate averages
 /// 18-24 real noise samples).
 const SCALE_THRESHOLD: f32 = 2.0;
+/// Normalized correlation with preambles A and B that marks a burst for the matched
+/// filter. Noise peaks at about 0.3 in `detector_eval`; the modem's own data symbols
+/// come closest, and a crossing there costs one header that fails its CRC. A shorter
+/// template correlates more strongly with noise, so a new mode must pass
+/// `matched_filter_stays_below_threshold_on_unseen_noise`.
+pub const MF_THRESHOLD: f32 = 0.4;
 /// TX low-pass cutoff relative to the top carrier frequency.
 const TX_LOWPASS_FACTOR: f32 = 1.15;
 /// Clip-and-filter passes before the final clamp.
@@ -64,14 +71,17 @@ pub enum Detector {
     /// Schmidl-Cox autocorrelation of preamble A, confirmed by preamble B.
     #[default]
     SchmidlCox,
+    /// Normalized cross-correlation with the known waveform of preambles A and B.
+    MatchedFilter,
 }
 
 impl Detector {
-    pub const ALL: [Detector; 1] = [Self::SchmidlCox];
+    pub const ALL: [Detector; 2] = [Self::SchmidlCox, Self::MatchedFilter];
 
     pub fn name(self) -> &'static str {
         match self {
             Self::SchmidlCox => "sc",
+            Self::MatchedFilter => "mf",
         }
     }
 }
@@ -100,13 +110,49 @@ pub struct Detection {
     /// Where the body of preamble B starts, if a frame was found.
     pub at: Option<usize>,
     /// Where a caller searches on from: after a found frame whose header fails, or
-    /// once more audio has arrived. Schmidl-Cox resumes at its detection, which can
-    /// lie past the end of the plateau it scanned. `from <= resume <= max(from,
-    /// rx.len())`, with `resume == from` when `from` is at or past the end, and
-    /// `resume > from` when a frame was found. A caller that drops old audio keeps
-    /// [`Ofdm::detect_history`] samples before `resume`: the next search warms its
-    /// filters on them, and on cold filters a CTCSS tone rings at the search's start.
+    /// once more audio has arrived. The matched filter has computed every window
+    /// before it. Schmidl-Cox resumes at its detection, which can lie past the end of
+    /// the plateau it scanned. `from <= resume <= max(from, rx.len())`, with
+    /// `resume == from` when `from` is at or past the end, and `resume > from` when a
+    /// frame was found. A caller that drops old audio keeps [`Ofdm::detect_history`]
+    /// samples before `resume`: the next Schmidl-Cox search warms its filters on them,
+    /// and on cold filters a CTCSS tone rings at the search's start.
     pub resume: usize,
+}
+
+/// Matched filter for preambles A and B, evaluated by FFT (overlap-save).
+struct MatchedFilter {
+    /// Template length: preambles A and B with their cyclic prefixes.
+    len: usize,
+    /// Where the body of preamble B starts, from the start of the template.
+    b_body: usize,
+    /// Square root of the template energy.
+    norm: f32,
+    fft: Arc<dyn Fft<f32>>,
+    ifft: Arc<dyn Fft<f32>>,
+    /// Conjugate spectrum of the zero-padded template, scaled by 1/FFT size.
+    spec: Vec<Complex32>,
+}
+
+impl MatchedFilter {
+    /// `pre_a` and `pre_b` are whole symbols as sent: cyclic prefix, then an nfft-sample
+    /// body.
+    fn new(pre_a: Vec<f32>, pre_b: Vec<f32>, nfft: usize) -> Self {
+        let b_body = pre_a.len() + pre_b.len() - nfft;
+        let tpl = [pre_a, pre_b].concat();
+        let len = tpl.len();
+        // At least twice the template, so each block yields more outputs than it costs.
+        let n = (2 * len).next_power_of_two();
+        let mut planner = FftPlanner::new();
+        let fft = planner.plan_fft_forward(n);
+        let ifft = planner.plan_fft_inverse(n);
+        let norm = tpl.iter().map(|x| x * x).sum::<f32>().sqrt();
+        let mut spec: Vec<Complex32> = tpl.into_iter().map(|v| Complex32::new(v, 0.0)).collect();
+        spec.resize(n, Complex32::new(0.0, 0.0));
+        fft.process(&mut spec);
+        spec.iter_mut().for_each(|c| *c = c.conj() / n as f32);
+        Self { len, b_body, norm, fft, ifft, spec }
+    }
 }
 
 /// One OFDM symbol (cyclic prefix + body) from carrier values, with the TX tilt `gains`.
@@ -132,6 +178,8 @@ pub struct Ofdm {
     pub p: OfdmParams,
     /// Burst detector used by [`Ofdm::detect`].
     detector: Detector,
+    /// Built on first use, so a modem detecting with Schmidl-Cox never plans its FFTs.
+    mf: OnceLock<MatchedFilter>,
     fft: Arc<dyn Fft<f32>>,
     ifft: Arc<dyn Fft<f32>>,
     /// Carrier indices (0..num_carriers) that hold pilots.
@@ -259,6 +307,7 @@ impl Ofdm {
         Self {
             p,
             detector: Detector::default(),
+            mf: OnceLock::new(),
             fft,
             ifft,
             pilot_idx,
@@ -280,6 +329,12 @@ impl Ofdm {
     /// The detector [`Ofdm::detect`] uses.
     pub fn detector(&self) -> Detector {
         self.detector
+    }
+
+    fn mf(&self) -> &MatchedFilter {
+        self.mf.get_or_init(|| {
+            MatchedFilter::new(self.symbol_time(&self.pre_a), self.symbol_time(&self.pre_b), self.p.nfft)
+        })
     }
 
     /// Leader symbols sent for a leader of at least `leader_s` seconds.
@@ -418,12 +473,115 @@ impl Ofdm {
                 let rescan = 3 * self.p.symbol_len() + 2 * self.p.nfft;
                 Detection { at, resume: at.unwrap_or(from.max(rx.len().saturating_sub(rescan))) }
             }
+            Detector::MatchedFilter => self.detect_mf(rx, from),
         };
         // Checked in every build: a caller that searches on from `resume` after a
         // detection would loop forever if it did not move on, so fail instead.
         assert!(found.resume >= from && found.resume <= rx.len(), "{detector}: {found:?} from {from}");
         assert!(found.at.is_none() || found.resume > from, "{detector}: {found:?} from {from}");
         found
+    }
+
+    /// The FM audio channel has no frequency offset, so the known waveform correlates
+    /// coherently. Unlike Schmidl-Cox this never multiplies noise by noise, so it keeps
+    /// working at a lower signal-to-noise ratio.
+    ///
+    /// The first position above `MF_THRESHOLD` opens a search window one symbol long
+    /// (preamble A repeats every nfft/2 samples, so a side peak can cross first); the
+    /// largest correlation in it is the frame, and the search resumes just past the
+    /// window. If the window does not fit in `rx`, nothing is found and the search
+    /// resumes where the window opened, so that a streaming caller tries again with
+    /// more audio.
+    ///
+    /// The correlation is computed in FFT blocks that start at `from`, so a later call
+    /// with another `from` rounds it differently. That can only matter for a value
+    /// within float rounding of `MF_THRESHOLD`, or for two peaks in the window within
+    /// float rounding of each other, where the other one may win.
+    ///
+    /// Samples are expected within a sound card's range. From about 1e34 the f32 FFT
+    /// loses the correlation of the block they fall in, which can then give a false
+    /// detection (whose header fails) or none.
+    fn detect_mf(&self, rx: &[f32], from: usize) -> Detection {
+        let l = self.p.symbol_len();
+        let mut peak: Option<(usize, f32, usize)> = None;
+        let mut found = None;
+        // The first window start not yet computed.
+        let mut next = 0;
+        self.mf_scan(rx, from, |d, v| {
+            next = d + 1;
+            if let Some((first, best, at)) = &mut peak {
+                if v > *best {
+                    (*best, *at) = (v, d);
+                }
+                if d - *first >= l {
+                    found = Some(from + *at + self.mf().b_body);
+                    return false;
+                }
+            } else if v > MF_THRESHOLD {
+                peak = Some((d, v, d));
+            }
+            true
+        });
+        let resume = match (found, peak) {
+            (None, Some((first, _, _))) => first,
+            _ => next,
+        };
+        Detection { at: found, resume: from + resume }
+    }
+
+    /// The largest matched-filter correlation anywhere in `rx`, 0 to 1. On audio
+    /// without a burst, its distance below `MF_THRESHOLD` is the detector's margin
+    /// against false detections.
+    pub fn mf_peak(&self, rx: &[f32]) -> f32 {
+        let mut peak = 0f32;
+        self.mf_scan(rx, 0, |_, v| {
+            peak = peak.max(v);
+            true
+        });
+        peak
+    }
+
+    /// The normalized correlation of the preamble template with `rx` at every window
+    /// start `from + d`, in order, passed to `visit(d, value)` until it returns false.
+    fn mf_scan(&self, rx: &[f32], from: usize, mut visit: impl FnMut(usize, f32) -> bool) {
+        let mf = self.mf();
+        let t = mf.len;
+        let n = mf.spec.len();
+        let hop = n - t + 1;
+        let Some(count) = rx.len().checked_sub(from).and_then(|r| (r + 1).checked_sub(t)) else {
+            return;
+        };
+        let x = &rx[from..];
+        // A NaN or infinity would spoil a whole FFT block and the running energy, so
+        // it counts as silence.
+        let at = |i: usize| x.get(i).copied().filter(|v| v.is_finite()).unwrap_or(0.0);
+        let sq = |i: usize| (at(i) as f64).powi(2);
+        // Windows quieter than -90 dBFS RMS, exact silence among them, score 0 rather
+        // than whatever rounding leaves in the running energy.
+        let floor = 1e-9 * t as f64;
+        let mut buf = vec![Complex32::new(0.0, 0.0); n];
+        let mut start = 0;
+        while start < count {
+            for (i, c) in buf.iter_mut().enumerate() {
+                *c = Complex32::new(at(start + i), 0.0);
+            }
+            mf.fft.process(&mut buf);
+            buf.iter_mut().zip(&mf.spec).for_each(|(c, s)| *c *= s);
+            mf.ifft.process(&mut buf);
+            // Window energy, exact at each block start and then updated sample by sample.
+            let mut energy: f64 = (start..start + t).map(sq).sum();
+            for (j, c) in buf.iter().take(hop.min(count - start)).enumerate() {
+                let d = start + j;
+                if j > 0 {
+                    energy += sq(d + t - 1) - sq(d - 1);
+                }
+                let v = if energy > floor { c.re.abs() / (mf.norm * energy.sqrt() as f32) } else { 0.0 };
+                if !visit(d, v) {
+                    return;
+                }
+            }
+            start += hop;
+        }
     }
 
     /// Schmidl-Cox search, the original detector.
@@ -1258,6 +1416,7 @@ mod tests {
         // A new variant needs an arm here, and its index only fits if `ALL` grew.
         let index = |d: Detector| match d {
             Detector::SchmidlCox => 0,
+            Detector::MatchedFilter => 1,
         };
         for (i, d) in Detector::ALL.into_iter().enumerate() {
             assert_eq!(index(d), i, "{d}");
