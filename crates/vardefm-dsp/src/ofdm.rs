@@ -1378,6 +1378,20 @@ mod tests {
     }
 
     #[test]
+    fn schmidl_cox_does_not_build_the_matched_filter() {
+        for p in OfdmParams::all() {
+            let ofdm = Ofdm::new(p);
+            let data = random_frame(&ofdm, Modulation::Qpsk, 4, 2);
+            let rx = ofdm.modulate_with_leader(&data, 0.1);
+            assert!(ofdm.detect(&rx, 0).at.is_some(), "{}: nothing found", ofdm.p.name);
+            assert!(ofdm.mf.get().is_none(), "{}: Schmidl-Cox built the matched filter", ofdm.p.name);
+            let ofdm = ofdm.with_detector(Detector::MatchedFilter);
+            assert!(ofdm.detect(&rx, 0).at.is_some(), "{}: nothing found", ofdm.p.name);
+            assert!(ofdm.mf.get().is_some(), "{}", ofdm.p.name);
+        }
+    }
+
+    #[test]
     fn every_detector_ignores_polarity() {
         // Some radios invert the audio. Exactly the same sample either way.
         for p in OfdmParams::all() {
@@ -1411,6 +1425,49 @@ mod tests {
     }
 
     #[test]
+    fn matched_filter_keeps_the_best_peak_in_its_window() {
+        // A weaker match that crosses the threshold first, half a symbol before the
+        // frame, must not win; and a buffer that ends before the window is complete
+        // must give no detection rather than the weaker match.
+        for p in OfdmParams::all() {
+            let ofdm = Ofdm::new(p);
+            let (l, ncp) = (ofdm.p.symbol_len(), ofdm.p.ncp);
+            let tpl = [ofdm.symbol_time(&ofdm.pre_a), ofdm.symbol_time(&ofdm.pre_b)].concat();
+            let start = 4 * l;
+            let decoy = start - l / 2;
+            let mut rx = vec![0.0; start + tpl.len() + 4 * l];
+            let mut rng = Prng::new(21);
+            // The decoy: the template buried in noise, so it correlates well but not fully.
+            for (i, &v) in tpl.iter().enumerate() {
+                rx[decoy + i] += v + 1.0 * rng.uniform();
+            }
+            for (i, &v) in tpl.iter().enumerate() {
+                rx[start + i] += v;
+            }
+            let mut values = Vec::new();
+            ofdm.mf_scan(&rx, 0, |d, v| {
+                values.push(v);
+                d < start + l
+            });
+            let first = values.iter().position(|&v| v > MF_THRESHOLD).expect("nothing crosses");
+            let name = ofdm.p.name;
+            assert!(first < start - l / 4, "{name}: the decoy does not cross first ({first}, frame at {start})");
+            assert!(values[first] < values[start], "{name}: the decoy is not the weaker match");
+            let want = Detection { at: Some(start + l + ncp), resume: first + l + 1 };
+            assert_eq!(ofdm.detect_mf(&rx, 0), want, "{name}: full buffer");
+            // Enough audio for the decoy's correlation but not for the frame's: the
+            // search resumes where the window opened.
+            let cut = Detection { at: None, resume: first };
+            assert_eq!(ofdm.detect_mf(&rx[..first + tpl.len() + 10], 0), cut, "{name}: buffer cut in the window");
+            // The window is complete once its last start, `first + l`, fits: one
+            // sample short of that finds nothing, and with it the frame is found.
+            let edge = first + tpl.len() + l;
+            assert_eq!(ofdm.detect_mf(&rx[..edge - 1], 0), cut, "{name}: buffer one sample short of the window");
+            assert_eq!(ofdm.detect_mf(&rx[..edge], 0), want, "{name}: buffer just holding the window");
+        }
+    }
+
+    #[test]
     fn detector_list_is_complete() {
         // A variant missing from `ALL` could not be chosen, benchmarked or evaluated.
         // A new variant needs an arm here, and its index only fits if `ALL` grew.
@@ -1424,6 +1481,45 @@ mod tests {
         }
         let max = Detector::ALL.into_iter().map(index).max();
         assert_eq!(max, Some(Detector::ALL.len() - 1));
+    }
+
+    #[test]
+    fn matched_filter_recovers_from_bad_samples_silence_and_long_noise() {
+        for p in OfdmParams::all() {
+            let fs = p.fs as usize;
+            let ofdm = Ofdm::new(p);
+            let data = random_frame(&ofdm, Modulation::Qpsk, 20, 5);
+            // A weak burst, to check that loud audio before it leaves no trace.
+            let burst: Vec<f32> = ofdm.modulate_with_leader(&data, 0.1).iter().map(|v| 0.01 * v).collect();
+            let mut alone = vec![0.0; 1000];
+            alone.extend(&burst);
+            let at = ofdm.detect_mf(&alone, 0).at.expect("mf found nothing");
+
+            // Two minutes of full-scale noise with NaN and infinities in it, then a
+            // minute of exact silence, then the burst.
+            let mut rng = Prng::new(7);
+            let mut rx: Vec<f32> = (0..120 * fs).map(|_| rng.uniform()).collect();
+            for (i, v) in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, f32::NAN].into_iter().enumerate() {
+                rx[(i + 1) * 25 * fs] = v;
+            }
+            rx.extend(vec![0.0; 60 * fs]);
+            let offset = rx.len();
+            rx.extend(&alone);
+            let name = ofdm.p.name;
+            assert_eq!(ofdm.detect_mf(&rx, 0).at, Some(offset + at), "{name}: burst after noise and silence");
+            assert!(ofdm.detect_mf(&rx[..offset], 0).at.is_none(), "{name}: detection in the noise and silence");
+            assert!(ofdm.mf_peak(&rx[..offset]) < MF_THRESHOLD, "{name}: peak in the noise and silence");
+
+            // Bad samples count as silence, so those right around the preambles cost
+            // nothing. The first sample after the template is always in the FFT block
+            // that finds the burst.
+            let (l, ncp) = (ofdm.p.symbol_len(), ofdm.p.ncp);
+            let tpl_start = at - l - ncp;
+            let mut rx = alone.clone();
+            rx[tpl_start - 1] = f32::INFINITY;
+            rx[tpl_start + 2 * l] = f32::NAN;
+            assert_eq!(ofdm.detect_mf(&rx, 0).at, Some(at), "{name}: bad samples before the burst");
+        }
     }
 
     fn random_frame(ofdm: &Ofdm, m: Modulation, nsym: usize, seed: u32) -> Vec<Vec<Complex32>> {
