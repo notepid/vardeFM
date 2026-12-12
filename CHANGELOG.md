@@ -6,6 +6,12 @@ run the same minor version.
 
 ## [Unreleased]
 
+### Changed
+- `docs/RADIO.md` and `packaging/README.md` explain how to set the transmit level
+  exactly with an SDR and a carrier null. The old level advice left wide (3 kHz)
+  stations about 20 % low. The RADIO.md setup steps no longer suggest adjusting
+  `--tx-gain` while sending `tone`, which had no effect. (#98)
+
 ## [0.3.3] - 2026-12-06
 
 On-air compatible with 0.3.0 to 0.3.2; see the note on mixed versions under "Connecting

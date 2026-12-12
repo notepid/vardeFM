@@ -65,7 +65,7 @@ your user needs to be in group `gpio` (the default user already is):
    Otherwise send a full-scale tone into a dummy load or a quiet frequency and
    adjust the sound card's output level (Windows sound settings / `alsamixer`),
    or the radio's data/mic gain until a deviation meter shows the target.
-   (`tone` ignores the modem's `--tx-gain`, which multiplies the modem's output
+   (`tone` has no `--tx-gain`. The modem's `--tx-gain` multiplies its output
    on top of this level: leave it at 1 when you calibrate with `tone`.)
    Without a deviation meter or SDR, start low and raise it until a second
    radio's `monitor` shows a clean, steady level.
