@@ -108,9 +108,11 @@ your user needs to be in group `gpio` (the default user already is):
    carrier that quiets the hiss by about that much. A signal that stays at one
    level for more than 10 s is taken for noise too, and the modem may then
    transmit over it, and over later bursts at that level. It forgets the level
-   after 13 s of quiet; bursts that come no more than 3 s apart keep it alive. A squelch that keeps opening on the hiss for a few seconds
-   at a time never lets the modem learn it: set it clearly closed or leave it
-   open.
+   after 13 s of quiet. Between bursts, only the quiet past the first 3 s counts
+   towards 10 s: bursts no more than 3 s apart keep the level for good, bursts
+   5 s apart for about 40 s.
+   A squelch that keeps opening on the hiss for a few seconds at a time never
+   lets the modem learn it: set it clearly closed or leave it open.
    A carrier with no audio, such as a repeater's hang, is quieter than -40 dBFS
    when the carrier is strong, and then it never counts. A weaker carrier leaves
    noise that the modem has to learn: the first time, that carrier reads busy

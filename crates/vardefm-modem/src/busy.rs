@@ -138,8 +138,9 @@ struct Noise {
     /// Those of them past `PAUSE_S` since it was last renewed.
     age: usize,
     /// A carrier's noise is renewed when it is heard straight after a sound, ours
-    /// included: it then is what that carrier leaves. Alone it may be a burst at a
-    /// level that was mistaken for a carrier's noise, which must not keep it alive.
+    /// included: it then most likely is what that carrier leaves. Alone it may be a
+    /// burst at a level that was mistaken for a carrier's noise, which must not keep
+    /// it alive. A station at such a level that answers us at once does keep it.
     /// Any other noise is renewed by a stay of `CONFIRM_S`.
     carrier: bool,
     /// It has gone away and come back.
@@ -478,14 +479,14 @@ impl BusyDetector {
     /// Takes a sound for a noise: the channel is idle at once.
     fn learn(&mut self, band: f32, above: f32, carrier: bool) {
         if self.noises.len() == MAX_NOISES {
-            // The one least worth keeping: not confirmed, then a carrier's noise (a
-            // channel has one hiss and may have many carriers), then nearest to
-            // forgotten, then with the least power above the band, which the hiss
-            // has most of.
-            let worth = |z: &Noise| (z.kept, !z.carrier, usize::MAX - z.age);
+            // The one least worth keeping: a carrier's noise (a channel has one hiss
+            // and may have many carriers, and a carrier's noise is learned again in
+            // `FLOOR_S`, the hiss in `ACCEPT_S` at best), then not confirmed, then
+            // nearest to forgotten, then longest unheard.
+            let worth = |z: &Noise| (!z.carrier, z.kept, usize::MAX - z.age);
             let less = |a: &usize, b: &usize| {
                 let (a, b) = (&self.noises[*a], &self.noises[*b]);
-                worth(a).cmp(&worth(b)).then(a.above.total_cmp(&b.above))
+                worth(a).cmp(&worth(b)).then(b.gone.cmp(&a.gone))
             };
             let i = (0..MAX_NOISES).min_by(less).unwrap();
             self.noises.swap_remove(i);
@@ -1262,6 +1263,39 @@ mod tests {
         d.push(&add(&noise(&mut seed, 0.05, 1.0), &tone(0.4, 1.0)));
         d.push(&noise(&mut seed, 0.05, 1.0));
         let back = trace(&mut d, &noise(&mut seed, LOUD_HISS, 2.0));
+        assert!(busy_ms(&back) <= HOLD_MS, "hiss busy for {} ms", busy_ms(&back));
+    }
+
+    #[test]
+    fn a_louder_noise_that_is_gone_does_not_push_out_the_hiss() {
+        // The volume is turned down by 10 dB, and the first transmission comes just
+        // after the hiss at the new level is known.
+        let mut seed = 45;
+        let mut d = narrow();
+        d.push(&noise(&mut seed, 0.5, ACCEPT_S + 1.0));
+        d.push(&noise(&mut seed, 0.15, ACCEPT_S + 1.0));
+        d.push(&add(&noise(&mut seed, 0.05, 1.0), &tone(0.4, 1.0)));
+        d.push(&noise(&mut seed, 0.05, 1.0));
+        let back = trace(&mut d, &noise(&mut seed, 0.15, 2.0));
+        assert!(busy_ms(&back) <= HOLD_MS, "hiss busy for {} ms", busy_ms(&back));
+    }
+
+    #[test]
+    fn a_second_carriers_noise_takes_the_place_of_the_first_not_of_the_hiss() {
+        // One station's long hang makes its carrier's noise a kept one while the
+        // hiss is away. A second station on another carrier follows at once.
+        let mut seed = 46;
+        let mut d = narrow();
+        d.push(&noise(&mut seed, 0.5, ACCEPT_S + 1.0));
+        for hang_s in [1.0, 7.0] {
+            d.push(&add(&noise(&mut seed, 0.05, 1.0), &tone(0.4, 1.0)));
+            d.push(&noise(&mut seed, 0.05, hang_s));
+            let back = trace(&mut d, &noise(&mut seed, 0.5, if hang_s < 2.0 { 1.0 } else { 0.0 }));
+            assert!(busy_ms(&back) <= HOLD_MS, "hiss busy for {} ms", busy_ms(&back));
+        }
+        d.push(&add(&noise(&mut seed, 0.15, 1.0), &tone(0.4, 1.0)));
+        d.push(&noise(&mut seed, 0.15, 1.0));
+        let back = trace(&mut d, &noise(&mut seed, 0.5, 2.0));
         assert!(busy_ms(&back) <= HOLD_MS, "hiss busy for {} ms", busy_ms(&back));
     }
 }
