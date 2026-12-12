@@ -967,6 +967,7 @@ fn detector_eval() {
                 let (n, h) = false_detections(m, d, &audio);
                 line += &format!(" | {d} {:7.2} / {:5.2}", n as f32 * per_min, h as f32 * per_min);
             }
+            line += &format!(" | mf peak {:.3} (threshold {MF_THRESHOLD})", m.ofdm.mf_peak(&audio));
             println!("{line}");
             if c == LOAD_CASE {
                 load_audio = Some(audio);
