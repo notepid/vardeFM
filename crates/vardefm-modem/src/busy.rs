@@ -32,11 +32,11 @@
 //!   that passes nothing above the band it reads busy for all of the hang.
 //!
 //! Hiss that is first heard in pieces shorter than `ACCEPT_S`, between the
-//! transmissions of a busy channel, stays unknown until one piece lasts that long.
+//! transmissions of a busy channel, may stay unknown until one piece lasts that long.
 //!
 //! A noise is forgotten once the channel has been idle without it for `FORGET_S`, or
 //! for `KEEP_S` if it has gone away, come back and stayed, as the hiss between
-//! transmissions does. Only stretches longer than `PAUSE_S` count, and time in which
+//! transmissions does. Only the part of each idle stretch past `PAUSE_S` counts, and time in which
 //! something keeps the channel busy does not: hiss is not forgotten because someone
 //! talks for a minute, nor in the dead carrier around each burst of a long exchange.
 //!
@@ -79,7 +79,9 @@ const FORGET_S: f32 = 10.0;
 /// The start of each idle stretch without a noise that does not count towards
 /// forgetting it, seconds. Longer than a pause in speech, a squelch that chatters
 /// or the dead carrier before and after a burst: those add up over a long exchange
-/// in which the hiss never returns for `CONFIRM_S`.
+/// in which the hiss never returns for `CONFIRM_S`. The price: bursts at the level
+/// of a long signal that was taken for a noise stay unheard for as long as they
+/// come no further apart than this.
 const PAUSE_S: f32 = 3.0;
 /// A stay of this length sets that time back, seconds. Longer than a burst: bursts
 /// at the level of a long signal that was taken for a noise must not keep it alive.
@@ -135,9 +137,9 @@ struct Noise {
     lone: usize,
     /// Those of them past `PAUSE_S` since it was last renewed.
     age: usize,
-    /// A carrier's noise is renewed when it is heard straight after a sound on that
-    /// carrier: a burst at its level alone must not keep it alive. Any other noise
-    /// is renewed by a stay of `CONFIRM_S`.
+    /// A carrier's noise is heard for a moment before and after each burst on that
+    /// carrier, so every block of it renews it. Any other noise is renewed by a stay
+    /// of `CONFIRM_S`.
     carrier: bool,
     /// It has gone away and come back.
     back: bool,
@@ -280,6 +282,7 @@ impl BusyDetector {
     pub fn resume(&mut self) {
         self.quiet = usize::MAX / 2;
         self.unknown = false;
+        self.end_spell();
         self.end_run();
         (self.sum, self.sq, self.above_sq, self.n) = (0.0, 0.0, 0.0, 0);
         self.wait = RETURN_BLOCKS * self.block;
@@ -398,7 +401,6 @@ impl BusyDetector {
     /// Whether the block is a remembered noise. Noises follow what is heard as them.
     fn hear_noises(&mut self, power: f32, above: f32) -> bool {
         let away = self.hold / self.block;
-        let after_sound = self.busy();
         let mut known = false;
         for z in &mut self.noises {
             if z.is(power, above) {
@@ -410,7 +412,7 @@ impl BusyDetector {
                 z.back |= z.gone >= away;
                 z.gone = 0;
                 z.stay += 1;
-                if if z.carrier { after_sound } else { z.stay >= blocks(CONFIRM_S) } {
+                if z.carrier || z.stay >= blocks(CONFIRM_S) {
                     z.age = 0;
                 }
                 z.kept |= z.back && z.stay >= blocks(CONFIRM_S);
@@ -469,8 +471,10 @@ impl BusyDetector {
     /// Takes a sound for a noise: the channel is idle at once.
     fn learn(&mut self, band: f32, above: f32, carrier: bool) {
         if self.noises.len() == MAX_NOISES {
-            // The one least worth keeping: not confirmed, then nearest to forgotten.
-            let i = (0..MAX_NOISES).min_by_key(|&i| (self.noises[i].kept, usize::MAX - self.noises[i].age)).unwrap();
+            // The one least worth keeping: not confirmed, then a carrier's noise (a
+            // channel has one hiss and may have many carriers), then nearest to forgotten.
+            let worth = |z: &Noise| (z.kept, !z.carrier, usize::MAX - z.age);
+            let i = (0..MAX_NOISES).min_by_key(|&i| worth(&self.noises[i])).unwrap();
             self.noises.swap_remove(i);
         }
         self.noises.push(Noise { band, above, gone: 0, stay: 0, lone: 0, age: 0, carrier, back: false, kept: false });
@@ -1038,15 +1042,15 @@ mod tests {
 
     #[test]
     fn a_carriers_noise_is_remembered_from_one_transmission_to_the_next() {
-        // Six transmissions through a repeater that drops for 3 s after each: the
-        // squelch is closed for longer than FORGET_S in all, but never at a stretch.
+        // Six transmissions through a repeater that drops for 6 s after each: the
+        // time that counts towards forgetting is longer than FORGET_S in all.
         let mut seed = 33;
         let mut d = narrow();
         d.push(&vec![0.0; FS as usize]);
         for i in 0..6 {
             let [lead, _, _] = noisy_over(&mut d, &mut seed, 0.5, 1.0);
             assert!(i == 0 || busy_ms(&lead) == 0, "transmission {i}: busy on the carrier before the burst");
-            d.push(&vec![0.0; 3 * FS as usize]);
+            d.push(&vec![0.0; ((PAUSE_S + 3.0) * FS) as usize]);
         }
     }
 
@@ -1165,5 +1169,23 @@ mod tests {
         d.push(&add(&noise(&mut seed, 0.01, 0.02), &tone(0.5, 0.02)));
         let weak = trace(&mut d, &add(&noise(&mut seed, 0.01, 3.0), &tone_hz(1500.0, 0.03, 3.0)));
         assert!(weak[3..].iter().all(|&b| b), "idle during the signal");
+    }
+
+    #[test]
+    fn carriers_at_several_levels_do_not_push_out_the_hiss() {
+        // Three stations in turn, each on a carrier that leaves its own level of
+        // noise, with too little hiss between them for the hiss to count as kept.
+        const LOUD_HISS: f32 = 0.3;
+        let mut seed = 39;
+        let mut d = narrow();
+        d.push(&noise(&mut seed, LOUD_HISS, ACCEPT_S + 1.0));
+        let mut worst = 0;
+        for i in 0..12 {
+            let carrier = [0.03, 0.06, 0.12][i % 3];
+            d.push(&add(&noise(&mut seed, carrier, 1.0), &tone(0.4, 1.0)));
+            d.push(&noise(&mut seed, carrier, 1.0));
+            worst = worst.max(busy_ms(&trace(&mut d, &noise(&mut seed, LOUD_HISS, 2.0))));
+        }
+        assert!(worst <= HOLD_MS, "hiss busy for {worst} ms after a transmission");
     }
 }

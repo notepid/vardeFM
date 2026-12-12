@@ -107,7 +107,8 @@ your user needs to be in group `gpio` (the default user already is):
    makes the hiss a new sound: busy for 10 s once more. So does a very weak
    carrier that quiets the hiss by about that much. A signal that stays at one
    level for more than 10 s is taken for noise too, and the modem may then
-   transmit over it. A squelch that keeps opening on the hiss for a few seconds
+   transmit over it, and over later bursts at that level until the channel has
+   been quiet without it for some 10 s. A squelch that keeps opening on the hiss for a few seconds
    at a time never lets the modem learn it: set it clearly closed or leave it
    open.
    A carrier with no audio, such as a repeater's hang, is quieter than -40 dBFS
