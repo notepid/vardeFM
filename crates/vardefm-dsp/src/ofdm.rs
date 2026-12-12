@@ -1445,6 +1445,25 @@ mod tests {
         }
     }
 
+    /// The high-pass does not move the matched filter's frame, even in a strong tone.
+    #[test]
+    fn matched_filter_high_pass_keeps_the_exact_frame_offset() {
+        for p in OfdmParams::all() {
+            let ofdm = Ofdm::new(p);
+            let tpl = [ofdm.symbol_time(&ofdm.pre_a), ofdm.symbol_time(&ofdm.pre_b)].concat();
+            let start = 3 * ofdm.p.symbol_len() + 17;
+            let mut rx = vec![0.0; start];
+            rx.extend(&tpl);
+            rx.extend(vec![0.0; 3 * ofdm.p.symbol_len()]);
+            let want = Some(start + tpl.len() - ofdm.p.nfft);
+            for (f, a) in [(0.0, 0.0), (CTCSS_HZ[0], 0.6), (CTCSS_HZ[20], 0.6)] {
+                let w = 2.0 * std::f32::consts::PI * f / ofdm.p.fs;
+                let x: Vec<f32> = rx.iter().enumerate().map(|(i, v)| v + a * (w * i as f32).sin()).collect();
+                assert_eq!(ofdm.detect_mf(&x, 0).at, want, "{} {f} Hz", ofdm.p.name);
+            }
+        }
+    }
+
     #[test]
     fn matched_filter_keeps_the_best_peak_in_its_window() {
         // A weaker match that crosses the threshold first, half a symbol before the
