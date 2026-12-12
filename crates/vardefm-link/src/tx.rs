@@ -24,8 +24,17 @@ impl Link {
         }
     }
 
+    /// `poll` is not being called for a while, though the link is not transmitting: the
+    /// station's digipeater has the radio. What the channel does until the next `poll`
+    /// is not known.
+    pub(crate) fn unpolled(&mut self) {
+        self.polled_clear = false;
+    }
+
     /// Called regularly while not transmitting. Returns a burst to transmit now.
     pub(crate) fn poll(&mut self, now: f64, busy: bool) -> Option<Burst> {
+        let polled_at = std::mem::replace(&mut self.polled_at, now);
+        let was_clear = std::mem::replace(&mut self.polled_clear, !busy);
         // A new session, or a Disc too late to send, drops the parting Disc.
         if !self.is_idle() || self.parting.as_ref().is_some_and(|&(until, _)| now > until) {
             self.parting = None;
@@ -38,6 +47,7 @@ impl Link {
         }
         let cfg = self.cfg.clone();
         let backoff = self.rand_s(RETRY_BACKOFF_S);
+        let slot_s = self.retry_slot_s();
         let (keepalive, busy_timeout) = match &self.state {
             State::Connected(s) | State::Aborting(s) => {
                 (self.keepalive_s(s.route.hops()), self.busy_timeout_s(s.route.hops()))
@@ -49,6 +59,15 @@ impl Link {
             self.held_since = None;
         } else if busy {
             self.held_since.get_or_insert(now);
+        } else if let (Some(held), State::Connected(s)) = (&mut self.held_since, &self.state) {
+            // The retry slots of a direct session are our own choice, not the channel
+            // holding us back: the time we spend in them on a clear channel does not
+            // count. The time the channel is busy during them does, and so does any time
+            // we do not know about: only the time between two polls that both found the
+            // channel clear is left out.
+            if let (true, Phase::Respond { at, initiated: true, .. }) = (was_clear, s.phase) {
+                *held += (now.min(at) - polled_at.max(s.slots_from)).max(0.0);
+            }
         }
         // A busy channel holds back everything we would start ourselves: a connect
         // request, retries, data, keepalives, a pending Disc. If it has held something
@@ -149,7 +168,18 @@ impl Link {
                             // that retry together collide on every retry: their waits
                             // differ by less than a burst.
                             let hops = s.route.hops();
-                            let at = now + backoff * Self::retry_spread(hops);
+                            let mut at = now + backoff * Self::retry_spread(hops);
+                            s.slots_from = f64::INFINITY;
+                            // On a direct session the two ends can start within the time
+                            // it takes to hear each other, where giving way does not help:
+                            // see `direct_retry_wait`. Not for a ConnectAck, which the
+                            // caller may be waiting for with its request's own timer, nor
+                            // for a Disc, whose few tries an abort's deadline counts on.
+                            if hops == 0 && kind == Kind::Data {
+                                let (caller, retry, draw) = (s.route.caller, s.retries, self.rng.next_u32());
+                                s.slots_from = at;
+                                at += Self::direct_retry_wait(slot_s, caller, retry, draw);
+                            }
                             s.phase = Phase::Respond { at, kind, initiated: true };
                         } else {
                             s.phase = Phase::Idle;
@@ -168,8 +198,22 @@ impl Link {
                             s.phase = Phase::Respond { at: now, kind: Kind::Disc, initiated: true };
                         } else if s.has_data() || s.keepalive_due(now, keepalive) {
                             // Start a burst on a quiet channel, after a short random wait.
-                            s.phase =
-                                Phase::Respond { at: now + 0.05 + backoff * 0.5, kind: Kind::Data, initiated: true };
+                            let mut at = now + 0.05 + backoff * 0.5;
+                            s.slots_from = f64::INFINITY;
+                            // A retry that gave way to a busy channel, with nothing from the
+                            // peer since: the channel was another station's, or the peer's
+                            // burst was lost. Every station that gave way sees the channel
+                            // clear at the same moment, and an answer to the burst that just
+                            // ended is not heard yet. So wait a slot for that answer, then as
+                            // for the next retry. Not while the caller may still be waiting
+                            // for our ConnectAck: the sooner this burst fails, the sooner
+                            // the ConnectAck goes again.
+                            if s.route.hops() == 0 && s.gave_way && now >= s.ack_until {
+                                let (caller, retry, draw) = (s.route.caller, s.retries + 1, self.rng.next_u32());
+                                s.slots_from = at;
+                                at += slot_s + Self::direct_retry_wait(slot_s, caller, retry, draw);
+                            }
+                            s.phase = Phase::Respond { at, kind: Kind::Data, initiated: true };
                         }
                         return None;
                     }
@@ -186,6 +230,7 @@ impl Link {
                 }
                 if busy && initiated {
                     // Someone else started talking; go back to listening.
+                    s.gave_way = kind == Kind::Data && s.retries > 0;
                     s.phase = Phase::Idle;
                     return None;
                 }
@@ -199,6 +244,7 @@ impl Link {
                     s.disc_tries += 1;
                 }
                 s.answered = true;
+                s.gave_way = false;
                 s.phase = Phase::Sending { kind, retry: needs_reply, initiated };
                 self.stats.bursts_sent += 1;
                 self.stats.payload_bytes_sent += info.bytes as u64;
@@ -214,8 +260,7 @@ impl Link {
         self.held_since = None;
         let timeout = self.cfg.response_timeout_s;
         let connect_s = self.connect_s();
-        // Draw the retry jitter only while connecting, as before digipeating, so direct
-        // sessions keep their random sequence.
+        // The retry jitter is drawn only while connecting.
         let jitter = if matches!(self.state, State::Connecting { .. }) { self.rand_s(CONNECT_JITTER_S) } else { 0.0 };
         let (wait, echo) = match &self.state {
             State::Connecting { digis, .. } => (self.connect_wait_s(digis.len() as u8), 0.0),

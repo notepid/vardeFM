@@ -30,14 +30,19 @@ pub fn stop_flag() -> Arc<AtomicBool> {
 
 pub fn devices() -> Res {
     let (ins, outs) = vardefm_audio::list_devices().map_err(e)?;
-    println!("Audio input devices (--audio-in, any unique part of the name):");
-    for d in ins {
-        println!("  {d}");
-    }
+    let show = |list: Vec<vardefm_audio::DeviceInfo>| {
+        for d in list {
+            if d.id.is_empty() {
+                println!("  {}", d.name);
+            } else {
+                println!("  {}  [{}]", d.name, d.id);
+            }
+        }
+    };
+    println!("Audio input devices (--audio-in, any unique part of the name, or the id in [ ]):");
+    show(ins);
     println!("Audio output devices (--audio-out):");
-    for d in outs {
-        println!("  {d}");
-    }
+    show(outs);
     println!("CM108/CM119-type PTT devices (--ptt cm108[:<gpio>][@<path>]):");
     match vardefm_ptt::find_cm108() {
         Ok(v) if v.is_empty() => println!("  none found"),

@@ -124,6 +124,9 @@ CM108-based USB interface, AIOC, Digirig or SignaLink. Then:
    vardefm devices
    ```
    You choose a sound card with any unique part of its name, e.g. `--audio-in "USB"`.
+   If several entries share a name (on Linux one card shows up as `hw`, `plughw`,
+   `dmix` and more), give the id shown in `[ ]` instead, e.g.
+   `--audio-out "plughw:CARD=Device,DEV=0"`.
 
 2. **Check the PTT.** The radio should transmit for 2 seconds:
    ```sh

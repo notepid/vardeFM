@@ -51,7 +51,9 @@ your user needs to be in group `gpio` (the default user already is):
    ```
    This lists sound cards, CM108-type PTT devices and serial ports. Sound cards
    are chosen with `--audio-in` / `--audio-out` and any unique part of the name,
-   e.g. `--audio-in "USB Audio"`.
+   e.g. `--audio-in "USB Audio"`. If several entries share a name (on Linux one
+   card shows up as `hw`, `plughw`, `dmix` and more), give the id shown in `[ ]`
+   instead, e.g. `--audio-out "plughw:CARD=Device,DEV=0"`.
 
 2. **Check PTT.** The radio should transmit for 2 seconds.
    ```powershell
@@ -157,6 +159,10 @@ step 3.
 | `--txtail` | 0.05 s | PTT held after the last sample has left the sound card. |
 
 If the other station's log shows frames missing their start, raise `--txdelay`.
+Above 0.3 s it also lengthens the retry slots of a direct session, which are
+`--txdelay` + 0.4 s then: at 0.5 s a slot is 0.9 s instead of 0.7 s, the called
+station waits 2.7 s instead of 2.1 s longer before a retry, and a dead link is given
+up later ([PROTOCOL.md](PROTOCOL.md) section 3.2).
 
 **VOX.** With `--ptt vox` the leader is audio, so it also triggers the VOX. The
 problem is the end of a burst: the interface keeps the radio keyed for its hang
