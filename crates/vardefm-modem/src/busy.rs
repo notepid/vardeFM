@@ -137,9 +137,10 @@ struct Noise {
     lone: usize,
     /// Those of them past `PAUSE_S` since it was last renewed.
     age: usize,
-    /// A carrier's noise is heard for a moment before and after each burst on that
-    /// carrier, so every block of it renews it. Any other noise is renewed by a stay
-    /// of `CONFIRM_S`.
+    /// A carrier's noise is renewed when it is heard straight after a sound, ours
+    /// included: it then is what that carrier leaves. Alone it may be a burst at a
+    /// level that was mistaken for a carrier's noise, which must not keep it alive.
+    /// Any other noise is renewed by a stay of `CONFIRM_S`.
     carrier: bool,
     /// It has gone away and come back.
     back: bool,
@@ -185,6 +186,8 @@ pub struct BusyDetector {
     last: (f32, f32),
     /// The last block was over the minimum level and no known noise.
     unknown: bool,
+    /// Blocks measured since our last transmission.
+    since_tx: usize,
     /// Samples since the last loud block.
     quiet: usize,
     /// Blocks the channel has now been busy for, and the powers of those of them
@@ -242,6 +245,7 @@ impl BusyDetector {
             noises: Vec::new(),
             last: (0.0, ABOVE_FLOOR),
             unknown: false,
+            since_tx: usize::MAX / 2,
             quiet: usize::MAX / 2,
             busy_blocks: 0,
             spell: VecDeque::new(),
@@ -282,6 +286,7 @@ impl BusyDetector {
     pub fn resume(&mut self) {
         self.quiet = usize::MAX / 2;
         self.unknown = false;
+        self.since_tx = 0;
         self.end_spell();
         self.end_run();
         (self.sum, self.sq, self.above_sq, self.n) = (0.0, 0.0, 0.0, 0);
@@ -401,6 +406,8 @@ impl BusyDetector {
     /// Whether the block is a remembered noise. Noises follow what is heard as them.
     fn hear_noises(&mut self, power: f32, above: f32) -> bool {
         let away = self.hold / self.block;
+        let after_sound = self.busy() || self.since_tx < away;
+        self.since_tx = self.since_tx.saturating_add(1);
         let mut known = false;
         for z in &mut self.noises {
             if z.is(power, above) {
@@ -412,7 +419,7 @@ impl BusyDetector {
                 z.back |= z.gone >= away;
                 z.gone = 0;
                 z.stay += 1;
-                if z.carrier || z.stay >= blocks(CONFIRM_S) {
+                if if z.carrier { after_sound } else { z.stay >= blocks(CONFIRM_S) } {
                     z.age = 0;
                 }
                 z.kept |= z.back && z.stay >= blocks(CONFIRM_S);
@@ -472,9 +479,15 @@ impl BusyDetector {
     fn learn(&mut self, band: f32, above: f32, carrier: bool) {
         if self.noises.len() == MAX_NOISES {
             // The one least worth keeping: not confirmed, then a carrier's noise (a
-            // channel has one hiss and may have many carriers), then nearest to forgotten.
+            // channel has one hiss and may have many carriers), then nearest to
+            // forgotten, then with the least power above the band, which the hiss
+            // has most of.
             let worth = |z: &Noise| (z.kept, !z.carrier, usize::MAX - z.age);
-            let i = (0..MAX_NOISES).min_by_key(|&i| worth(&self.noises[i])).unwrap();
+            let less = |a: &usize, b: &usize| {
+                let (a, b) = (&self.noises[*a], &self.noises[*b]);
+                worth(a).cmp(&worth(b)).then(a.above.total_cmp(&b.above))
+            };
+            let i = (0..MAX_NOISES).min_by(less).unwrap();
             self.noises.swap_remove(i);
         }
         self.noises.push(Noise { band, above, gone: 0, stay: 0, lone: 0, age: 0, carrier, back: false, kept: false });
@@ -1187,5 +1200,68 @@ mod tests {
             worst = worst.max(busy_ms(&trace(&mut d, &noise(&mut seed, LOUD_HISS, 2.0))));
         }
         assert!(worst <= HOLD_MS, "hiss busy for {worst} ms after a transmission");
+    }
+
+    #[test]
+    fn sounds_at_the_level_of_a_carriers_noise_do_not_keep_it() {
+        // After one transmission on a noisy carrier, 2 s sounds at the level of its
+        // noise come alone, 6 s apart: they are not heard straight after a sound.
+        let mut seed = 42;
+        let mut d = narrow();
+        d.push(&vec![0.0; FS as usize]);
+        noisy_over(&mut d, &mut seed, 0.5, 1.0);
+        let mut last = vec![];
+        for _ in 0..8 {
+            d.push(&vec![0.0; 6 * FS as usize]);
+            last = trace(&mut d, &noise(&mut seed, NOISY, 2.0));
+        }
+        assert!(last[3..].iter().all(|&b| b), "idle during the eighth lone sound, {} ms busy", busy_ms(&last));
+    }
+
+    #[test]
+    fn a_repeaters_hang_after_our_own_transmissions_stays_known() {
+        // We call through a repeater and nobody answers: its hang follows each of our
+        // transmissions, and then it drops for 6 s.
+        let mut seed = 43;
+        let mut d = narrow();
+        d.push(&vec![0.0; FS as usize]);
+        noisy_over(&mut d, &mut seed, 0.5, 1.0);
+        let mut last = vec![];
+        for _ in 0..8 {
+            d.push(&vec![0.0; 6 * FS as usize]);
+            d.resume();
+            last = trace(&mut d, &noise(&mut seed, NOISY, 2.0));
+        }
+        assert_eq!(busy_ms(&last), 0, "busy during the hang after our eighth transmission");
+    }
+
+    #[test]
+    fn a_bad_sample_straight_after_our_transmission_does_not_carry_the_busy_spell_over() {
+        // 9 s of signal before we key up, then a NaN in the first block that is
+        // measured after it: that block returns before the spell would end.
+        let mut d = narrow();
+        d.push(&vec![0.0; FS as usize]);
+        d.push(&tone(0.1, 9.0));
+        d.resume();
+        let mut after = tone(0.1, 3.0);
+        after[(SETTLE_BLOCKS * 480) + 240] = f32::NAN;
+        let t = trace(&mut d, &after);
+        assert!(t[SETTLE_BLOCKS + 4..].iter().all(|&b| b), "idle during the signal, {} ms busy of 3000", busy_ms(&t));
+    }
+
+    #[test]
+    fn a_long_dead_carrier_does_not_push_out_the_hiss() {
+        // A dead carrier of 12 s is taken for a noise like any steady sound. A
+        // second station's carrier noise then has to replace one of the two.
+        const LOUD_HISS: f32 = 0.5;
+        let mut seed = 44;
+        let mut d = narrow();
+        d.push(&noise(&mut seed, LOUD_HISS, ACCEPT_S + 1.0));
+        d.push(&noise(&mut seed, 0.15, ACCEPT_S + 2.0));
+        d.push(&noise(&mut seed, LOUD_HISS, 1.0));
+        d.push(&add(&noise(&mut seed, 0.05, 1.0), &tone(0.4, 1.0)));
+        d.push(&noise(&mut seed, 0.05, 1.0));
+        let back = trace(&mut d, &noise(&mut seed, LOUD_HISS, 2.0));
+        assert!(busy_ms(&back) <= HOLD_MS, "hiss busy for {} ms", busy_ms(&back));
     }
 }
