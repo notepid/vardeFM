@@ -66,6 +66,7 @@ use std::f32::consts::PI;
 use std::io::Write;
 use std::sync::Arc;
 use std::time::Instant;
+use vardefm_dsp::ofdm::MF_THRESHOLD;
 use vardefm_dsp::prng::Prng;
 use vardefm_dsp::CTCSS_HZ;
 use vardefm_sim::{transmit, Ctcss, FmChannelConfig};
@@ -966,6 +967,7 @@ fn detector_eval() {
                 let (n, h) = false_detections(m, d, &audio);
                 line += &format!(" | {d} {:7.2} / {:5.2}", n as f32 * per_min, h as f32 * per_min);
             }
+            line += &format!(" | mf peak {:.3} (threshold {MF_THRESHOLD})", m.ofdm.mf_peak(&audio));
             println!("{line}");
             if c == LOAD_CASE {
                 load_audio = Some(audio);
@@ -1058,6 +1060,29 @@ fn on_every_core_keeps_trial_order() {
     assert!(on_every_core(0, |t| t).is_empty());
 }
 
+/// A CI guard on the matched filter's threshold, on noise the evaluation's runs
+/// (`NOISE_SEED` 1 and 2) did not use: every noise case in every mode, so a new mode
+/// must be calibrated. "Data without preambles" comes closest to the threshold.
+/// Setting `MF_MARGIN` prints the peaks.
+#[test]
+fn matched_filter_stays_below_threshold_on_unseen_noise() {
+    const UNSEEN_SEED: u32 = 3;
+    for mode in OfdmParams::all().map(|p| p.name) {
+        let m = modem(mode);
+        for (case, name) in NOISE_CASES.iter().enumerate() {
+            let audio = noise_case(mode, case, 5.0, m.fs(), UNSEEN_SEED);
+            let peak = m.ofdm.mf_peak(&audio);
+            if std::env::var_os("MF_MARGIN").is_some() {
+                println!("{mode} {name}: mf peak {peak:.3}");
+            }
+            assert!(peak < MF_THRESHOLD, "{mode} {name}: mf peak {peak} reaches the threshold");
+        }
+    }
+}
+
+/// The harness itself: on a strong signal every detector and the genie decode every
+/// burst, and no detector raises a false header on a carrier at -10 dB CNR. `hit` is
+/// a diagnostic, so it is not required here.
 #[test]
 fn harness_sees_strong_bursts_and_no_false_headers() {
     for mode in OfdmParams::all().map(|p| p.name) {
@@ -1201,6 +1226,27 @@ fn ctcss_tone_reaches_the_receiver_and_strong_bursts_get_through() {
         assert!(r.genie, "genie failed on a strong signal with {hz} Hz CTCSS");
         assert!(r.det.iter().all(|&(_, ok)| ok), "a detector missed a strong burst with {hz} Hz CTCSS");
     }
+}
+
+/// Where bursts start to decode on a matched link, the matched filter decodes all but
+/// at most one of what the genie decodes; a threshold of 0.6 fails this. On wide
+/// rx-de-only it trails Schmidl-Cox (32 against 36 in these 40 trials), so the bound
+/// there is today's gap with 2 to spare: it catches a collapse, not a small loss.
+#[test]
+fn matched_filter_holds_its_sensitivity_where_bursts_start_to_decode() {
+    let mf = Detector::ALL.iter().position(|&d| d == Detector::MatchedFilter).unwrap();
+    let reference = Detector::ALL.iter().position(|&d| d == REFERENCE).unwrap();
+    let count = |res: &[Trial], i: usize| res.iter().filter(|r| r.det[i].1).count();
+    for (mode, cnr) in [("narrow", 5.0), ("wide", 7.0)] {
+        let res = run_trials(&Link::matched(mode), cnr, 1, 1, 40);
+        let genie = res.iter().filter(|r| r.genie).count();
+        assert!(genie >= 30, "{mode} {cnr} dB: genie decodes only {genie} of 40; pick another point");
+        let got = count(&res, mf);
+        assert!(got + 1 >= genie, "{mode} {cnr} dB: matched filter {got}, genie {genie}");
+    }
+    let res = run_trials(&Link::new("wide", "rx-de-only", 0.0), 7.0, 1, 1, 40);
+    let (got, sc) = (count(&res, mf), count(&res, reference));
+    assert!(got + 6 >= sc, "wide rx-de-only 7 dB: matched filter {got}, {REFERENCE} {sc}");
 }
 
 #[test]
