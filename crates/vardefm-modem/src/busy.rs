@@ -36,9 +36,14 @@
 //!
 //! A noise is forgotten once the channel has been idle without it for `FORGET_S`, or
 //! for `KEEP_S` if it has gone away, come back and stayed, as the hiss between
-//! transmissions does. Only the part of each idle stretch past `PAUSE_S` counts, and time in which
-//! something keeps the channel busy does not: hiss is not forgotten because someone
-//! talks for a minute, nor in the dead carrier around each burst of a long exchange.
+//! transmissions does. Only the part of each idle stretch past `PAUSE_S` counts, and
+//! time in which something keeps the channel busy does not: hiss is not forgotten
+//! because someone talks for a minute, nor in the dead carrier around each burst of
+//! a long exchange.
+//!
+//! `MAX_NOISES` are remembered. When a new one needs a place, a carrier's noise
+//! gives up its place first: it is learned again in `FLOOR_S`, the hiss only in
+//! `ACCEPT_S`.
 //!
 //! Only the carrier band can make the channel busy. Sound outside it (a CTCSS tone,
 //! mains hum, hiss or a whistle above the band) cannot.
