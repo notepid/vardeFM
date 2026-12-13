@@ -9,16 +9,16 @@ fn write_is_reported_even_when_the_buffer_length_is_unchanged() {
     // the buffer length as last reported. The host still needs a report newer than
     // its write, so one must follow.
     let mut net = Net::new(9, 0.0, 0.0);
-    net.nodes[A].node.link.connect(0.0, "LA1AAA", "LA2BBB-1", &[]).unwrap();
+    net.connect(A, "LA1AAA", "LA2BBB-1", &[]);
     net.run_until(60.0, Net::both_connected);
     let d = data(10, 9);
-    net.nodes[A].node.link.send_data(&d);
+    net.write(A, &d);
     net.run_until(60.0, |n| n.nodes[1].host_rx.len() >= d.len());
     assert_eq!(net.nodes[A].events.last(), Some(&LinkEvent::Buffer(10)));
     // Stop one tick before B's ack reaches A, then write as much again.
     net.run_until(60.0, |n| n.air.iter().any(|a| a.1 == A && a.0 <= n.now + DT));
     let before = net.nodes[A].events.len();
-    net.nodes[A].node.link.send_data(&d);
+    net.write(A, &d);
     net.step();
     let reports: Vec<_> = net.nodes[A].events[before..].iter().filter(|e| matches!(e, LinkEvent::Buffer(_))).collect();
     // Buffer(20) would mean the ack missed this tick (the setup drifted), not a bug.
@@ -28,10 +28,10 @@ fn write_is_reported_even_when_the_buffer_length_is_unchanged() {
 #[test]
 fn write_that_changes_the_buffer_length_is_reported_once() {
     let mut net = Net::new(9, 0.0, 0.0);
-    net.nodes[A].node.link.connect(0.0, "LA1AAA", "LA2BBB-1", &[]).unwrap();
+    net.connect(A, "LA1AAA", "LA2BBB-1", &[]);
     net.run_until(60.0, Net::both_connected);
     let before = net.nodes[A].events.len();
-    net.nodes[A].node.link.send_data(&data(10, 9));
+    net.write(A, &data(10, 9));
     // No ack can come back within two ticks, so the length stays 10 throughout.
     net.step();
     net.step();
@@ -53,10 +53,10 @@ fn lossy_session() {
 #[test]
 fn dead_peer_is_detected() {
     let mut net = Net::new(8, 0.0, 0.0);
-    net.nodes[0].node.link.connect(0.0, "LA1AAA", "LA2BBB-1", &[]).unwrap();
+    net.connect(0, "LA1AAA", "LA2BBB-1", &[]);
     net.run_until(60.0, |n| n.nodes[0].node.link.is_connected() && n.nodes[1].node.link.is_connected());
     net.nodes[1].dead = true;
-    net.nodes[0].node.link.send_data(b"hello?");
+    net.write(0, b"hello?");
     let t = net.run_until(120.0, |n| n.nodes[0].node.link.is_idle());
     assert!(t < 60.0, "took {t} s");
     assert!(net.has(0, &LinkEvent::Disconnected));
@@ -65,7 +65,7 @@ fn dead_peer_is_detected() {
 #[test]
 fn idle_link_is_kept_alive_then_dropped_when_peer_dies() {
     let mut net = Net::new(9, 0.0, 0.0);
-    net.nodes[0].node.link.connect(0.0, "LA1AAA", "LA2BBB-1", &[]).unwrap();
+    net.connect(0, "LA1AAA", "LA2BBB-1", &[]);
     net.run_until(60.0, |n| n.nodes[0].node.link.is_connected() && n.nodes[1].node.link.is_connected());
     // Quiet for two minutes: keepalives keep both ends connected.
     net.run_until(130.0, |n| n.now > 120.0);
@@ -133,7 +133,7 @@ fn longer_resend_of_a_stored_segment_is_kept() {
     // codeword holds more bytes from the same offset. The receiver acknowledges the
     // resend, so the sender never sends those extra bytes again.
     let mut net = Net::new(50, 0.0, 0.0);
-    net.nodes[0].node.link.connect(0.0, "LA1AAA", "LA2BBB-1", &[]).unwrap();
+    net.connect(0, "LA1AAA", "LA2BBB-1", &[]);
     net.run_until(60.0, |n| n.both_connected());
     let now = net.now;
     let link = &mut net.nodes[1].node.link;
@@ -178,11 +178,11 @@ fn closed_session_answers_only_its_peers_disc() {
     for (digis, peer, own_flags) in [(&[][..], (false, 0), 0), (&["LA3DDD"][..], (false, 2), FLAG_ROUTED | FLAG_UP)] {
         let mut net = Net::chain(42, 0.0, digis, LinkConfig::default());
         let b = net.b();
-        net.nodes[A].node.link.connect(0.0, "LA1AAA", "LA2BBB-1", &via(digis)).unwrap();
+        net.connect(A, "LA1AAA", "LA2BBB-1", digis);
         net.run_until(120.0, |n| n.both_connected());
         let State::Connected(s) = &net.nodes[b].node.link.state else { panic!("not connected") };
         let id = s.id;
-        net.nodes[A].node.link.disconnect(net.now);
+        net.disconnect(A);
         net.run_until(120.0, |n| n.both_idle());
         let now = net.now + 1.0;
         let link = &mut net.nodes[b].node.link;
@@ -214,12 +214,12 @@ fn direct_ends_retrying_together_recover() {
     // Without giving way, 4 of these 15 seeds drop (0, 2, 12, 14).
     for seed in 0..15 {
         let mut net = Net::new(seed, 0.0, 0.0);
-        net.nodes[A].node.link.connect(0.0, "LA1AAA", "LA2BBB-1", &[]).unwrap();
+        net.connect(A, "LA1AAA", "LA2BBB-1", &[]);
         net.run_until(60.0, |n| n.both_connected());
         net.run_until(60.0, |n| n.now > 15.0);
         let (a, b) = (data(2000, seed), data(2000, seed + 1));
-        net.nodes[A].node.link.send_data(&a);
-        net.nodes[1].node.link.send_data(&b);
+        net.write(A, &a);
+        net.write(1, &b);
         let lost = |n: &Net| n.has(A, &LinkEvent::Disconnected) || n.has(1, &LinkEvent::Disconnected);
         net.run_until(300.0, |n| lost(n) || (n.nodes[A].host_rx == b && n.nodes[1].host_rx == a));
         if lost(&net) {

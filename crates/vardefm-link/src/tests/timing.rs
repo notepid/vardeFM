@@ -47,7 +47,7 @@ fn retries_are_spaced_as_the_protocol_document_says() {
         };
         for seed in 90..93 {
             // The caller resends after the plain wait, counted from the end of its burst.
-            let sent = unanswered_bursts(digis, seed, A, Kind::Data, |link, _| link.send_data(b"anyone?"));
+            let sent = unanswered_bursts(digis, seed, A, Kind::Data, |net, i| net.write(i, b"anyone?"));
             assert_eq!(sent.len(), 1 + cfg.max_retries as usize, "via {digis:?}");
             for (i, pair) in sent.windows(2).enumerate() {
                 check("caller", pair[1].0 - pair[0].1, wait(pair[0].1 - pair[0].0), &slots(i + 1, false));
@@ -55,7 +55,7 @@ fn retries_are_spaced_as_the_protocol_document_says() {
             // The called station waits out the caller's longest retry period, counted
             // from the start of its own burst, plus the time the caller's retry takes
             // to reach it. Without digipeaters it waits like the caller.
-            let sent = unanswered_bursts(digis, seed, 1, Kind::Data, |link, _| link.send_data(b"anyone?"));
+            let sent = unanswered_bursts(digis, seed, 1, Kind::Data, |net, i| net.write(i, b"anyone?"));
             assert_eq!(sent.len(), 1 + cfg.max_retries as usize, "via {digis:?}");
             for (i, pair) in sent.windows(2).enumerate() {
                 if hops == 0 {
@@ -69,7 +69,7 @@ fn retries_are_spaced_as_the_protocol_document_says() {
             }
             // Its Disc is resent after the plain wait: a digipeater forgets the session
             // soon after the DiscAck.
-            let sent = unanswered_bursts(digis, seed, 1, Kind::Disc, |link, now| link.disconnect(now));
+            let sent = unanswered_bursts(digis, seed, 1, Kind::Disc, |net, i| net.disconnect(i));
             assert_eq!(sent.len(), 4, "via {digis:?}");
             for pair in sent.windows(2) {
                 check("called station's Disc", pair[1].0 - pair[0].1, wait(pair[0].1 - pair[0].0), &[0.0]);
@@ -125,7 +125,7 @@ fn caller_gives_up_within_the_called_stations_connect_window() {
             let mut net = Net::chain(seed, 0.0, digis, LinkConfig::default());
             let b = net.b();
             net.nodes[b].dead = true;
-            net.nodes[A].node.link.connect(0.0, "LA1AAA", "LA2BBB-1", &via(digis)).unwrap();
+            net.connect(A, "LA1AAA", "LA2BBB-1", digis);
             let gave_up = net.run_until(300.0, |n| n.nodes[A].node.link.is_idle());
             let window = net.nodes[A].node.link.connect_window_s(digis.len() as u8);
             assert!(
@@ -140,7 +140,7 @@ fn caller_gives_up_within_the_called_stations_connect_window() {
     let b = net.b();
     net.nodes[b].dead = true;
     let longest = net.nodes[A].node.link.max_burst_s;
-    net.nodes[A].node.link.connect(0.0, "LA1AAA", "LA2BBB-1", &[]).unwrap();
+    net.connect(A, "LA1AAA", "LA2BBB-1", &[]);
     let mut held = 0;
     while !net.nodes[A].node.link.is_idle() {
         assert!(net.now < 300.0, "caller never gave up");
@@ -221,12 +221,12 @@ fn an_unanswered_abort_ends_by_the_documented_time() {
             let b = net.b();
             let (me, peer) = if from_b { (b, A) } else { (A, b) };
             if long {
-                net.nodes[me].node.link.send_data(&data(5000, seed));
+                net.write(me, &data(5000, seed));
                 net.run_until(30.0, |n| n.nodes[me].tx.is_some());
             }
             net.nodes[peer].dead = true;
             let t0 = net.now;
-            net.nodes[me].node.link.abort(t0);
+            net.abort(me);
             let took = net.run_until(figure + 10.0, |n| matches!(n.nodes[me].node.link.state, State::Idle));
             let discs = sent_by(&net, me, Kind::Disc, t0);
             let case = format!("via {digis:?}, from {}, long burst {long}", if from_b { "B" } else { "A" });

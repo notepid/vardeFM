@@ -73,6 +73,9 @@ const KEY_UP_S: f64 = 0.6;
 
 const A: usize = 0;
 
+/// The sender `net.inject` names for a burst from a station that is not in the `Net`.
+const STRANGER: usize = usize::MAX;
+
 /// What the event log records. Within one 10 ms step the order is fixed: transmissions
 /// ending, by station index; deliveries, in the order the bursts arrive (the random
 /// draws follow that order, so it stays); transmissions starting, by station index;
@@ -491,7 +494,8 @@ impl Net {
         self.after_call(to, was);
     }
 
-    /// Hands a burst straight to station `to`, past the air, as if from `from`.
+    /// Hands a burst straight to station `to`, past the air, as if from `from` (or from a
+    /// station not in the `Net`: [`STRANGER`]).
     fn inject(&mut self, to: usize, from: usize, rx: &RxBurst) {
         self.hand_over(to, from, rx, true);
     }
@@ -517,9 +521,14 @@ impl Net {
 
     /// CONNECT from station `at`'s host, which must be taken.
     fn connect(&mut self, at: usize, mycall: &str, target: &str, digis: &[&str]) {
-        let input = HostInput::Connect { target: target.into(), via: via(digis) };
-        let ok = self.host_input(at, input, |link, now| link.connect(now, mycall, target, &via(digis)).is_ok());
+        let ok = self.try_connect(at, mycall, target, digis);
         assert!(ok, "{}: CONNECT refused", self.nodes[at].name);
+    }
+
+    /// CONNECT from station `at`'s host. Returns whether the link took it.
+    fn try_connect(&mut self, at: usize, mycall: &str, target: &str, digis: &[&str]) -> bool {
+        let input = HostInput::Connect { target: target.into(), via: via(digis) };
+        self.host_input(at, input, |link, now| link.connect(now, mycall, target, &via(digis)).is_ok())
     }
 
     /// Data from station `at`'s host. `Link::send_data` returns nothing, so whether the
@@ -601,7 +610,7 @@ impl Net {
 
     /// `events`, one per line, with station names.
     fn describe(&self, events: &[Event]) -> String {
-        let name = |i: usize| self.nodes[i].name.as_str();
+        let name = |i: usize| self.nodes.get(i).map_or("stranger", |n| n.name.as_str());
         let burst = |h: &Header| format!("{:?} s={} ncw={} lvl={} hop={}", h.kind, h.session, h.ncw, h.level, h.hop());
         let line = |e: &Event| -> String {
             let what = match e {
@@ -702,24 +711,24 @@ fn data(n: usize, seed: u32) -> Vec<u8> {
 
 fn session(burst_loss: f64, cw_loss: f64, seed: u32) {
     let mut net = Net::new(seed, burst_loss, cw_loss);
-    net.nodes[0].node.link.connect(0.0, "LA1AAA", "LA2BBB-1", &[]).unwrap();
+    net.connect(0, "LA1AAA", "LA2BBB-1", &[]);
     net.run_until(60.0, |n| n.nodes[0].node.link.is_connected() && n.nodes[1].node.link.is_connected());
     assert!(net.has(0, &LinkEvent::Connected { source: "LA1AAA".into(), destination: "LA2BBB-1".into() }));
     assert!(net.has(1, &LinkEvent::Connected { source: "LA1AAA".into(), destination: "LA2BBB-1".into() }));
     assert!(net.has(1, &LinkEvent::Pending));
 
     let (a, b) = (data(10_000, seed), data(10_000, seed + 7));
-    net.nodes[1].node.link.send_data(&b[..300]); // banner first
+    net.write(1, &b[..300]); // banner first
     let t = net.run_until(600.0, |n| n.nodes[0].host_rx.len() >= 300);
     assert!(t < 60.0);
-    net.nodes[1].node.link.send_data(&b[300..]);
-    net.nodes[0].node.link.send_data(&a);
+    net.write(1, &b[300..]);
+    net.write(0, &a);
     let t = net.run_until(900.0, |n| n.nodes[0].host_rx.len() >= b.len() && n.nodes[1].host_rx.len() >= a.len());
     assert_eq!(net.nodes[0].host_rx, b);
     assert_eq!(net.nodes[1].host_rx, a);
     net.run_until(60.0, |n| n.has(0, &LinkEvent::Buffer(0)) && n.has(1, &LinkEvent::Buffer(0)));
 
-    net.nodes[0].node.link.disconnect(net.now);
+    net.disconnect(0);
     net.run_until(60.0, |n| n.nodes[0].node.link.is_idle() && n.nodes[1].node.link.is_idle());
     for node in &net.nodes[..2] {
         assert_eq!(node.events.iter().filter(|e| **e == LinkEvent::Disconnected).count(), 1);
@@ -741,20 +750,20 @@ fn via(digis: &[&str]) -> Vec<String> {
 /// Connect A to B through `net`'s digipeaters, move 10 kB each way, disconnect.
 fn routed_session(mut net: Net, digis: &[&str], seed: u32) -> f64 {
     let b = net.b();
-    net.nodes[A].node.link.connect(0.0, "LA1AAA", "LA2BBB-1", &via(digis)).unwrap();
+    net.connect(A, "LA1AAA", "LA2BBB-1", digis);
     net.run_until(120.0, |n| n.both_connected());
     let connected = LinkEvent::Connected { source: "LA1AAA".into(), destination: "LA2BBB-1".into() };
     assert!(net.has(A, &connected) && net.has(b, &connected));
 
     let (da, db) = (data(10_000, seed), data(10_000, seed + 7));
-    net.nodes[b].node.link.send_data(&db);
-    net.nodes[A].node.link.send_data(&da);
+    net.write(b, &db);
+    net.write(A, &da);
     let t = net.run_until(3000.0, |n| n.nodes[A].host_rx.len() >= db.len() && n.nodes[b].host_rx.len() >= da.len());
     assert_eq!(net.nodes[A].host_rx, db);
     assert_eq!(net.nodes[b].host_rx, da);
 
     net.run_until(300.0, |n| n.has(A, &LinkEvent::Buffer(0)) && n.has(b, &LinkEvent::Buffer(0)));
-    net.nodes[A].node.link.disconnect(net.now);
+    net.disconnect(A);
     net.run_until(300.0, |n| n.both_idle());
     for i in [A, b] {
         assert_eq!(net.nodes[i].events.iter().filter(|e| **e == LinkEvent::Disconnected).count(), 1);
@@ -795,11 +804,11 @@ fn unanswered_bursts(
     seed: u32,
     who: usize,
     kind: Kind,
-    act: impl Fn(&mut Link, f64),
+    act: impl Fn(&mut Net, usize),
 ) -> Vec<(f64, f64)> {
     let mut net = Net::chain(seed, 0.0, digis, LinkConfig::default());
     let (who, other) = if who == A { (A, net.b()) } else { (net.b(), A) };
-    net.nodes[A].node.link.connect(0.0, "LA1AAA", "LA2BBB-1", &via(digis)).unwrap();
+    net.connect(A, "LA1AAA", "LA2BBB-1", digis);
     net.run_until(120.0, |n| n.both_connected());
     // Past the time the caller could still be retrying its ConnectReq: until then a
     // called station not yet answered retries with its ConnectAck, not Data.
@@ -808,7 +817,7 @@ fn unanswered_bursts(
     net.run_until(window + 30.0, |n| n.now >= quiet);
     net.nodes[other].dead = true;
     let from = net.now;
-    act(&mut net.nodes[who].node.link, from);
+    act(&mut net, who);
     net.run_until(1200.0, |n| n.nodes[who].node.link.is_idle());
     net.sent.iter().filter(|s| s.0 == who && s.1 >= from && s.3 == kind).map(|s| (s.1, s.2)).collect()
 }
@@ -847,7 +856,7 @@ fn quiet_session(seed: u32, digis: &[&str]) -> Net {
 fn quiet_session_with(seed: u32, digis: &[&str], cfg: LinkConfig) -> Net {
     let cfg = LinkConfig { keepalive_s: 600.0, ..cfg };
     let mut net = Net::chain(seed, 0.0, digis, cfg);
-    net.nodes[A].node.link.connect(0.0, "LA1AAA", "LA2BBB-1", &via(digis)).unwrap();
+    net.connect(A, "LA1AAA", "LA2BBB-1", digis);
     net.run_until(120.0, |n| n.both_connected());
     let window = net.nodes[A].node.link.connect_window_s(digis.len() as u8);
     let quiet = net.now + window.max(20.0);

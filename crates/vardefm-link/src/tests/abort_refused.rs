@@ -17,7 +17,7 @@ fn called_id(net: &Net) -> u8 {
 fn an_aborted_call_is_not_taken_again_while_listening() {
     let mut net = Net::chain(320, 0.0, &[], LinkConfig::default());
     let b = net.b();
-    net.nodes[A].node.link.connect(0.0, "LA1AAA", "LA2BBB-1", &[]).unwrap();
+    net.connect(A, "LA1AAA", "LA2BBB-1", &[]);
     let acking = |n: &Net| {
         matches!(&n.nodes[b].node.link.state,
             State::Connected(s) if matches!(s.phase, Phase::Respond { kind: Kind::ConnectAck, .. }))
@@ -25,7 +25,7 @@ fn an_aborted_call_is_not_taken_again_while_listening() {
     net.run_until(30.0, acking);
     let t0 = net.now;
     let ev0 = net.nodes[b].events.len();
-    net.nodes[b].node.link.abort(t0);
+    net.abort(b);
     net.run_until(200.0, |n| n.nodes[A].node.link.is_idle() || n.both_connected());
     let again: Vec<_> = net.nodes[b].events[ev0..]
         .iter()
@@ -44,14 +44,14 @@ fn an_aborted_call_is_not_taken_again_after_its_discs() {
     let cfg = LinkConfig { connect_attempts: 10, ..LinkConfig::default() };
     let mut net = Net::chain(321, 0.0, &[], cfg);
     let b = net.b();
-    net.nodes[A].node.link.connect(0.0, "LA1AAA", "LA2BBB-1", &[]).unwrap();
+    net.connect(A, "LA1AAA", "LA2BBB-1", &[]);
     net.lose_next = Some((b, A));
     // Until B's ConnectAck has ended and been lost on its way to A.
     net.run_until(30.0, |n| n.lose_next.is_none() && n.nodes[b].tx.is_none());
     assert_eq!(sent_by(&net, b, Kind::ConnectAck, 0.0).len(), 1, "the lost burst was not B's ConnectAck");
     let t0 = net.now;
     let ev0 = net.nodes[b].events.len();
-    net.nodes[b].node.link.abort(t0);
+    net.abort(b);
     net.run_until(300.0, |n| n.nodes[A].node.link.is_idle() || n.both_connected());
     let discs = sent_by(&net, b, Kind::Disc, t0);
     assert!(!discs.is_empty() && discs.len() <= 4, "B's Discs at {discs:.2?}");
@@ -70,7 +70,7 @@ fn an_aborted_call_is_not_taken_again_after_its_discs() {
 fn after_an_aborted_call_a_new_call_still_connects() {
     let mut net = Net::chain(322, 0.0, &[], LinkConfig::default());
     let b = net.b();
-    net.nodes[A].node.link.connect(0.0, "LA1AAA", "LA2BBB-1", &[]).unwrap();
+    net.connect(A, "LA1AAA", "LA2BBB-1", &[]);
     let acking = |n: &Net| {
         matches!(&n.nodes[b].node.link.state,
             State::Connected(s) if matches!(s.phase, Phase::Respond { kind: Kind::ConnectAck, .. }))
@@ -79,21 +79,23 @@ fn after_an_aborted_call_a_new_call_still_connects() {
     let id = called_id(&net);
     let t0 = net.now;
     let window = net.nodes[b].node.link.connect_window_s(0);
-    net.nodes[b].node.link.abort(t0);
-    let connected = |link: &mut Link, now: f64, id: u8| {
-        let ev0 = link.events.len();
-        link.on_burst(now, &connect_burst(Kind::ConnectReq, id, ("LA1AAA", "LA2BBB-1"), &[], false, 0));
-        let took = link.events[ev0..].iter().any(|e| matches!(e, LinkEvent::Connected { .. }));
+    net.abort(b);
+    // At `t`, A's ConnectReq with `id` reaches B; a session it starts is aborted at once.
+    let connected = |net: &mut Net, t: f64, id: u8| {
+        net.run_until(t - net.now + 1.0, |n| n.now >= t);
+        let ev0 = net.nodes[b].events.len();
+        net.inject(b, A, &connect_burst(Kind::ConnectReq, id, ("LA1AAA", "LA2BBB-1"), &[], false, 0));
+        let took = net.nodes[b].events[ev0..].iter().any(|e| matches!(e, LinkEvent::Connected { .. }));
         if took {
-            link.abort(now);
+            net.abort(b);
         }
         took
     };
-    let link = &mut net.nodes[b].node.link;
-    assert!(!connected(link, t0 + 1.0, id), "the aborted id was taken again within the call window");
-    assert!(connected(link, t0 + window + 1.0, id), "the aborted id was still refused after the call window");
+    assert!(!connected(&mut net, t0 + 1.0, id), "the aborted id was taken again within the call window");
+    assert!(connected(&mut net, t0 + window + 1.0, id), "the aborted id was still refused after the call window");
     let other = id.wrapping_add(1).max(1);
-    assert!(connected(link, t0 + window + 2.0, other), "a new call (id {other}) from the same caller did not connect");
+    let t = t0 + window + 2.0;
+    assert!(connected(&mut net, t, other), "a new call (id {other}) from the same caller did not connect");
 }
 
 /// B, listening as `mycalls`, takes A's direct call to LA2BBB-1 and ABORTs it while its
@@ -103,7 +105,7 @@ fn aborted_call(seed: u32, mycalls: &[&str]) -> (Net, u8, f64) {
     let mut net = Net::chain(seed, 0.0, &[], LinkConfig::default());
     let b = net.b();
     net.nodes[b].node.link.set_mycalls(mycalls.iter().map(|c| c.to_string()).collect());
-    net.nodes[A].node.link.connect(0.0, "LA1AAA", "LA2BBB-1", &[]).unwrap();
+    net.connect(A, "LA1AAA", "LA2BBB-1", &[]);
     let acking = |n: &Net| {
         matches!(&n.nodes[b].node.link.state,
             State::Connected(s) if matches!(s.phase, Phase::Respond { kind: Kind::ConnectAck, .. }))
@@ -111,18 +113,19 @@ fn aborted_call(seed: u32, mycalls: &[&str]) -> (Net, u8, f64) {
     net.run_until(30.0, acking);
     let id = called_id(&net);
     let t0 = net.now;
-    net.nodes[b].node.link.abort(t0);
+    net.abort(b);
     (net, id, t0)
 }
 
-/// Hands B's link `req` at `now`, and returns whether B took it as a new call, from
-/// `source` to `destination`.
+/// Hands B `req`, from `source`, at `now`, and returns whether B took it as a new call,
+/// from `source` to `destination`.
 fn takes_call(net: &mut Net, now: f64, req: &RxBurst, source: &str, destination: &str) -> bool {
     let b = net.b();
-    let link = &mut net.nodes[b].node.link;
-    let ev0 = link.events.len();
-    link.on_burst(now, req);
-    link.events[ev0..]
+    net.run_until(now - net.now + 1.0, |n| n.now >= now);
+    let from = if source == "LA1AAA" { A } else { STRANGER };
+    let ev0 = net.nodes[b].events.len();
+    net.inject(b, from, req);
+    net.nodes[b].events[ev0..]
         .iter()
         .any(|e| matches!(e, LinkEvent::Connected { source: s, destination: d } if s == source && d == destination))
 }
@@ -143,7 +146,7 @@ fn an_aborted_call_stays_refused_after_another_session_ends() {
     assert!(takes_call(&mut net, now, &call, "LA9ZZZ", "LA2BBB-1"), "LA9ZZZ's call was refused");
     let disc = Header { kind: Kind::Disc, session: other, ..Header::default() };
     let disc = RxBurst { header: disc, payload: Vec::new(), snr_db: 30.0, end_sample: 0, level: Default::default() };
-    net.nodes[b].node.link.on_burst(net.now, &disc);
+    net.inject(b, STRANGER, &disc);
     net.run_until(10.0, |n| matches!(n.nodes[b].node.link.state, State::Idle));
     let window = net.nodes[b].node.link.connect_window_s(0);
     assert!(net.now < t0 + window, "LA9ZZZ's session ended {:.2} s after the ABORT, past the window", net.now - t0);
@@ -167,20 +170,18 @@ fn an_aborted_call_stays_refused_after_our_own_aborted_call() {
     net.nodes[A].dead = true;
     net.run_until(10.0, |n| n.now >= t0 + 1.0);
     let t1 = net.now;
-    net.nodes[b].node.link.connect(t1, "LA2BBB-1", "LA9ZZZ", &[]).unwrap();
+    net.connect(b, "LA2BBB-1", "LA9ZZZ", &[]);
     let State::Connecting { session, .. } = &net.nodes[b].node.link.state else { panic!("B not connecting") };
     let other = *session;
     assert_ne!(other, id);
     net.run_until(10.0, |n| n.now >= t1 + 1.5);
     let ack = connect_burst(Kind::ConnectAck, other, ("LA2BBB-1", "LA9ZZZ"), &[], false, 0);
-    let now = net.now;
-    net.nodes[b].node.link.on_burst(now, &ack);
+    net.inject(b, STRANGER, &ack);
     assert!(
         matches!(&net.nodes[b].node.link.state, State::Connected(s) if s.route.caller),
         "B did not connect to LA9ZZZ as the caller"
     );
-    let now = net.now;
-    net.nodes[b].node.link.abort(now);
+    net.abort(b);
     net.run_until(30.0, |n| matches!(n.nodes[b].node.link.state, State::Idle));
     let window = net.nodes[b].node.link.connect_window_s(0);
     let now = net.now;
