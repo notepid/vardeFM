@@ -359,3 +359,30 @@ fn codewords_ok_counts_only_usable_codewords() {
     let e = net.expect(5.0, heard(b, Kind::ConnectReq));
     assert!(matches!(e, Event::Heard { codewords_ok: 0, .. }), "{e:?}");
 }
+
+/// Hands B, in a quiet direct session, a Data burst as A's that a station outside the
+/// `Net` sent: B's host gets bytes A's host never wrote.
+fn forged_data(net: &mut Net) {
+    let b = net.b();
+    let State::Connected(s) = &net.nodes[b].node.link.state else { panic!("B not connected") };
+    let header = Header { kind: Kind::Data, session: s.id, ncw: 1, burst_id: 1, ..Header::default() };
+    let mut cw = vec![0, 0, 0, 2, b'h', b'i'];
+    cw.resize(Modem::payload_bytes(0), 0);
+    net.inject(b, STRANGER, &rx(header, vec![Some(cw)]));
+    assert_eq!(net.nodes[b].host_rx, b"hi");
+}
+
+#[test]
+#[should_panic(expected = "invariant Isolation at B")]
+fn the_invariants_are_checked_when_the_net_is_dropped() {
+    let mut net = quiet_session(34, &[]);
+    forged_data(&mut net);
+}
+
+#[test]
+fn an_invariant_switched_off_is_not_checked() {
+    let mut net = quiet_session(34, &[]);
+    net.skip(Invariant::Isolation, "the data comes from a station outside the Net");
+    net.skip(Invariant::Prefix, "A's host never wrote the forged bytes");
+    forged_data(&mut net);
+}

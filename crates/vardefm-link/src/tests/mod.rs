@@ -5,6 +5,7 @@
 
 use super::wire::{calls_payload, parse_calls_payload};
 use super::*;
+use invariants::{Invariant, Limits, Violation};
 use vardefm_modem::{OfdmParams, RxBurst, FLAG_POLL, MAX_DIGIS};
 
 mod abort;
@@ -66,6 +67,8 @@ struct Net {
     tail_s: f64,
     /// Carriers with no burst in them: (from, start, end). See `carrier`.
     carriers: Vec<(usize, f64, f64)>,
+    /// Invariants this scenario switches off, with the reason.
+    skipped: Vec<(Invariant, &'static str)>,
 }
 
 /// `Net::key_up_s` unless a test sets another.
@@ -275,6 +278,7 @@ impl Net {
             key_up_s: KEY_UP_S,
             tail_s: 0.25,
             carriers: Vec::new(),
+            skipped: Vec::new(),
         }
     }
 
@@ -701,6 +705,58 @@ impl Net {
     fn both_idle(&self) -> bool {
         self.nodes[A].node.link.is_idle() && self.nodes[self.b()].node.link.is_idle()
     }
+
+    /// Switches `invariant` off for this scenario, for the reason `why`.
+    fn skip(&mut self, invariant: Invariant, why: &'static str) {
+        self.skipped.push((invariant, why));
+    }
+
+    /// Checks the log so far against every invariant not switched off, and panics with
+    /// what broke them. `Drop` calls it.
+    fn check_invariants(&self) {
+        self.check_log(None);
+    }
+
+    /// Runs until every link is idle and nothing is on the air, then checks the log as
+    /// a finished scenario: also that every session has ended at both ends (stations
+    /// switched off are exempt), and every accepted CONNECT ended.
+    fn settle(&mut self, limit: f64) {
+        self.run_until(limit, |n| n.air_clear() && n.nodes.iter().all(|x| x.node.link.is_idle()));
+        let off: Vec<bool> = self.nodes.iter().map(|x| x.dead).collect();
+        self.check_log(Some(&off));
+    }
+
+    fn check_log(&self, settled: Option<&[bool]>) {
+        let skipped = |i: Invariant| self.skipped.iter().any(|&(s, _)| s == i);
+        if self.trace() {
+            for (i, why) in &self.skipped {
+                eprintln!("invariant {i:?} switched off: {why}");
+            }
+        }
+        let limits: Vec<Limits> = self.nodes.iter().map(|x| Limits::from(&x.node.link.cfg)).collect();
+        let found: Vec<Violation> =
+            invariants::check(&self.log, &limits, settled).into_iter().filter(|v| !skipped(v.invariant)).collect();
+        if found.is_empty() {
+            return;
+        }
+        let name = |i: usize| self.nodes.get(i).map_or("stranger", |n| n.name.as_str());
+        let report: Vec<String> = found
+            .iter()
+            .map(|v| {
+                let around = &self.log[v.index.saturating_sub(8)..(v.index + 1).min(self.log.len())];
+                format!("invariant {:?} at {}: {}\n{}", v.invariant, name(v.station), v.what, self.describe(around))
+            })
+            .collect();
+        panic!("{} invariant breach(es):\n{}", found.len(), report.join("\n\n"));
+    }
+}
+
+impl Drop for Net {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            self.check_invariants();
+        }
+    }
 }
 
 fn data(n: usize, seed: u32) -> Vec<u8> {
@@ -729,7 +785,7 @@ fn session(burst_loss: f64, cw_loss: f64, seed: u32) {
     net.run_until(60.0, |n| n.has(0, &LinkEvent::Buffer(0)) && n.has(1, &LinkEvent::Buffer(0)));
 
     net.disconnect(0);
-    net.run_until(60.0, |n| n.nodes[0].node.link.is_idle() && n.nodes[1].node.link.is_idle());
+    net.settle(60.0);
     for node in &net.nodes[..2] {
         assert_eq!(node.events.iter().filter(|e| **e == LinkEvent::Disconnected).count(), 1);
     }
@@ -764,7 +820,7 @@ fn routed_session(mut net: Net, digis: &[&str], seed: u32) -> f64 {
 
     net.run_until(300.0, |n| n.has(A, &LinkEvent::Buffer(0)) && n.has(b, &LinkEvent::Buffer(0)));
     net.disconnect(A);
-    net.run_until(300.0, |n| n.both_idle());
+    net.settle(300.0);
     for i in [A, b] {
         assert_eq!(net.nodes[i].events.iter().filter(|e| **e == LinkEvent::Disconnected).count(), 1);
     }

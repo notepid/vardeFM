@@ -58,8 +58,8 @@ fn connect_request_must_arrive_as_its_path_says() {
 #[test]
 fn connect_ack_must_name_our_request() {
     let mut net = Net::new(41, 0.0, 0.0);
+    net.connect(A, "LA1AAA", "LA2BBB-1", &["LA3DDD"]);
     let link = &mut net.nodes[A].node.link;
-    link.connect(0.0, "LA1AAA", "LA2BBB-1", &via(&["LA3DDD"])).unwrap();
     let State::Connecting { session, .. } = &link.state else { panic!("not connecting") };
     let id = *session;
     // The header is the called station's, through one digipeater. The payload is not ours.
@@ -239,9 +239,8 @@ fn call_colliding_with_a_session_on_air_does_not_join_it() {
     let (to_b, to_a) = (data(3000, 1), data(3000, 2));
     net.write(A, &to_b);
     net.write(b, &to_a);
-    let link = &mut net.nodes[c].node.link;
-    link.connect(net.now, "LA5CCC", "LA9ZZZ", &[]).unwrap();
-    let State::Connecting { session, .. } = &mut link.state else { panic!("C not connecting") };
+    net.connect(c, "LA5CCC", "LA9ZZZ", &[]);
+    let State::Connecting { session, .. } = &mut net.nodes[c].node.link.state else { panic!("C not connecting") };
     *session = id;
 
     net.run_until(400.0, |n| n.nodes[A].host_rx.len() >= to_a.len() && n.nodes[b].host_rx.len() >= to_b.len());

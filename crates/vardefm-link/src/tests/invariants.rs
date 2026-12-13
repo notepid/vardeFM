@@ -42,6 +42,12 @@ pub(super) struct Limits {
     pub(super) max_level: u8,
 }
 
+impl From<&LinkConfig> for Limits {
+    fn from(cfg: &LinkConfig) -> Self {
+        Self { max_retries: cfg.max_retries, connect_attempts: cfg.connect_attempts, max_level: cfg.max_level }
+    }
+}
+
 /// One breach: which invariant, at which event of the log (the log's length for a check
 /// at its end), at which station.
 #[derive(Debug)]
@@ -370,16 +376,16 @@ fn isolation(log: &[Event], sessions: &[HostSession], out: &mut Vec<Violation>) 
 
 /// The station that first sent the burst heard at `log[j]`, following digipeater repeats
 /// back: a repeat's original is the burst the digipeater heard last with the same header
-/// and a hop count one lower.
+/// and a lower hop count (two lower when the path names that digipeater twice).
 fn origin(log: &[Event], mut j: usize) -> Option<usize> {
     loop {
         let Event::Heard { from, header, .. } = &log[j] else { unreachable!("origin of a non-Heard event") };
         if header.hop() == 0 {
             return Some(*from);
         }
-        let (from, hop) = (*from, header.hop() - 1);
+        let (from, hop) = (*from, header.hop());
         j = log[..j].iter().rposition(
-            |e| matches!(e, Event::Heard { to, header: h, .. } if *to == from && h.hop() == hop && same_burst(h, header)),
+            |e| matches!(e, Event::Heard { to, header: h, .. } if *to == from && h.hop() < hop && same_burst(h, header)),
         )?;
     }
 }
