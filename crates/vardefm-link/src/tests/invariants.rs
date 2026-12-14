@@ -3,10 +3,10 @@
 //! modem audio, say) can use them as they are.
 //!
 //! A session at a station runs from its host's `Connected` to the next `Disconnected`
-//! there. Two stations' sessions belong together when their `Connected` events name the
-//! same caller, called station and session id, and the called station's comes first,
-//! with no other `Connected` of that triple between them. A session with no partner (a
-//! half-open one) is checked on its own side only.
+//! there. A session's partner is the next `Connected` at another station that names the
+//! same caller, called station and session id, with no other `Connected` of that triple
+//! between them. The log does not say which station was called, so their order is not
+//! checked. A session with no partner (a half-open one) is checked on its own side only.
 
 use super::*;
 use std::collections::HashMap;
@@ -143,9 +143,17 @@ struct HostState {
     open: bool,
     /// An accepted CONNECT not yet ended by `Connected` or `Disconnected`.
     connecting: bool,
-    /// From an accepted ABORT during a session until `AbortEnded`, or the next
-    /// `Connected`: an ABORT of a session never answered ends with no `AbortEnded`.
+    /// From an accepted ABORT of an answered session until `AbortEnded`. An ABORT of a
+    /// session never answered closes it at once, with no `AbortEnded`.
     aborting: bool,
+    /// The session id of the latest `Connected`.
+    id: Option<u8>,
+    /// The latest host event was `Pending`: the `Connected` after it is a called
+    /// station's.
+    pending: bool,
+    /// The open session has been answered: this station is the caller, or its link has
+    /// sent a burst of the session.
+    answered: bool,
 }
 
 impl HostState {
@@ -160,12 +168,22 @@ fn follow(states: &mut [HostState], e: &Event) {
     match e {
         Event::HostIn { at, input: HostInput::Connect { .. }, accepted: true, .. } => states[*at].connecting = true,
         Event::HostIn { at, input: HostInput::Abort, accepted: true, .. } if states[*at].open => {
-            states[*at].aborting = true
+            states[*at].aborting = states[*at].answered
         }
-        Event::Host { at, event: LinkEvent::Connected { .. }, .. } => {
-            states[*at].open = true;
-            states[*at].connecting = false;
-            states[*at].aborting = false;
+        Event::Keyed { from, header, repeat: false, .. }
+            if states[*from].open && states[*from].id == Some(header.session) =>
+        {
+            states[*from].answered = true
+        }
+        Event::Host { at, event: LinkEvent::Pending, .. } => states[*at].pending = true,
+        Event::Host { at, event: LinkEvent::Connected { .. }, session, .. } => {
+            let s = &mut states[*at];
+            s.open = true;
+            s.connecting = false;
+            s.aborting = false;
+            s.id = *session;
+            s.answered = !s.pending;
+            s.pending = false;
         }
         Event::Host { at, event: LinkEvent::Disconnected, .. } => {
             let s = &mut states[*at];
@@ -226,13 +244,16 @@ fn gives_way(log: &[Event], out: &mut Vec<Violation>) {
 
 /// Invariant 3: A session burst's retry count is at most `max_retries`, a ConnectReq's below
 /// `connect_attempts`. After a DISCONNECT or an ABORT during a session, the session
-/// sends at most `MAX_DISC_TRIES` Discs in all, plus one parting Disc once it has ended.
+/// sends at most `MAX_DISC_TRIES` Discs in all, plus one parting Disc once it has ended,
+/// unless [`no_parting`] bars it.
 fn bounded_retry(log: &[Event], limits: &[Limits], out: &mut Vec<Violation>) {
-    /// Discs since a DISCONNECT or ABORT: while the session lasts, and after it ended.
+    /// Discs since a DISCONNECT or ABORT: while the session lasts, and after it ended;
+    /// whether the way it ended bars a parting Disc.
     #[derive(Clone, Copy, Default)]
     struct Closing {
         discs: u32,
         parting: u32,
+        barred: bool,
     }
     let mut states = vec![HostState::default(); limits.len()];
     let mut closing: Vec<Option<Closing>> = vec![None; limits.len()];
@@ -261,7 +282,7 @@ fn bounded_retry(log: &[Event], limits: &[Limits], out: &mut Vec<Violation>) {
                         }
                     } else {
                         c.parting += 1;
-                        if c.parting > 1 {
+                        if c.parting > u32::from(!c.barred) {
                             let what = format!("parting Disc number {} after the session ended", c.parting);
                             breach(out, Invariant::BoundedRetry, i, *from, what);
                         }
@@ -274,6 +295,13 @@ fn bounded_retry(log: &[Event], limits: &[Limits], out: &mut Vec<Violation>) {
                 closing[*at] = Some(Closing::default());
             }
             Event::Host { at, event: LinkEvent::Connected { .. }, .. } => closing[*at] = None,
+            Event::Host { at, event: LinkEvent::Disconnected, .. } | Event::AbortEnded { at, .. }
+                if states[*at].open || states[*at].aborting =>
+            {
+                if let Some(c) = &mut closing[*at] {
+                    c.barred = no_parting(log, i, *at, states[*at]);
+                }
+            }
             _ => {}
         }
         follow(&mut states, e);
@@ -349,12 +377,7 @@ fn both_close(log: &[Event], sessions: &[HostSession], exempt: &[bool], out: &mu
 fn isolation(log: &[Event], sessions: &[HostSession], out: &mut Vec<Violation>) {
     for (i, e) in log.iter().enumerate() {
         let Event::Host { at, event: LinkEvent::Data(_), .. } = e else { continue };
-        // Host events come right after the call that caused them, behind an
-        // `AbortEnded` if the abort ended in it.
-        let cause = log[..i]
-            .iter()
-            .rposition(|e| !matches!(e, Event::Host { at: a, .. } | Event::AbortEnded { at: a, .. } if a == at));
-        let heard = cause.filter(|&j| matches!(&log[j], Event::Heard { to, .. } if to == at));
+        let heard = cause(log, i, *at).filter(|&j| matches!(&log[j], Event::Heard { to, .. } if to == at));
         let Some(j) = heard else {
             breach(out, Invariant::Isolation, i, *at, "Data that no burst heard there caused".into());
             continue;
@@ -374,6 +397,26 @@ fn isolation(log: &[Event], sessions: &[HostSession], out: &mut Vec<Violation>) 
             }
         }
     }
+}
+
+/// The event that caused the host event or `AbortEnded` at `log[i]`, at station `at`.
+/// Host events come right after the call that caused them, behind an `AbortEnded` if
+/// the abort ended in it.
+fn cause(log: &[Event], i: usize, at: usize) -> Option<usize> {
+    log[..i].iter().rposition(|e| !matches!(e, Event::Host { at: a, .. } | Event::AbortEnded { at: a, .. } if *a == at))
+}
+
+/// Whether the session or abort that ended at `log[i]` (a `Disconnected` or an
+/// `AbortEnded` at station `at`, in host state `s` just before it) may not leave a
+/// parting `Disc`. The link sends one only after a busy channel held it back, so not
+/// when the end came from a `Disc` or `DiscAck` heard there, nor for a session never
+/// answered, whose caller has never heard this station.
+fn no_parting(log: &[Event], i: usize, at: usize, s: HostState) -> bool {
+    let on_disc = |j: usize| match &log[j] {
+        Event::Heard { to, header, .. } => *to == at && matches!(header.kind, Kind::Disc | Kind::DiscAck),
+        _ => false,
+    };
+    !s.answered || cause(log, i, at).is_some_and(on_disc)
 }
 
 /// The station that first sent the burst heard at `log[j]`, following digipeater repeats
@@ -401,29 +444,32 @@ fn same_burst(a: &Header, b: &Header) -> bool {
 }
 
 /// Invariant 8: A link with no session, no connect attempt and no abort in progress sends
-/// nothing, except a `DiscAck` in answer to a repeated `Disc` of its last closed session
-/// (from that session's peer, if it had a partner), and one parting `Disc`. A station that has never had a session sends no burst of its
-/// own at all (a digipeater's repeats are not its own).
+/// nothing, except one `DiscAck` for each repeated `Disc` of its last closed session it
+/// hears (from that session's peer, if it had a partner), and one parting `Disc` unless
+/// [`no_parting`] bars it. A station that has had no session
+/// and no connect attempt sends no burst of its own at all (a digipeater's repeats are
+/// not its own).
 fn quiet_idle(log: &[Event], sessions: &[HostSession], stations: usize, out: &mut Vec<Violation>) {
     let mut states = vec![HostState::default(); stations];
     // Per station: the id of the session open now, and of the last one closed; whether
-    // a Disc of the last closed session has been heard since it closed; parting Discs
-    // sent since then.
+    // a Disc of the last closed session has been heard and not yet answered; parting
+    // Discs sent since it closed; whether the way it ended bars a parting Disc.
     let mut current: Vec<Option<u8>> = vec![None; stations];
     let mut closed: Vec<Option<u8>> = vec![None; stations];
     // The station at the far end of the last closed session, if it had a partner.
     let mut peer: Vec<Option<usize>> = vec![None; stations];
     let mut asked = vec![false; stations];
     let mut parted = vec![0u32; stations];
+    let mut barred = vec![false; stations];
     for (i, e) in log.iter().enumerate() {
         match e {
             Event::Keyed { from, header, repeat: false, .. } if !states[*from].active() => {
                 let last = closed[*from] == Some(header.session);
                 let ok = match header.kind {
-                    Kind::DiscAck => last && asked[*from],
+                    Kind::DiscAck => last && std::mem::take(&mut asked[*from]),
                     Kind::Disc => {
                         parted[*from] += 1;
-                        last && parted[*from] == 1
+                        last && !barred[*from] && parted[*from] == 1
                     }
                     _ => false,
                 };
@@ -444,7 +490,9 @@ fn quiet_idle(log: &[Event], sessions: &[HostSession], stations: usize, out: &mu
                 peer[*at] = ended.and_then(|s| s.peer).map(|p| sessions[p].at);
                 asked[*at] = false;
                 parted[*at] = 0;
+                barred[*at] = no_parting(log, i, *at, states[*at]);
             }
+            Event::AbortEnded { at, .. } if states[*at].aborting => barred[*at] = no_parting(log, i, *at, states[*at]),
             _ => {}
         }
         follow(&mut states, e);
@@ -600,14 +648,13 @@ mod checks {
         fails(&log, 3, Invariant::BoundedRetry, A);
     }
 
-    /// The session, with `extra` more Discs from A before B's answer, and `parting`
-    /// Discs from A after it has closed.
+    /// The session, but A never hears B's DiscAck: A sends `extra` more Discs, closes
+    /// once they are used up, then sends `parting` Discs.
     fn with_discs(extra: usize, parting: usize) -> Vec<Event> {
         let mut log = session();
-        let i = at(&log, |e| matches!(e, Event::Keyed { from: A, header, .. } if header.kind == Kind::Disc));
-        for _ in 0..extra {
-            log.insert(i, key(A, h(Kind::Disc), true));
-        }
+        log.truncate(at(&log, |e| matches!(e, Event::Heard { to: A, header, .. } if header.kind == Kind::DiscAck)));
+        log.extend((0..extra).map(|_| key(A, h(Kind::Disc), true)));
+        log.push(tell(A, LinkEvent::Disconnected));
         log.extend((0..parting).map(|_| key(A, h(Kind::Disc), true)));
         log
     }
@@ -792,6 +839,21 @@ mod checks {
     }
 
     #[test]
+    fn quiet_idle_allows_one_disc_ack_for_each_repeated_disc() {
+        let mut log = session();
+        log.push(hear(B1, A, h(Kind::Disc)));
+        log.push(key(B1, h(Kind::DiscAck), false));
+        log.push(key(B1, h(Kind::DiscAck), false));
+        fails(&log, 3, Invariant::QuietIdle, B1);
+        let mut log = session();
+        for _ in 0..2 {
+            log.push(hear(B1, A, h(Kind::Disc)));
+            log.push(key(B1, h(Kind::DiscAck), false));
+        }
+        passes(&log, 3);
+    }
+
+    #[test]
     fn quiet_idle_takes_a_disc_ack_only_to_the_closed_session_peers_disc() {
         let mut log = session();
         log.push(hear(B1, C, h(Kind::Disc)));
@@ -818,11 +880,36 @@ mod checks {
         fails(&more, 3, Invariant::QuietIdle, B1);
     }
 
+    /// An ABORT of a session never answered leaves the link idle at once: no abort is in
+    /// progress, so it sends nothing.
     #[test]
-    fn quiet_idle_allows_one_parting_disc() {
+    fn quiet_idle_holds_at_once_after_an_abort_of_a_session_never_answered() {
+        let log = vec![
+            hear(B1, A, h(Kind::ConnectReq)),
+            tell(B1, LinkEvent::Pending),
+            connected(B1),
+            input(B1, HostInput::Abort),
+            tell(B1, LinkEvent::Disconnected),
+            key(B1, h(Kind::Data), true),
+            key(B1, h(Kind::Disc), true),
+            key(B1, h(Kind::Disc), true),
+        ];
+        // The Discs also break invariant 3.
+        let v = found(&log, 3, true);
+        let quiet: Vec<usize> =
+            v.iter().filter(|v| v.invariant == Invariant::QuietIdle && v.station == B1).map(|v| v.index).collect();
+        assert_eq!(quiet, [5, 6, 7], "{v:#?}");
+    }
+
+    #[test]
+    fn quiet_idle_allows_one_parting_disc_only_after_an_end_not_on_a_disc() {
+        // A's session ended on B's DiscAck: no parting Disc.
         let mut log = session();
         log.push(key(A, h(Kind::Disc), true));
-        passes(&log, 3);
+        let v = found(&log, 3, true);
+        assert!(v.iter().any(|v| v.invariant == Invariant::QuietIdle && v.station == A), "{v:#?}");
+        // A's Discs ran out unanswered.
+        passes(&with_discs(0, 1), 3);
         // An abort in progress may send its Discs after the host has its Disconnected.
         let mut log = session();
         let i = at(&log, |e| matches!(e, Event::HostIn { at: A, input: HostInput::Disconnect, .. }));

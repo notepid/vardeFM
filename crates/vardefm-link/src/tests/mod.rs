@@ -717,11 +717,11 @@ impl Net {
         self.check_log(None);
     }
 
-    /// Runs until every link is idle and nothing is on the air, then checks the log as
-    /// a finished scenario: also that every session has ended at both ends (stations
-    /// switched off are exempt), and every accepted CONNECT ended.
+    /// Runs until every link of a station switched on is idle and nothing is on the air,
+    /// then checks the log as a finished scenario: also that every session has ended at
+    /// both ends (stations switched off are exempt), and every accepted CONNECT ended.
     fn settle(&mut self, limit: f64) {
-        self.run_until(limit, |n| n.air_clear() && n.nodes.iter().all(|x| x.node.link.is_idle()));
+        self.run_until(limit, |n| n.air_clear() && n.nodes.iter().all(|x| x.dead || x.node.link.is_idle()));
         let off: Vec<bool> = self.nodes.iter().map(|x| x.dead).collect();
         self.check_log(Some(&off));
     }

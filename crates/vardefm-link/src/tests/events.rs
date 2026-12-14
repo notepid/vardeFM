@@ -379,6 +379,18 @@ fn the_invariants_are_checked_when_the_net_is_dropped() {
     forged_data(&mut net);
 }
 
+/// A station switched off mid-session never goes idle; `settle` waits for the others
+/// only, and exempts it from the end checks.
+#[test]
+fn settle_does_not_wait_for_a_station_switched_off() {
+    let mut net = quiet_session(34, &[]);
+    let b = net.b();
+    net.nodes[b].dead = true;
+    net.settle(600.0);
+    assert!(!net.nodes[b].node.link.is_idle());
+    assert!(net.nodes[A].node.link.is_idle());
+}
+
 #[test]
 fn an_invariant_switched_off_is_not_checked() {
     let mut net = quiet_session(34, &[]);
