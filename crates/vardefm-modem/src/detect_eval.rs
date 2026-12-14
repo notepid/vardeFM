@@ -351,7 +351,7 @@ fn trial(link: &Link, cnr: f32, level: u8, ncw: usize, truth: usize, t: u32) -> 
 /// Within this many dB of the best header SNR, a timing counts as among the best in
 /// [`best_timing`]. The noiseless SNR has a broad top that rises slowly towards its
 /// late edge and then falls off fast, so a narrow margin picks the late end of the
-/// top, a few samples before the cliff: in narrow mode 0.5 dB put the true position
+/// top, a few samples before the cliff: in narrow mode 0.5 dB put the cleanest timing
 /// 16-32 samples before where noisy bursts stop decoding. 3 dB spans the top. Its
 /// middle is still not the middle of the timings that decode in noise on every link (41
 /// samples later in narrow mode with de-emphasis alone, 28 earlier in wide mode with a
@@ -435,8 +435,9 @@ fn best_timing(m: &Modem, rxs: &[Vec<f32>], nominal: usize, h: &Header) -> Resul
 ///   finds the burst, but not the middle of what decodes: the noiseless header is
 ///   cleanest late among the timings that decode on some links and early on others;
 /// - a CNR at which the genie decodes a quarter to three quarters of
-///   32 noisy bursts from there ([`knee_trials`], [`PLACE_KNEE`]). Well above the knee
-///   every timing in the cyclic prefix decodes, and the counts would say nothing;
+///   32 noisy bursts from there, or the CNR tried that comes closest to that
+///   ([`knee_trials`], [`PLACE_KNEE`]). Well above the knee every timing in the cyclic
+///   prefix decodes, and the counts would say nothing;
 /// - on those trials, the middle of the run of timings that decode at least half as
 ///   many bursts as the best one ([`decode_centre`]).
 ///
@@ -454,12 +455,13 @@ fn best_timing(m: &Modem, rxs: &[Vec<f32>], nominal: usize, h: &Header) -> Resul
 /// `Err` when the link cannot be measured: its cleanest timings reach the edge of the
 /// search ([`best_timing`]); the genie, decoding from the cleanest timing or from the
 /// true position, does not decode every noiseless copy (header and every codeword); no
-/// knee is found; or the timings that decode reach the edge of their search. Without
+/// knee is found; no timing searched decodes a quarter of the noisy bursts; or the
+/// timings that decode reach the edge of their search. Without
 /// noise a link that loses a burst loses it whatever the detector, so its rows would
 /// say nothing about detection. Strong TX tilts do that: -18 dB/octave in wide mode, +24
 /// in narrow mode (narrow mode at ±18 and wide mode at +18 are still measured).
 fn link_position(link: &Link, level: u8, ncw: usize) -> Result<(usize, Vec<Option<usize>>), String> {
-    let placed = noiseless_position(&link.tx, &link.rx, &link.clean(), level, ncw)?;
+    let placed = placed_position(&link.tx, &link.rx, &link.clean(), level, ncw)?;
     let found = Detector::ALL.iter().map(|&d| link.rx.ofdm.detect_with(d, &placed.noiseless, 0).at).collect();
     Ok((placed.truth, found))
 }
@@ -692,24 +694,18 @@ fn nominal_position(tx: &Modem, clean: &FmChannelConfig) -> usize {
 }
 
 /// The true position of a `level` burst of `ncw` codewords that `tx` sends over the
-/// noiseless channel `clean` and `rx` receives, as [`link_position`] defines it, with
+/// channel `clean`, which is the link's without its noise, and `rx` receives, as [`link_position`] defines it, with
 /// the knee it was placed at and the first noiseless copy. `Err` when the link cannot
 /// be measured.
 ///
-/// Placing it sends some 50 to 150 noisy bursts and decodes each of the last 32 at a
+/// Placing it sends up to 256 noisy bursts and decodes each of the last 32 at a
 /// dozen timings, so each link is placed once per process: the result depends only on
 /// the two modems' parameters, the sender's leader, the channel and the burst's layout,
 /// which make the key.
-fn noiseless_position(
-    tx: &Modem,
-    rx: &Modem,
-    clean: &FmChannelConfig,
-    level: u8,
-    ncw: usize,
-) -> Result<Placed, String> {
+fn placed_position(tx: &Modem, rx: &Modem, clean: &FmChannelConfig, level: u8, ncw: usize) -> Result<Placed, String> {
     type Cell = Arc<OnceLock<Result<Placed, String>>>;
     static PLACED: Mutex<BTreeMap<String, Cell>> = Mutex::new(BTreeMap::new());
-    assert_eq!(clean.cnr_db, None, "the true position is measured without noise");
+    assert_eq!(clean.cnr_db, None, "takes the channel without noise: the placement adds its own");
     let key = format!("{:?} {:?} {:?} {clean:?} {level} {ncw}", tx.ofdm.p, tx.txdelay, rx.ofdm.p);
     // The map is held only to find the link's cell, so links are placed side by side
     // and a second caller of one link waits for the first.
@@ -717,7 +713,7 @@ fn noiseless_position(
     cell.get_or_init(|| place(tx, rx, clean, level, ncw)).clone()
 }
 
-/// Where a link's bursts are, from [`noiseless_position`].
+/// Where a link's bursts are, from [`placed_position`].
 #[derive(Clone, Debug)]
 struct Placed {
     /// The true position.
@@ -729,7 +725,7 @@ struct Placed {
     noiseless: Vec<f32>,
 }
 
-/// [`noiseless_position`], measured.
+/// [`placed_position`], measured.
 fn place(tx: &Modem, rx: &Modem, clean: &FmChannelConfig, level: u8, ncw: usize) -> Result<Placed, String> {
     let sent: Vec<Burst> = (0..BEST_TIMING_COPIES).map(|t| burst(level, ncw, payload_seed(t))).collect();
     let mut rxs: Vec<Vec<f32>> = sent.iter().map(|b| transmit(clean, &tx.modulate(b))).collect();
@@ -982,7 +978,7 @@ fn ctcss_pass(
     let base = ctcss_channel(&FmChannelConfig::by_name(mode).unwrap(), case);
     let clean = FmChannelConfig { cnr_db: None, ..base.clone() };
     // The true position as in `link_position`, which no detector defines.
-    let truth = noiseless_position(m, m, &clean, level, ncw)?.truth;
+    let truth = placed_position(m, m, &clean, level, ncw)?.truth;
     // A receiver per detector, as in the main sweep.
     let receivers: Vec<Arc<Modem>> = Detector::ALL.iter().map(|&d| eval_modem(mode, 0.0, d)).collect();
     let names: Vec<&str> = Detector::ALL.iter().map(|d| d.name()).chain(["genie"]).collect();
@@ -1344,9 +1340,11 @@ fn best_timing_refuses_a_run_at_the_edge_of_the_search() {
 }
 
 /// The middle of the timings that decode does not depend on where its search starts,
-/// as long as the run is within reach: started up to nine eighths of a cyclic prefix
-/// early or late, the search grows that way and ends up where it does from the true
-/// position. Started so far off that the run reaches the limit of the search, or lies
+/// as long as the run is within reach: started a cyclic prefix early or late, the search
+/// grows that way and ends up exactly where it does from the true position, since it
+/// tries the same timings. Started nine eighths of a prefix off it tries the timings in
+/// between, and need only end up within a sixteenth of a prefix of there (it too ends
+/// up in the same place, as the modem stands). Started so far off that the run reaches the limit of the search, or lies
 /// beyond it, it refuses. And a link has no knee where nothing decodes: ten cyclic
 /// prefixes from the burst.
 #[test]
@@ -1360,13 +1358,15 @@ fn decode_centre_finds_the_run_from_either_side_and_refuses_one_out_of_reach() {
     // Every start is a multiple of the search's step from the others, so the searches
     // share most of their timings.
     let mut seen = BTreeMap::new();
-    let off = [ncp, 9 * ncp / 8];
-    for around in off.iter().flat_map(|o| [truth - o, truth + o]).chain([truth]) {
-        let centre = decode_centre(m, &trials, around, &mut seen);
-        assert!(
-            centre.as_ref().is_ok_and(|c| c.abs_diff(truth) <= ncp / 8),
-            "from {around}: {centre:?}, true position {truth}"
-        );
+    let home = decode_centre(m, &trials, truth, &mut seen).unwrap();
+    for (off, within) in [(ncp, 0), (9 * ncp / 8, ncp / 16)] {
+        for around in [truth - off, truth + off] {
+            let centre = decode_centre(m, &trials, around, &mut seen);
+            assert!(
+                centre.as_ref().is_ok_and(|c| c.abs_diff(home) <= within),
+                "from {around}: {centre:?}, from the true position {home}"
+            );
+        }
     }
     let out_of_reach = [
         (truth - 3 * ncp / 2, "edge of the search"),
@@ -1448,7 +1448,7 @@ fn link_position_refuses_a_link_the_genie_cannot_decode() {
     for (mode, tilt) in [("wide", -18.0), ("narrow", 24.0)] {
         let r = link_position(&Link::new(mode, "matched", tilt), 1, 1);
         assert!(
-            r.as_ref().is_err_and(|e| e.contains("the genie decodes")),
+            r.as_ref().is_err_and(|e| e.contains("noiseless bursts")),
             "{mode} tilt {tilt}: not refused as a link the genie cannot decode: {r:?}"
         );
     }
@@ -1490,7 +1490,7 @@ fn room_both_sides(mode: &str, chan: &str, tilt: f32) -> Result<(f32, f32), Stri
     let m = &*link.rx;
     let ncp = m.ofdm.p.ncp as isize;
     let clean = link.clean();
-    let placed = noiseless_position(&link.tx, m, &clean, 1, 1)?;
+    let placed = placed_position(&link.tx, m, &clean, 1, 1)?;
     let truth = placed.truth;
     // The knee from the true position is near the one from the cleanest timing, as a
     // rule: where no CNR near it lands in the band, the whole range is searched.
