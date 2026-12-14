@@ -2,7 +2,7 @@
 //!
 //! Time is the input sound card's sample clock. While transmitting, received
 //! audio is ignored (half duplex). PTT is keyed before a burst's audio is
-//! queued, and released only after the sound card has taken the last sample
+//! queued, and released only after the sound card has played the last sample
 //! plus `txtail_s`. A watchdog unkeys the radio if a transmission runs far
 //! longer than expected.
 //!

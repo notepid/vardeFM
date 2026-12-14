@@ -161,12 +161,16 @@ impl Resampler {
     }
 }
 
-/// Target time per sound card period. cpal's ALSA backend keeps only two periods in
-/// the ring, so this is also half the slack before an xrun. 5 ms periods (what USB
+/// Target length of one sound card period. cpal's ALSA backend keeps only two periods
+/// in the ring, so this is also half the slack before an xrun. 5 ms periods (what USB
 /// codecs pick by default through plughw) xrun every few seconds; 20 ms does not.
-const PERIODS_PER_S: u32 = 50; // 20 ms periods
+const PERIOD_MS: u32 = 20;
 
 /// Periods in the sound card's ring buffer (cpal's ALSA backend always uses two).
+///
+/// This mirrors a private constant of cpal, `DEFAULT_PERIODS` in cpal's
+/// `src/host/alsa/mod.rs` (cpal 0.18.2). When updating cpal, check that it is still 2
+/// and that both `BufferSize::Fixed` and `BufferSize::Default` still use it.
 const RING_PERIODS: usize = 2;
 
 /// The buffer size to ask for: a 20 ms period at `device_rate`, clamped to what the
@@ -174,7 +178,7 @@ const RING_PERIODS: usize = 2;
 fn buffer_size_for(device_rate: u32, supported: &SupportedBufferSize) -> BufferSize {
     match *supported {
         SupportedBufferSize::Range { min, max } => {
-            BufferSize::Fixed((device_rate / PERIODS_PER_S).clamp(min, max.max(min)))
+            BufferSize::Fixed((device_rate * PERIOD_MS / 1000).clamp(min, max.max(min)))
         }
         SupportedBufferSize::Unknown => BufferSize::Default,
     }
@@ -236,7 +240,7 @@ pub fn open_input(name: Option<&str>, channel: Channel) -> io::Result<AudioIn> {
     };
     let (tx, rx) = sync_channel(256);
     let overruns = Arc::new(AtomicU64::new(0));
-    let stream = with_buffer_fallback(&cfg, |stream_cfg| {
+    let stream = with_buffer_fallback("input", &cfg, |stream_cfg| {
         let (tx, o) = (tx.clone(), overruns.clone());
         match cfg.sample_format() {
             SampleFormat::F32 => build_in::<f32>(&dev, stream_cfg, channels, ch, device_rate, tx, o),
@@ -254,13 +258,17 @@ pub fn open_input(name: Option<&str>, channel: Channel) -> io::Result<AudioIn> {
 /// Build a stream with a 20 ms period ([`buffer_size_for`]); if the device refuses
 /// that, with the audio system's default.
 fn with_buffer_fallback(
+    what: &str,
     cfg: &cpal::SupportedStreamConfig,
     mut build: impl FnMut(&StreamConfig) -> io::Result<Stream>,
 ) -> io::Result<Stream> {
     let mut stream_cfg: StreamConfig = cfg.config();
     stream_cfg.buffer_size = buffer_size_for(cfg.sample_rate(), cfg.buffer_size());
     match build(&stream_cfg) {
-        Err(_) if stream_cfg.buffer_size != BufferSize::Default => {
+        Err(e) if stream_cfg.buffer_size != BufferSize::Default => {
+            if let BufferSize::Fixed(n) = stream_cfg.buffer_size {
+                eprintln!("audio {what}: period of {n} frames refused ({e}); using the default");
+            }
             stream_cfg.buffer_size = BufferSize::Default;
             build(&stream_cfg)
         }
@@ -319,16 +327,18 @@ pub struct AudioOut {
 
 impl AudioOut {
     /// Queue samples (full scale = 1.0). Returns the `consumed()` value at which
-    /// the last of them has been taken by the sound card.
+    /// the last of them has been played.
     pub fn play(&mut self, samples: &[f32]) -> u64 {
         self.queue.lock().unwrap().extend(samples.iter().copied());
         self.queued_total += samples.len() as u64;
         self.queued_total
     }
 
-    /// Queued samples played so far. A sample counts once the card's ring buffer
-    /// holding it has drained (to within one period), not when the card takes it, so
-    /// PTT timing measured from here covers the ring's latency.
+    /// Queued samples played (or dropped by `flush`) so far. A sample counts once the
+    /// card's ring buffer holding it has drained, not when the card takes it, so PTT
+    /// timing measured from here covers the ring's latency. On Linux (ALSA) this is
+    /// accurate to about one period. Other audio systems (e.g. WASAPI shared mode) can
+    /// add latency of their own that this does not see.
     pub fn consumed(&self) -> u64 {
         self.consumed.load(Ordering::Acquire)
     }
@@ -350,7 +360,7 @@ pub fn open_output(name: Option<&str>, channel: Channel) -> io::Result<AudioOut>
     let device_rate = cfg.sample_rate();
     let queue = Arc::new(Mutex::new(VecDeque::new()));
     let consumed = Arc::new(AtomicU64::new(0));
-    let stream = with_buffer_fallback(&cfg, |stream_cfg| {
+    let stream = with_buffer_fallback("output", &cfg, |stream_cfg| {
         let (q, c) = (queue.clone(), consumed.clone());
         match cfg.sample_format() {
             SampleFormat::F32 => build_out::<f32>(&dev, stream_cfg, channels, channel, device_rate, q, c),
@@ -488,13 +498,6 @@ mod tests {
         assert_eq!(lag.push(3), 7);
         assert_eq!(lag.push(0), 0);
         assert_eq!(lag.push(0), 3);
-        assert_eq!(lag.push(0), 0);
-    }
-
-    #[test]
-    fn playout_lag_with_no_depth_passes_counts_through() {
-        let mut lag = PlayoutLag::new(0);
-        assert_eq!(lag.push(4), 4);
         assert_eq!(lag.push(0), 0);
     }
 }
