@@ -151,6 +151,7 @@ fn digipeater_switched_off_drops_the_link_on_both_ends() {
     net.write(b, b"anyone?");
     net.run_until(600.0, |n| n.both_idle());
     assert!(net.has(A, &LinkEvent::Disconnected) && net.has(b, &LinkEvent::Disconnected));
+    net.settle(60.0);
 }
 
 #[test]
@@ -162,6 +163,7 @@ fn connect_via_absent_digipeater_gives_up() {
     assert!(t < 60.0, "took {t} s");
     assert_eq!(net.nodes[A].events, vec![LinkEvent::Disconnected]);
     assert!(net.nodes[net.b()].events.is_empty());
+    net.settle(60.0);
 }
 
 #[test]

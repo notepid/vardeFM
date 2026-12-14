@@ -10,6 +10,7 @@ fn connect_to_absent_station_gives_up() {
     let t = net.run_until(60.0, |n| n.nodes[0].node.link.is_idle());
     assert!(t < 25.0, "took {t} s");
     assert_eq!(net.nodes[0].events, vec![LinkEvent::Disconnected]);
+    net.settle(60.0);
 }
 
 #[test]
@@ -19,11 +20,13 @@ fn not_listening_or_wrong_call_is_ignored() {
     net.connect(0, "LA1AAA", "LA2BBB-1", &[]);
     net.run_until(60.0, |n| n.nodes[0].node.link.is_idle());
     assert!(net.nodes[1].events.is_empty());
+    net.settle(60.0);
 
     let mut net = Net::new(6, 0.0, 0.0);
     net.connect(0, "LA1AAA", "LA9ZZZ", &[]);
     net.run_until(60.0, |n| n.nodes[0].node.link.is_idle());
     assert!(net.nodes[1].events.is_empty());
+    net.settle(60.0);
 }
 
 /// B (LA2BBB-1) on its own, listening.

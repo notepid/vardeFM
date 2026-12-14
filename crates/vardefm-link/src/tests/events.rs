@@ -392,6 +392,13 @@ fn settle_does_not_wait_for_a_station_switched_off() {
 }
 
 #[test]
+#[should_panic(expected = "invariant Isolation switched off (no reason), but nothing broke it")]
+fn an_invariant_switched_off_that_nothing_breaks_fails() {
+    let mut net = quiet_session(34, &[]);
+    net.skip(Invariant::Isolation, "no reason");
+}
+
+#[test]
 fn an_invariant_switched_off_is_not_checked() {
     let mut net = quiet_session(34, &[]);
     net.skip(Invariant::Isolation, "the data comes from a station outside the Net");

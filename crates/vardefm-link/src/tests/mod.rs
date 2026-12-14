@@ -85,8 +85,8 @@ const STRANGER: usize = usize::MAX;
 /// then what is left for the hosts: the BUFFER reports. Each call `Net` makes on a
 /// station (or the test makes through `Net`) is followed at once by an `AbortEnded` if
 /// the abort ended in it, then by the host events the call produced. Host events from
-/// a call the test makes on a link directly, past `Net`, are logged with the next call
-/// `Net` makes on that station, or at the end of the step.
+/// a call the test makes on a link directly, past `Net`, are logged before the next call
+/// `Net` makes on that station, or at the end of the step, with no cause.
 #[derive(Clone, Debug)]
 enum Event {
     /// A station keyed up. `repeat`: a digipeater repeat. `initiated`: the link started
@@ -115,11 +115,15 @@ enum Event {
     /// A burst on its way to a station did not get there.
     Lost { t: f64, to: usize, from: usize, header: Header, why: Lost },
     /// The link told its host something. `session`: on `Connected`, the session id.
-    Host { t: f64, at: usize, event: LinkEvent, session: Option<u8> },
+    /// `cause`: the log index of the event whose call produced it (a `Heard`, `Keyed`,
+    /// `Unkeyed` or `HostIn` at that station), `None` for a poll that sent nothing and
+    /// for a call past `Net`.
+    Host { t: f64, at: usize, event: LinkEvent, session: Option<u8>, cause: Option<usize> },
     /// The test, as host, told the link something, and whether the link took it.
     HostIn { t: f64, at: usize, input: HostInput, accepted: bool },
     /// An aborted session's Disc exchange is over (the link left `State::Aborting`).
-    AbortEnded { t: f64, at: usize },
+    /// `cause` as for `Host`.
+    AbortEnded { t: f64, at: usize, cause: Option<usize> },
 }
 
 /// Why a burst did not get to a station, in the order the checks run.
@@ -322,19 +326,28 @@ impl Net {
         matches!(self.nodes[i].node.link.state, State::Aborting(_))
     }
 
-    /// After a call on station `i`'s node: logs `AbortEnded` if it was aborting before
-    /// the call (`was`) and is not now, then the host events the call produced, so that
-    /// they are in order and `Host.session` is read from the state they left.
-    fn after_call(&mut self, i: usize, was: bool) {
-        if was && !self.aborting(i) {
-            self.log.push(Event::AbortEnded { t: self.now, at: i });
-        }
+    /// Before a call on station `i`'s node: logs, with no cause, the host events a call
+    /// past `Net` left, and returns whether the station is aborting, for `after_call`.
+    fn before_call(&mut self, i: usize) -> bool {
         let events = std::mem::take(&mut self.nodes[i].node.link.events);
-        self.log_host(i, events);
+        self.log_host(i, events, None);
+        self.aborting(i)
     }
 
-    /// Hands host events to station `at`'s host and logs them.
-    fn log_host(&mut self, at: usize, events: Vec<LinkEvent>) {
+    /// After a call on station `i`'s node: logs `AbortEnded` if it was aborting before
+    /// the call (`was`) and is not now, then the host events the call produced, so that
+    /// they are in order and `Host.session` is read from the state they left. `cause`:
+    /// the event the call logged, if any.
+    fn after_call(&mut self, i: usize, was: bool, cause: Option<usize>) {
+        if was && !self.aborting(i) {
+            self.log.push(Event::AbortEnded { t: self.now, at: i, cause });
+        }
+        let events = std::mem::take(&mut self.nodes[i].node.link.events);
+        self.log_host(i, events, cause);
+    }
+
+    /// Hands host events to station `at`'s host and logs them, as caused by `cause`.
+    fn log_host(&mut self, at: usize, events: Vec<LinkEvent>, cause: Option<usize>) {
         let n = &mut self.nodes[at];
         for e in events {
             if let LinkEvent::Data(d) = &e {
@@ -344,7 +357,7 @@ impl Net {
                 (LinkEvent::Connected { .. }, State::Connected(s) | State::Aborting(s)) => Some(s.id),
                 _ => None,
             };
-            self.log.push(Event::Host { t: self.now, at, event: e.clone(), session });
+            self.log.push(Event::Host { t: self.now, at, event: e.clone(), session, cause });
             n.events.push(e);
         }
     }
@@ -381,11 +394,12 @@ impl Net {
         for i in 0..self.nodes.len() {
             if self.nodes[i].tx.as_ref().is_some_and(|t| now >= t.1) {
                 let (start, end, ..) = self.nodes[i].tx.take().unwrap();
-                let was = self.aborting(i);
+                let was = self.before_call(i);
                 self.nodes[i].node.tx_done(now);
                 self.airtime += end - start;
+                let cause = Some(self.log.len());
                 self.log.push(Event::Unkeyed { t: now, from: i });
-                self.after_call(i, was);
+                self.after_call(i, was, cause);
             }
         }
         // Deliver.
@@ -437,10 +451,10 @@ impl Net {
                 continue;
             }
             let busy = self.busy(i);
-            let was = self.aborting(i);
+            let was = self.before_call(i);
             let polled = self.nodes[i].node.poll(now, busy);
             let Some((b, digi)) = polled else {
-                self.after_call(i, was);
+                self.after_call(i, was, None);
                 continue;
             };
             let dur = self.modem.burst_seconds(b.header.level, b.header.ncw as usize) as f64;
@@ -473,14 +487,15 @@ impl Net {
             }
             let initiated = self.initiated(i, &b.header, digi);
             let info = (!digi).then(|| self.nodes[i].node.link.last_tx().clone());
+            let cause = Some(self.log.len());
             self.log.push(Event::Keyed { t: now, from: i, header: b.header, repeat: digi, initiated, busy, info, end });
             self.nodes[i].tx = Some((now, end, b, digi));
-            self.after_call(i, was);
+            self.after_call(i, was, cause);
         }
         // What is left: the BUFFER reports, which `take_events` makes.
         for at in 0..self.nodes.len() {
             let events = self.nodes[at].node.link.take_events();
-            self.log_host(at, events);
+            self.log_host(at, events, None);
         }
     }
 
@@ -491,11 +506,12 @@ impl Net {
             let s = &n.nodes[to].node.link.stats;
             s.codewords_received - s.codewords_failed
         };
-        let (was, before) = (self.aborting(to), usable(self));
+        let (was, before) = (self.before_call(to), usable(self));
         self.nodes[to].node.on_burst(self.now, rx);
         let codewords_ok = (usable(self) - before) as usize;
+        let cause = Some(self.log.len());
         self.log.push(Event::Heard { t: self.now, to, from, header: rx.header, codewords_ok, injected });
-        self.after_call(to, was);
+        self.after_call(to, was, cause);
     }
 
     /// Hands a burst straight to station `to`, past the air, as if from `from` (or from a
@@ -516,10 +532,11 @@ impl Net {
     /// Runs `f` on station `at`'s link as its host, and logs `input`. `f` returns
     /// whether the link took the input, which is returned.
     fn host_input(&mut self, at: usize, input: HostInput, f: impl FnOnce(&mut Link, f64) -> bool) -> bool {
-        let was = self.aborting(at);
+        let was = self.before_call(at);
         let accepted = f(&mut self.nodes[at].node.link, self.now);
+        let cause = Some(self.log.len());
         self.log.push(Event::HostIn { t: self.now, at, input, accepted });
-        self.after_call(at, was);
+        self.after_call(at, was, cause);
         accepted
     }
 
@@ -612,9 +629,14 @@ impl Net {
         }
     }
 
+    /// Station `i`'s name, or "stranger" for [`STRANGER`].
+    fn name(&self, i: usize) -> &str {
+        self.nodes.get(i).map_or("stranger", |n| n.name.as_str())
+    }
+
     /// `events`, one per line, with station names.
     fn describe(&self, events: &[Event]) -> String {
-        let name = |i: usize| self.nodes.get(i).map_or("stranger", |n| n.name.as_str());
+        let name = |i: usize| self.name(i);
         let burst = |h: &Header| format!("{:?} s={} ncw={} lvl={} hop={}", h.kind, h.session, h.ncw, h.level, h.hop());
         let line = |e: &Event| -> String {
             let what = match e {
@@ -706,7 +728,8 @@ impl Net {
         self.nodes[A].node.link.is_idle() && self.nodes[self.b()].node.link.is_idle()
     }
 
-    /// Switches `invariant` off for this scenario, for the reason `why`.
+    /// Switches `invariant` off for this scenario, for the reason `why`. The check panics
+    /// if nothing breaks it, so a skip goes once its cause is fixed.
     fn skip(&mut self, invariant: Invariant, why: &'static str) {
         self.skipped.push((invariant, why));
     }
@@ -717,11 +740,14 @@ impl Net {
         self.check_log(None);
     }
 
-    /// Runs until every link of a station switched on is idle and nothing is on the air,
-    /// then checks the log as a finished scenario: also that every session has ended at
-    /// both ends (stations switched off are exempt), and every accepted CONNECT ended.
+    /// Runs until every link of a station switched on is idle and nothing is on the air
+    /// or on its way, then checks the log as a finished scenario: also that every session
+    /// has ended at both ends (stations switched off are exempt), and every accepted
+    /// CONNECT ended.
     fn settle(&mut self, limit: f64) {
-        self.run_until(limit, |n| n.air_clear() && n.nodes.iter().all(|x| x.dead || x.node.link.is_idle()));
+        self.run_until(limit, |n| {
+            n.air_clear() && n.air.is_empty() && n.nodes.iter().all(|x| x.dead || x.node.link.is_idle())
+        });
         let off: Vec<bool> = self.nodes.iter().map(|x| x.dead).collect();
         self.check_log(Some(&off));
     }
@@ -734,12 +760,18 @@ impl Net {
             }
         }
         let limits: Vec<Limits> = self.nodes.iter().map(|x| Limits::from(&x.node.link.cfg)).collect();
-        let found: Vec<Violation> =
-            invariants::check(&self.log, &limits, settled).into_iter().filter(|v| !skipped(v.invariant)).collect();
+        let all = invariants::check(&self.log, &limits, settled);
+        for (i, why) in &self.skipped {
+            assert!(
+                all.iter().any(|v| v.invariant == *i),
+                "invariant {i:?} switched off ({why}), but nothing broke it: remove the skip"
+            );
+        }
+        let found: Vec<Violation> = all.into_iter().filter(|v| !skipped(v.invariant)).collect();
         if found.is_empty() {
             return;
         }
-        let name = |i: usize| self.nodes.get(i).map_or("stranger", |n| n.name.as_str());
+        let name = |i: usize| self.name(i);
         let report: Vec<String> = found
             .iter()
             .map(|v| {
@@ -875,6 +907,7 @@ fn unanswered_bursts(
     let from = net.now;
     act(&mut net, who);
     net.run_until(1200.0, |n| n.nodes[who].node.link.is_idle());
+    net.settle(60.0);
     net.sent.iter().filter(|s| s.0 == who && s.1 >= from && s.3 == kind).map(|s| (s.1, s.2)).collect()
 }
 

@@ -60,6 +60,7 @@ fn dead_peer_is_detected() {
     let t = net.run_until(120.0, |n| n.nodes[0].node.link.is_idle());
     assert!(t < 60.0, "took {t} s");
     assert!(net.has(0, &LinkEvent::Disconnected));
+    net.settle(60.0);
 }
 
 #[test]
@@ -73,6 +74,7 @@ fn idle_link_is_kept_alive_then_dropped_when_peer_dies() {
     // Then the caller disappears without a word; the called side notices.
     net.nodes[0].dead = true;
     net.run_until(200.0, |n| n.nodes[1].node.link.is_idle());
+    net.settle(60.0);
 }
 
 #[test]
@@ -229,8 +231,9 @@ fn direct_ends_retrying_together_recover() {
     assert!(dropped.is_empty(), "sessions dropped for seeds {dropped:?}");
 }
 
-/// After a DISCONNECT, a peer that keeps sending and never decodes our Disc gets at
-/// most `MAX_DISC_TRIES` Discs, then the session ends. Every Disc from A is lost on its
+/// After a DISCONNECT, a peer that keeps sending and never decodes our Disc gets
+/// exactly `MAX_DISC_TRIES` Discs, then the session ends: the peer is alive, so giving
+/// up sooner would be a regression too. Every Disc from A is lost on its
 /// way to B, and B's host writes after each one.
 #[test]
 #[ignore = "issue 93: Discs after DISCONNECT are not bounded while the peer sends"]

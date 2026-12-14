@@ -132,6 +132,7 @@ fn caller_gives_up_within_the_called_stations_connect_window() {
                 gave_up <= window,
                 "via {digis:?}, seed {seed}: gave up after {gave_up:.1} s, window {window:.1} s"
             );
+            net.settle(60.0);
         }
     }
     // The called station's own bursts hold the caller's retries back: the channel is

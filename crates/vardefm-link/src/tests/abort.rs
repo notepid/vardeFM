@@ -11,6 +11,7 @@ fn abort_tells_the_peer() {
     assert!(net.nodes[0].events.last() == Some(&LinkEvent::Disconnected), "no DISCONNECTED at the ABORT");
     let t = net.run_until(10.0, |n| n.nodes[1].node.link.is_idle());
     assert!(t < 5.0);
+    net.settle(60.0);
 }
 
 #[test]
@@ -26,6 +27,7 @@ fn abort_reaches_the_peer_through_a_digipeater() {
     // One Disc, repeated once: well before B would miss A by itself.
     let t = net.run_until(30.0, |n| n.nodes[n.b()].node.link.is_idle());
     assert!(t < 5.0, "took {t} s");
+    net.settle(60.0);
 }
 
 fn overlaps(a: (f64, f64), b: (f64, f64)) -> bool {
@@ -202,6 +204,7 @@ fn is_idle_only_once_the_abort_disc_exchange_ends() {
     assert!(matches!(net.nodes[A].node.link.state, State::Idle), "is_idle() before the abort ended");
     assert_eq!(sent_by(&net, A, Kind::Disc, t0).len(), 4, "idle before all 4 Discs went");
     assert_eq!(disconnects(&net, A), 1);
+    net.settle(60.0);
 }
 
 /// ABORT on a channel jammed for longer than the busy timeout: the Disc gives way to the
@@ -458,6 +461,7 @@ fn abort_before_our_connect_ack_ends_at_once_without_a_disc() {
     assert!(discs.is_empty(), "B's Discs at {discs:.2?}, but the caller never heard B");
     let told = net.nodes[b].events[ev0..].iter().filter(|e| **e == LinkEvent::Disconnected).count();
     assert_eq!(told, 1, "B's host told DISCONNECTED {told} times");
+    net.settle(60.0);
 }
 
 /// ABORT on the called station just after its ConnectAck went out: the caller may have

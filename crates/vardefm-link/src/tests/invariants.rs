@@ -1,6 +1,7 @@
 //! The link's invariants, checked over an event log. They read the log only: no
 //! topology and no link state, so another harness that writes the same log (one with
-//! modem audio, say) can use them as they are.
+//! modem audio, say) can use them as they are, if it records each host event's and
+//! `AbortEnded`'s `cause`.
 //!
 //! A session at a station runs from its host's `Connected` to the next `Disconnected`
 //! there. A session's partner is the next `Connected` at another station that names the
@@ -59,9 +60,10 @@ pub(super) struct Violation {
 }
 
 /// Checks `log` against every invariant. `limits[i]` is station `i`'s. With `settled`,
-/// the log is over: every link has gone idle and nothing is on the air, so the checks
-/// that need an end run too (6, and in 5 that every accepted CONNECT ends). Stations
-/// marked in `settled` (switched off) are exempt from those.
+/// the caller says the log is over: every station switched on has gone idle, and no
+/// burst is on the air or on its way, so the checks that need an end run too (6, and
+/// in 5 that every accepted CONNECT ends). Stations marked in `settled` (switched off)
+/// are exempt from those.
 pub(super) fn check(log: &[Event], limits: &[Limits], settled: Option<&[bool]>) -> Vec<Violation> {
     let sessions = host_sessions(log);
     let mut out = Vec::new();
@@ -377,7 +379,7 @@ fn both_close(log: &[Event], sessions: &[HostSession], exempt: &[bool], out: &mu
 fn isolation(log: &[Event], sessions: &[HostSession], out: &mut Vec<Violation>) {
     for (i, e) in log.iter().enumerate() {
         let Event::Host { at, event: LinkEvent::Data(_), .. } = e else { continue };
-        let heard = cause(log, i, *at).filter(|&j| matches!(&log[j], Event::Heard { to, .. } if to == at));
+        let heard = cause(e).filter(|&j| matches!(&log[j], Event::Heard { to, .. } if to == at));
         let Some(j) = heard else {
             breach(out, Invariant::Isolation, i, *at, "Data that no burst heard there caused".into());
             continue;
@@ -399,11 +401,13 @@ fn isolation(log: &[Event], sessions: &[HostSession], out: &mut Vec<Violation>) 
     }
 }
 
-/// The event that caused the host event or `AbortEnded` at `log[i]`, at station `at`.
-/// Host events come right after the call that caused them, behind an `AbortEnded` if
-/// the abort ended in it.
-fn cause(log: &[Event], i: usize, at: usize) -> Option<usize> {
-    log[..i].iter().rposition(|e| !matches!(e, Event::Host { at: a, .. } | Event::AbortEnded { at: a, .. } if *a == at))
+/// The log index of the event that caused the host event or `AbortEnded` `e`, as the
+/// harness recorded it.
+fn cause(e: &Event) -> Option<usize> {
+    match e {
+        Event::Host { cause, .. } | Event::AbortEnded { cause, .. } => *cause,
+        _ => None,
+    }
 }
 
 /// Whether the session or abort that ended at `log[i]` (a `Disconnected` or an
@@ -416,7 +420,7 @@ fn no_parting(log: &[Event], i: usize, at: usize, s: HostState) -> bool {
         Event::Heard { to, header, .. } => *to == at && matches!(header.kind, Kind::Disc | Kind::DiscAck),
         _ => false,
     };
-    !s.answered || cause(log, i, at).is_some_and(on_disc)
+    !s.answered || cause(&log[i]).is_some_and(on_disc)
 }
 
 /// The station that first sent the burst heard at `log[j]`, following digipeater repeats
@@ -527,12 +531,12 @@ mod checks {
     }
 
     fn tell(at: usize, event: LinkEvent) -> Event {
-        Event::Host { t: 0.0, at, event, session: None }
+        Event::Host { t: 0.0, at, event, session: None, cause: None }
     }
 
     fn connected(at: usize) -> Event {
         let event = LinkEvent::Connected { source: "LA1AAA".into(), destination: "LA2BBB-1".into() };
-        Event::Host { t: 0.0, at, event, session: Some(ID) }
+        Event::Host { t: 0.0, at, event, session: Some(ID), cause: None }
     }
 
     fn input(at: usize, input: HostInput) -> Event {
@@ -578,9 +582,25 @@ mod checks {
         log.iter().position(pred).expect("no such event")
     }
 
+    /// `log` with each host event's and `AbortEnded`'s cause set to the event before it
+    /// that is neither of those at the same station, as `Net` would log it.
+    fn caused(log: &[Event]) -> Vec<Event> {
+        let mut log = log.to_vec();
+        for i in 0..log.len() {
+            let (Event::Host { at, .. } | Event::AbortEnded { at, .. }) = log[i] else { continue };
+            let found = log[..i]
+                .iter()
+                .rposition(|e| !matches!(e, Event::Host { at: a, .. } | Event::AbortEnded { at: a, .. } if *a == at));
+            if let Event::Host { cause, .. } | Event::AbortEnded { cause, .. } = &mut log[i] {
+                *cause = found;
+            }
+        }
+        log
+    }
+
     fn found(log: &[Event], stations: usize, settled: bool) -> Vec<Violation> {
         let exempt = vec![false; stations];
-        check(log, &vec![LIMITS; stations], settled.then_some(exempt.as_slice()))
+        check(&caused(log), &vec![LIMITS; stations], settled.then_some(exempt.as_slice()))
     }
 
     fn passes(log: &[Event], stations: usize) {
@@ -739,7 +759,7 @@ mod checks {
             key(B1, h(Kind::DiscAck), false),
             tell(B1, LinkEvent::Disconnected),
             hear(A, B1, h(Kind::DiscAck)),
-            Event::AbortEnded { t: 0.0, at: A },
+            Event::AbortEnded { t: 0.0, at: A, cause: None },
         ]);
         passes(&log, 3);
     }
@@ -763,7 +783,7 @@ mod checks {
         log.pop();
         assert!(found(&log, 3, false).is_empty());
         fails(&log, 3, Invariant::BothClose, A);
-        let v = check(&log, &[LIMITS; 3], Some(&[true, false, false]));
+        let v = check(&caused(&log), &[LIMITS; 3], Some(&[true, false, false]));
         assert!(v.is_empty(), "a station switched off is exempt: {v:#?}");
     }
 
@@ -776,6 +796,18 @@ mod checks {
         // With nothing heard just before it.
         log.remove(i);
         fails(&log, 3, Invariant::Isolation, B1);
+    }
+
+    /// A host event logged with no cause (a call past `Net`) is not taken to come from
+    /// the burst logged before it.
+    #[test]
+    fn isolation_fails_on_data_with_no_recorded_cause() {
+        let mut log = caused(&session());
+        let i = at(&log, |e| matches!(e, Event::Host { event: LinkEvent::Data(_), .. }));
+        let Event::Host { cause, .. } = &mut log[i] else { unreachable!() };
+        *cause = None;
+        let v = check(&log, &[LIMITS; 3], None);
+        assert!(v.iter().any(|v| v.invariant == Invariant::Isolation && v.station == B1), "{v:#?}");
     }
 
     /// A routed session A - D1 - B (stations 0, 1, 2), and a station E (3) that D1 hears:
@@ -919,7 +951,7 @@ mod checks {
             tell(A, LinkEvent::Disconnected),
             key(A, h(Kind::Disc), true),
             key(A, h(Kind::Disc), true),
-            Event::AbortEnded { t: 0.0, at: A },
+            Event::AbortEnded { t: 0.0, at: A, cause: None },
             key(A, h(Kind::Disc), true),
         ]);
         let v = found(&log, 3, false);
