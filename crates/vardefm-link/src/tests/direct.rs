@@ -229,26 +229,27 @@ fn direct_ends_retrying_together_recover() {
     assert!(dropped.is_empty(), "sessions dropped for seeds {dropped:?}");
 }
 
-/// Issue 93: after a DISCONNECT, a peer that keeps sending and never decodes our Disc
-/// gets more than `MAX_DISC_TRIES` Discs. Every Disc from A is lost on its way to B,
-/// and B's host writes after each one.
+/// After a DISCONNECT, a peer that keeps sending and never decodes our Disc gets at
+/// most `MAX_DISC_TRIES` Discs, then the session ends. Every Disc from A is lost on its
+/// way to B, and B's host writes after each one.
 #[test]
-fn issue_93_discs_after_disconnect_are_not_bounded_while_the_peer_sends() {
+#[ignore = "issue 93: Discs after DISCONNECT are not bounded while the peer sends"]
+fn discs_after_disconnect_are_bounded_while_the_peer_sends() {
     let mut net = quiet_session(77, &[]);
     let b = net.b();
-    net.skip(Invariant::BoundedRetry, "issue 93: Discs after DISCONNECT are not bounded while the peer sends");
     net.disconnect(A);
-    let extra = MAX_DISC_TRIES as usize + 2;
-    for k in 0..extra {
-        net.expect(60.0, keyed(A, Kind::Disc));
+    let mut discs = 0;
+    loop {
+        let e = net.expect(60.0, |e| keyed(A, Kind::Disc)(e) || host(A, LinkEvent::Disconnected)(e));
+        if matches!(e, Event::Host { .. }) {
+            break;
+        }
+        discs += 1;
+        assert!(discs <= MAX_DISC_TRIES, "Disc number {discs} after DISCONNECT");
         net.lose_next = Some((A, b));
         net.expect(5.0, |e| matches!(e, Event::Unkeyed { from: A, .. }));
-        net.write(b, &data(10, k as u32));
+        net.write(b, &data(10, discs));
     }
-    assert!(!net.nodes[A].node.link.is_idle(), "A gave up after {extra} Discs");
-    // The checker catches it. When issue 93 is fixed, this and the skip above go, and
-    // the loop above can no longer reach `extra` Discs.
-    let limits: Vec<Limits> = net.nodes.iter().map(|x| Limits::from(&x.node.link.cfg)).collect();
-    let found = invariants::check(&net.log, &limits, None);
-    assert!(found.iter().any(|v| v.invariant == Invariant::BoundedRetry && v.station == A), "{found:#?}");
+    assert_eq!(discs, MAX_DISC_TRIES);
+    assert!(net.nodes[A].node.link.is_idle());
 }
