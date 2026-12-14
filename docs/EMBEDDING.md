@@ -54,6 +54,11 @@ vfm_advance(m, n);                    /* keep the clock running */
 vfm_free(m);
 ```
 
+`cfg.detector` chooses how the receiver finds bursts: `VFM_DETECTOR_SCHMIDL_COX`, the
+default, or `VFM_DETECTOR_MATCHED_FILTER`, which finds weaker bursts in narrow mode
+([RADIO.md](RADIO.md#burst-detector)). Other values are reserved, and `vfm_new` refuses
+them.
+
 ### Threads
 
 Do not call the library from a real-time audio callback (a CoreAudio render or

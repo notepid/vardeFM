@@ -32,12 +32,17 @@ use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use vardefm_engine::{AudioSink, EngineConfig, HostIn, HostOut, Ptt, RadioEngine, Report, RATE};
-use vardefm_modem::{Header, Kind, LEVELS};
+use vardefm_modem::{Detector, Header, Kind, LEVELS};
 
 /// Narrow (mic/speaker) mode.
 pub const VFM_MODE_NARROW: u8 = 0;
 /// Wide (9600 data port) mode.
 pub const VFM_MODE_WIDE: u8 = 1;
+
+/// Detector (`detector` in [`VfmConfig`]): Schmidl-Cox, the default.
+pub const VFM_DETECTOR_SCHMIDL_COX: u8 = 0;
+/// Detector: matched filter. In narrow mode it finds weak bursts that Schmidl-Cox misses.
+pub const VFM_DETECTOR_MATCHED_FILTER: u8 = 1;
 
 /// Sample rate of all audio in and out (Hz).
 pub const VFM_RATE: u32 = 48_000;
@@ -64,6 +69,9 @@ const _: () = {
     assert!(VFM_KIND_DATA == Kind::Data as u8);
     assert!(VFM_KIND_DISC == Kind::Disc as u8);
     assert!(VFM_KIND_DISC_ACK == Kind::DiscAck as u8);
+    // `detector` fills padding, so the layout matches a header without it.
+    assert!(mem::offset_of!(VfmConfig, seed) == 20);
+    assert!(mem::size_of::<VfmConfig>() == 24);
 };
 
 /// Configuration for [`vfm_new`].
@@ -79,6 +87,11 @@ pub struct VfmConfig {
     pub max_level: u8,
     /// 0 = one decode thread per CPU core; 1 = decode on the calling thread.
     pub decode_threads: u8,
+    /// How the receiver finds bursts: one of the `VFM_DETECTOR_*` values. Nothing on
+    /// the air depends on it. Other values are reserved for future detectors (such as
+    /// both at once); `vfm_new` refuses them. 0 is Schmidl-Cox, so a zero-filled
+    /// config gets the default.
+    pub detector: u8,
     /// 0 = pick a random seed; any other value is used as-is.
     pub seed: u32,
 }
@@ -407,6 +420,7 @@ pub unsafe extern "C" fn vfm_config_default(cfg: *mut VfmConfig) {
         tx_gain: e.tx_gain,
         max_level: e.max_level,
         decode_threads: 0,
+        detector: detector_code(e.detector),
         seed: 0,
     };
 }
@@ -434,18 +448,32 @@ pub unsafe extern "C" fn vfm_new(cfg: *const VfmConfig, cbs: *const VfmCallbacks
     }
 }
 
+fn detector_code(d: Detector) -> u8 {
+    match d {
+        Detector::SchmidlCox => VFM_DETECTOR_SCHMIDL_COX,
+        Detector::MatchedFilter => VFM_DETECTOR_MATCHED_FILTER,
+    }
+}
+
+fn detector_from(code: u8) -> Option<Detector> {
+    Detector::ALL.into_iter().find(|&d| detector_code(d) == code)
+}
+
 fn new_modem(cfg: VfmConfig, cbs: VfmCallbacks, ctx: *mut c_void) -> io::Result<Box<VfmModem>> {
     let mode = match cfg.mode {
         VFM_MODE_NARROW => "narrow",
         VFM_MODE_WIDE => "wide",
         _ => return Err(io::Error::new(io::ErrorKind::InvalidInput, "mode must be narrow or wide")),
     };
+    let detector =
+        detector_from(cfg.detector).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "unknown detector"))?;
     let eng_cfg = EngineConfig {
         mode: mode.into(),
         txdelay_s: cfg.txdelay_s,
         txtail_s: cfg.txtail_s,
         tx_gain: cfg.tx_gain,
         max_level: cfg.max_level,
+        detector,
         ..EngineConfig::default()
     };
     let decode_threads = (cfg.decode_threads > 0).then_some(cfg.decode_threads as usize);
@@ -612,5 +640,20 @@ unsafe fn leave(m: *mut VfmModem) {
     // No reference to the modem is left on the stack: every entry point has returned.
     if free {
         drop(Box::from_raw(m));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detector_codes_name_their_detectors() {
+        assert_eq!(detector_from(VFM_DETECTOR_SCHMIDL_COX), Some(Detector::SchmidlCox));
+        assert_eq!(detector_from(VFM_DETECTOR_MATCHED_FILTER), Some(Detector::MatchedFilter));
+        for d in Detector::ALL {
+            assert_eq!(detector_from(detector_code(d)), Some(d), "{d}");
+        }
+        assert_eq!(detector_from(Detector::ALL.len() as u8), None);
     }
 }

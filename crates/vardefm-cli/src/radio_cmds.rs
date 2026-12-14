@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use vardefm_audio::{open_input, open_output, period_note, Channel, RATE};
-use vardefm_modem::{Modem, OfdmParams, Receiver, RxBurst, LEVELS};
+use vardefm_modem::{Detector, Modem, OfdmParams, Receiver, RxBurst, LEVELS};
 use vardefm_ptt::PttSpec;
 use vardefm_tnc::level::{meter_line, LevelMeter, Verdict};
 
@@ -87,24 +87,92 @@ pub fn ptt_test(spec: &str, seconds: f32) -> Res {
     Ok(())
 }
 
-pub fn tone(audio_out: Option<&str>, channel: Channel, spec: &str, freq: f32, level: f32, seconds: f32) -> Res {
+/// The tone's amplitude: `level` scaled by `tx_gain`, as the modem scales its audio.
+fn tone_amplitude(level: f32, tx_gain: f32) -> Result<f32, String> {
+    for (name, v) in [("--level", level), ("--tx-gain", tx_gain)] {
+        if !(v.is_finite() && v >= 0.0) {
+            return Err(format!("{name} must be 0 or more"));
+        }
+    }
+    let amplitude = level * tx_gain;
+    if amplitude.is_finite() {
+        Ok(amplitude)
+    } else {
+        Err("--level x --tx-gain is too large".into())
+    }
+}
+
+/// Refuses a tone frequency the sound card cannot play (0 Hz up to Nyquist, both excluded).
+fn check_freq(freq: f32) -> Res {
+    let nyquist = RATE as f32 / 2.0;
+    if freq.is_finite() && freq > 0.0 && freq < nyquist {
+        Ok(())
+    } else {
+        Err(format!("--freq must be above 0 and below {nyquist} Hz"))
+    }
+}
+
+/// Longest tone, seconds. The whole tone is built in memory first (600 s is about 110 MB).
+const MAX_TONE_S: f32 = 600.0;
+
+/// The tone's length in samples. Refuses a length that would key the radio with no audio, or not
+/// fit in memory.
+fn tone_samples(seconds: f32) -> Result<usize, String> {
+    let n = if seconds.is_finite() && seconds <= MAX_TONE_S { (seconds * RATE as f32) as usize } else { 0 };
+    if n > 0 {
+        Ok(n)
+    } else {
+        Err(format!("--seconds must be at least one sample (1/{RATE} s) and at most {MAX_TONE_S}"))
+    }
+}
+
+/// Sample `i` of the tone. The phase is reduced in f64: in f32, `i` and the angle lose whole
+/// fractions of a cycle long before the 600 s limit (28.8 M samples).
+fn tone_sample(i: usize, freq: f32, amplitude: f32) -> f32 {
+    let cycles = (freq as f64 * i as f64 / RATE as f64).fract();
+    amplitude * (std::f64::consts::TAU * cycles).sin() as f32
+}
+
+/// The amplitude in dBFS, or "silence" for 0.
+fn dbfs_label(amplitude: f32) -> String {
+    if amplitude > 0.0 {
+        format!("{:.1} dBFS", 20.0 * amplitude.log10())
+    } else {
+        "silence (0 amplitude)".into()
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn tone(
+    audio_out: Option<&str>,
+    channel: Channel,
+    spec: &str,
+    freq: f32,
+    level: f32,
+    tx_gain: f32,
+    seconds: f32,
+) -> Res {
+    check_freq(freq)?;
+    let n = tone_samples(seconds)?;
+    let level = tone_amplitude(level, tx_gain)?;
     let spec: PttSpec = spec.parse()?;
     let stop = stop_flag();
     let mut ptt = vardefm_ptt::open(&spec).map_err(e)?;
     let mut out = open_output(audio_out, channel).map_err(e)?;
     println!(
-        "Tone {freq} Hz at {:.1} dBFS on '{}' ({} Hz{}) for {seconds} s, PTT {}",
-        20.0 * level.log10(),
+        "Tone {freq} Hz at {} on '{}' ({} Hz{}) for {seconds} s, PTT {}",
+        dbfs_label(level),
         out.name,
         out.device_rate,
         period_note(out.period_frames, out.device_rate),
         ptt.describe()
     );
+    if level > 1.0 {
+        eprintln!("Warning: level x tx-gain is above full scale; the tone will clip.");
+    }
     println!("Set the sound card or radio level so this tone gives full FM deviation:");
     println!("about 2.5 kHz on the mic input (narrow) or 3 kHz on the data port (wide).");
-    let n = (seconds * RATE as f32) as usize;
-    let audio: Vec<f32> =
-        (0..n).map(|i| level * (2.0 * std::f32::consts::PI * freq * i as f32 / RATE as f32).sin()).collect();
+    let audio: Vec<f32> = (0..n).map(|i| tone_sample(i, freq, level)).collect();
     ptt.set(true).map_err(e)?;
     let end = out.play(&audio);
     while out.consumed() < end && !stop.load(Ordering::Relaxed) {
@@ -133,14 +201,18 @@ fn print_burst(t: f64, b: &RxBurst) {
     );
 }
 
-pub fn monitor(audio_in: Option<&str>, channel: Channel, mode: &str) -> Res {
+/// A receiver for `mode` that finds bursts with `detector`.
+fn receiver(mode: &str, detector: Detector) -> Result<Receiver, String> {
     let params = OfdmParams::by_name(mode).ok_or("mode must be narrow or wide")?;
-    let modem = Arc::new(Modem::new(params, 0.1));
-    let mut rx = Receiver::new(modem);
+    Ok(Receiver::new(Arc::new(Modem::new(params, 0.1).with_detector(detector))))
+}
+
+pub fn monitor(audio_in: Option<&str>, channel: Channel, mode: &str, detector: Detector) -> Res {
+    let mut rx = receiver(mode, detector)?;
     let input = open_input(audio_in, channel).map_err(e)?;
     let stop = stop_flag();
     println!(
-        "Listening on '{}' ({} Hz{}). Ctrl-C to stop.",
+        "Listening on '{}' ({} Hz{}), detector {detector}. Ctrl-C to stop.",
         input.name,
         input.device_rate,
         period_note(input.period_frames, input.device_rate)
@@ -161,13 +233,12 @@ pub fn monitor(audio_in: Option<&str>, channel: Channel, mode: &str) -> Res {
     Ok(())
 }
 
-pub fn decode(path: &str, mode: &str) -> Res {
-    let params = OfdmParams::by_name(mode).ok_or("mode must be narrow or wide")?;
+pub fn decode(path: &str, mode: &str, detector: Detector) -> Res {
+    let mut rx = receiver(mode, detector)?;
     let (fs, samples) = vardefm_cli::read_wav(path).map_err(e)?;
     if fs != RATE {
         return Err(format!("{path} is {fs} Hz; it must be 48000 Hz"));
     }
-    let mut rx = Receiver::new(Arc::new(Modem::new(params, 0.1)));
     let mut count = 0;
     for chunk in samples.chunks(480).chain(std::iter::once(&vec![0.0; RATE as usize][..])) {
         for b in rx.push(chunk) {
@@ -177,4 +248,55 @@ pub fn decode(path: &str, mode: &str) -> Res {
     }
     println!("{count} bursts decoded");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{check_freq, dbfs_label, tone_amplitude, tone_sample, tone_samples, MAX_TONE_S};
+
+    #[test]
+    fn seconds_must_give_some_audio_and_fit_in_memory() {
+        assert_eq!(tone_samples(10.0), Ok(480_000));
+        assert_eq!(tone_samples(MAX_TONE_S), Ok(28_800_000));
+        for bad in [0.0, 1e-6, -1.0, f32::NAN, f32::INFINITY, MAX_TONE_S + 1.0] {
+            assert!(tone_samples(bad).is_err(), "{bad} accepted");
+        }
+    }
+
+    #[test]
+    fn tone_stays_clean_at_the_end_of_a_long_tone() {
+        // 1 kHz at 48 kHz repeats every 48 samples, so the exact value needs no large angle.
+        for i in [28_799_990, 28_799_999] {
+            let exact = (std::f64::consts::TAU * (i % 48) as f64 / 48.0).sin() as f32;
+            assert!((tone_sample(i, 1000.0, 1.0) - exact).abs() < 1e-6, "sample {i}");
+        }
+    }
+
+    #[test]
+    fn freq_must_be_playable() {
+        assert!(check_freq(1000.0).is_ok());
+        assert!(check_freq(23999.0).is_ok());
+        for bad in [0.0, -1.0, f32::NAN, f32::INFINITY, 24000.0] {
+            assert!(check_freq(bad).is_err(), "{bad} accepted");
+        }
+    }
+
+    #[test]
+    fn zero_amplitude_is_silence_not_minus_infinity() {
+        assert_eq!(dbfs_label(0.0), "silence (0 amplitude)");
+        assert_eq!(dbfs_label(0.5), "-6.0 dBFS");
+    }
+
+    #[test]
+    fn tx_gain_scales_the_tone() {
+        assert_eq!(tone_amplitude(0.5, 0.4), Ok(0.2));
+        assert_eq!(tone_amplitude(1.0, 1.0), Ok(1.0));
+    }
+
+    #[test]
+    fn bad_levels_are_refused() {
+        assert!(tone_amplitude(1.0, -0.1).unwrap_err().contains("--tx-gain"));
+        assert!(tone_amplitude(f32::NAN, 1.0).unwrap_err().contains("--level"));
+        assert!(tone_amplitude(1e30, 1e30).is_err());
+    }
 }

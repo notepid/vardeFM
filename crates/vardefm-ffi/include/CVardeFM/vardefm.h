@@ -18,6 +18,12 @@
 // Wide (9600 data port) mode.
 #define VFM_MODE_WIDE 1
 
+// Detector (`detector` in [`VfmConfig`]): Schmidl-Cox, the default.
+#define VFM_DETECTOR_SCHMIDL_COX 0
+
+// Detector: matched filter. In narrow mode it finds weak bursts that Schmidl-Cox misses.
+#define VFM_DETECTOR_MATCHED_FILTER 1
+
 // Sample rate of all audio in and out (Hz).
 #define VFM_RATE 48000
 
@@ -53,6 +59,11 @@ typedef struct VfmConfig {
   uint8_t max_level;
   // 0 = one decode thread per CPU core; 1 = decode on the calling thread.
   uint8_t decode_threads;
+  // How the receiver finds bursts: one of the `VFM_DETECTOR_*` values. Nothing on
+  // the air depends on it. Other values are reserved for future detectors (such as
+  // both at once); `vfm_new` refuses them. 0 is Schmidl-Cox, so a zero-filled
+  // config gets the default.
+  uint8_t detector;
   // 0 = pick a random seed; any other value is used as-is.
   uint32_t seed;
 } VfmConfig;

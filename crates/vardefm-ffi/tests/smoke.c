@@ -23,7 +23,8 @@ int main(void) {
     }
     VfmConfig cfg;
     vfm_config_default(&cfg);
-    if (cfg.mode != VFM_MODE_NARROW || cfg.max_level != VFM_LEVEL_COUNT - 1) {
+    if (cfg.mode != VFM_MODE_NARROW || cfg.max_level != VFM_LEVEL_COUNT - 1
+        || cfg.detector != VFM_DETECTOR_SCHMIDL_COX) {
         fprintf(stderr, "bad defaults\n");
         return 1;
     }
