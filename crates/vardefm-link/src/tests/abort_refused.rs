@@ -80,11 +80,11 @@ fn after_an_aborted_call_a_new_call_still_connects() {
     let t0 = net.now;
     let window = net.nodes[b].node.link.connect_window_s(0);
     net.abort(b);
-    // At `t`, A's ConnectReq with `id` reaches B; a session it starts is aborted at once.
+    // At `t`, a ConnectReq as A's with `id` reaches B; a session it starts is aborted at once.
     let connected = |net: &mut Net, t: f64, id: u8| {
         net.run_until(t - net.now + 1.0, |n| n.now >= t);
         let ev0 = net.nodes[b].events.len();
-        net.inject(b, A, &connect_burst(Kind::ConnectReq, id, ("LA1AAA", "LA2BBB-1"), &[], false, 0));
+        net.inject(b, STRANGER, &connect_burst(Kind::ConnectReq, id, ("LA1AAA", "LA2BBB-1"), &[], false, 0));
         let took = net.nodes[b].events[ev0..].iter().any(|e| matches!(e, LinkEvent::Connected { .. }));
         if took {
             net.abort(b);
@@ -117,14 +117,13 @@ fn aborted_call(seed: u32, mycalls: &[&str]) -> (Net, u8, f64) {
     (net, id, t0)
 }
 
-/// Hands B `req`, from `source`, at `now`, and returns whether B took it as a new call,
-/// from `source` to `destination`.
+/// Hands B `req` at `now`, as from a station outside the `Net`, and returns whether B
+/// took it as a new call, from `source` to `destination`.
 fn takes_call(net: &mut Net, now: f64, req: &RxBurst, source: &str, destination: &str) -> bool {
     let b = net.b();
     net.run_until(now - net.now + 1.0, |n| n.now >= now);
-    let from = if source == "LA1AAA" { A } else { STRANGER };
     let ev0 = net.nodes[b].events.len();
-    net.inject(b, from, req);
+    net.inject(b, STRANGER, req);
     net.nodes[b].events[ev0..]
         .iter()
         .any(|e| matches!(e, LinkEvent::Connected { source: s, destination: d } if s == source && d == destination))

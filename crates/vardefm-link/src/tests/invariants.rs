@@ -74,7 +74,7 @@ pub(super) fn check(log: &[Event], limits: &[Limits], settled: Option<&[bool]>) 
         both_close(log, &sessions, exempt, &mut out);
     }
     isolation(log, &sessions, &mut out);
-    quiet_idle(log, limits.len(), &mut out);
+    quiet_idle(log, &sessions, limits.len(), &mut out);
     out.sort_by_key(|v| v.index);
     out
 }
@@ -143,7 +143,8 @@ struct HostState {
     open: bool,
     /// An accepted CONNECT not yet ended by `Connected` or `Disconnected`.
     connecting: bool,
-    /// From an accepted ABORT during a session until `AbortEnded`.
+    /// From an accepted ABORT during a session until `AbortEnded`, or the next
+    /// `Connected`: an ABORT of a session never answered ends with no `AbortEnded`.
     aborting: bool,
 }
 
@@ -164,6 +165,7 @@ fn follow(states: &mut [HostState], e: &Event) {
         Event::Host { at, event: LinkEvent::Connected { .. }, .. } => {
             states[*at].open = true;
             states[*at].connecting = false;
+            states[*at].aborting = false;
         }
         Event::Host { at, event: LinkEvent::Disconnected, .. } => {
             let s = &mut states[*at];
@@ -399,16 +401,18 @@ fn same_burst(a: &Header, b: &Header) -> bool {
 }
 
 /// Invariant 8: A link with no session, no connect attempt and no abort in progress sends
-/// nothing, except a `DiscAck` in answer to a repeated `Disc` of its last closed session,
-/// and one parting `Disc`. A station that has never had a session sends no burst of its
+/// nothing, except a `DiscAck` in answer to a repeated `Disc` of its last closed session
+/// (from that session's peer, if it had a partner), and one parting `Disc`. A station that has never had a session sends no burst of its
 /// own at all (a digipeater's repeats are not its own).
-fn quiet_idle(log: &[Event], stations: usize, out: &mut Vec<Violation>) {
+fn quiet_idle(log: &[Event], sessions: &[HostSession], stations: usize, out: &mut Vec<Violation>) {
     let mut states = vec![HostState::default(); stations];
     // Per station: the id of the session open now, and of the last one closed; whether
     // a Disc of the last closed session has been heard since it closed; parting Discs
     // sent since then.
     let mut current: Vec<Option<u8>> = vec![None; stations];
     let mut closed: Vec<Option<u8>> = vec![None; stations];
+    // The station at the far end of the last closed session, if it had a partner.
+    let mut peer: Vec<Option<usize>> = vec![None; stations];
     let mut asked = vec![false; stations];
     let mut parted = vec![0u32; stations];
     for (i, e) in log.iter().enumerate() {
@@ -429,11 +433,15 @@ fn quiet_idle(log: &[Event], stations: usize, out: &mut Vec<Violation>) {
                 }
             }
             Event::Heard { to, header, .. } if header.kind == Kind::Disc && closed[*to] == Some(header.session) => {
-                asked[*to] = true;
+                if peer[*to].is_none_or(|p| origin(log, i) == Some(p)) {
+                    asked[*to] = true;
+                }
             }
             Event::Host { at, event: LinkEvent::Connected { .. }, session, .. } => current[*at] = *session,
             Event::Host { at, event: LinkEvent::Disconnected, .. } if states[*at].open => {
                 closed[*at] = current[*at];
+                let ended = sessions.iter().find(|s| s.at == *at && s.end == Some(i));
+                peer[*at] = ended.and_then(|s| s.peer).map(|p| sessions[p].at);
                 asked[*at] = false;
                 parted[*at] = 0;
             }
@@ -781,6 +789,33 @@ mod checks {
         log.push(hear(B1, A, Header { session: ID + 1, ..h(Kind::Disc) }));
         log.push(key(B1, Header { session: ID + 1, ..h(Kind::DiscAck) }, false));
         fails(&log, 3, Invariant::QuietIdle, B1);
+    }
+
+    #[test]
+    fn quiet_idle_takes_a_disc_ack_only_to_the_closed_session_peers_disc() {
+        let mut log = session();
+        log.push(hear(B1, C, h(Kind::Disc)));
+        log.push(key(B1, h(Kind::DiscAck), false));
+        fails(&log, 3, Invariant::QuietIdle, B1);
+    }
+
+    /// An ABORT of a session never answered ends with no `AbortEnded`; the next session
+    /// is checked as any other.
+    #[test]
+    fn an_abort_with_no_end_does_not_switch_the_checks_off_for_good() {
+        let mut log = vec![
+            hear(B1, A, h(Kind::ConnectReq)),
+            tell(B1, LinkEvent::Pending),
+            connected(B1),
+            input(B1, HostInput::Abort),
+            tell(B1, LinkEvent::Disconnected),
+        ];
+        log.extend(session());
+        passes(&log, 3);
+        // After that session, a Data burst from B's idle link.
+        let mut more = log.clone();
+        more.push(key(B1, h(Kind::Data), true));
+        fails(&more, 3, Invariant::QuietIdle, B1);
     }
 
     #[test]
