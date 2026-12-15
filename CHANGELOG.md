@@ -51,7 +51,7 @@ On-air compatible with 0.3.0 to 0.3.3: only retry timing changed.
 - **Bursts are decoded one OFDM symbol sooner.** The receiver waited for one symbol
   of audio after a burst that it never used, 24 ms in narrow mode and 12 ms in wide,
   before decoding it. Every reply now starts that much sooner. Receive-only: nothing
-  on the air changes.
+  on the air changes. (#117)
 
 ### Fixed
 - **DISCONNECT waits for earlier data correctly after the data port reconnects or
