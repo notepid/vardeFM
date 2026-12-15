@@ -60,16 +60,17 @@ const MOTION: &str = "rayleigh:40,bu6:40";
 const FLOOR: &str = "taps:0:0/0/inf/0,10/-0.5/inf/180";
 
 /// The codewords' grid and gate. Most of their curves fall from 90 % to 1 % within
-/// 5 dB, but wide level 6 on `bu6:40` falls only about a decade per 5 dB (20 % at
-/// 35 dB, 2.5 % at 40 dB), like the header, and the codewords of one burst share its
-/// fades, so they fail together more often than on the static channel. 1 dB keeps
-/// the gate's rates away from 10 % on every curve.
-const LEVEL_LAYOUT: Layout = Layout { per_db: 2.0, half: 6, margin: 1.0, gate_bursts: GATE_BURSTS };
-/// The header's: about a decade per 5 dB around the point, so at 1 dB the gate's rate
-/// above the point is about 6.3 %, 5 sigma of `GATE_BURSTS` times
-/// `HEADERS_PER_BURST` headers below 10 %. Each header trial is its own burst, so
-/// those are independent.
-const HEADER_LAYOUT: Layout = Layout { per_db: 2.0, half: 4, margin: 1.0, gate_bursts: GATE_BURSTS };
+/// 3 dB, but those of wide level 6 fall only about a decade per 4 to 5 dB around
+/// 10 %, and the codewords of one burst share its fades, so they fail together more
+/// often than on the static channel. At 1 dB the gate's rate above wide level 6's
+/// point on `rayleigh:40` would be about 5.6 %, within 3 binomial sigma of 10 %; at
+/// 1.5 dB it is about 3.5 %.
+const LEVEL_LAYOUT: Layout = Layout { per_db: 2.0, half: 6, margin: 1.5, gate_bursts: GATE_BURSTS };
+/// The header's: about a decade per 8 dB around the point (wide mode, level 0's
+/// drive, `rayleigh:40`), so at 2 dB the gate's rate above the point is about 5.8 %,
+/// 5.6 sigma of `GATE_BURSTS` times `HEADERS_PER_BURST` headers below 10 %. Each
+/// header trial is its own burst, so those are independent.
+const HEADER_LAYOUT: Layout = Layout { per_db: 2.0, half: 8, margin: 2.0, gate_bursts: GATE_BURSTS };
 
 /// Bursts per point of the gate, as `level_gate`.
 const GATE_BURSTS: u32 = 100;
