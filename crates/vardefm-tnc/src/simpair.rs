@@ -30,7 +30,7 @@ pub struct SimPairConfig {
     pub mode: String,
     /// Carrier-to-noise ratio in dB; None = noiseless.
     pub cnr_db: Option<f32>,
-    /// Flat fading (None = static). Each transmission gets its own independent fading
+    /// Fading, flat or multipath (None = static). Each transmission gets its own independent fading
     /// process, seeded like its noise.
     pub fading: Option<Fading>,
     /// Receiver clock error in ppm (both directions).
@@ -163,7 +163,7 @@ impl SimPair {
             ports: host_ports,
             channel: FmChannelConfig {
                 cnr_db: cfg.cnr_db,
-                fading: cfg.fading,
+                fading: cfg.fading.clone(),
                 clock_offset_ppm: cfg.ppm,
                 keyup_delay_s: cfg.keyup_s,
                 lead_silence_s: 0.0,

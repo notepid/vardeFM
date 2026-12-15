@@ -102,7 +102,7 @@ vardefm sim-pair --cnr 18 --ppm -40 --record wavs
 |---|---|
 | `--mode narrow\|wide` | mic/speaker audio or 9600 data port |
 | `--cnr <dB>` | carrier-to-noise ratio (omit for no noise) |
-| `--fading <spec>` | flat fading of a mobile or portable path: `rayleigh:<Doppler Hz>` or `rician:<Doppler Hz>:<K dB>`; `--cnr` is then the mean CNR. Each transmission fades independently, which is only realistic above a few Hz of Doppler (fades much shorter than a burst); the squelch stays open through fades |
+| `--fading <spec>` | fading of a mobile or portable path, flat or multipath (see below); `--cnr` is then the mean CNR. Each transmission fades independently, which is only realistic above a few Hz of Doppler (fades much shorter than a burst); the squelch stays open through fades |
 | `--ppm <n>` | sound-card clock error |
 | `--keyup <s>`, `--txdelay <s>` | radio key-up time and the modem's leader (must be longer) |
 | `--a-port`, `--b-port` | command ports (data = +1); defaults 8300 and 8310 |
@@ -111,6 +111,24 @@ vardefm sim-pair --cnr 18 --ppm -40 --record wavs
 | `--seed <n>` | noise seed |
 | `--digi <call>` | put a digipeater between A and B (repeat for up to 2); A and B then hear only their neighbours |
 | `--hop-margin <s>` | extra wait per digipeater on A and B (default 0.5, at most 10) |
+
+Fading specs. The Doppler is at most 100 Hz.
+
+| Spec | Channel |
+|---|---|
+| `rayleigh:<Doppler Hz>` | flat Rayleigh fading |
+| `rician:<Doppler Hz>:<K dB>` | flat Rician fading; K may be `inf` |
+| `tu6:<Doppler Hz>`, `bu6:`, `ra4:`, `ht6:` | COST 207 multipath: typical urban, bad urban, rural area, hilly terrain |
+| `taps:<Doppler Hz>:<delay us>/<power dB>[/<K dB>[/<phase deg>]],...` | custom tapped delay line |
+
+Multipath is a tapped delay line: each tap is a delayed copy of the carrier with its
+own independent fade, all with the same Doppler. Delayed rays distort the discriminator
+output, so they leave an error floor that more CNR does not remove. Tap powers are
+relative; they are normalised so that `--cnr` stays the mean CNR. A tap without a K is
+Rayleigh. K = `inf` is a fixed amplitude, and the phase field sets its start phase
+(otherwise it is random per seed), so `taps:0:0/0/inf/0,10/-3/inf/180` is a static
+two-ray channel with a notch mid-channel. Every tap has the Jakes (Clarke) Doppler
+spectrum; COST 207's Gauss spectra for the longer delays are not modelled.
 
 It prints one line per transmission and per reception:
 ```
@@ -126,6 +144,9 @@ vardefm sim --mode narrow --mod qpsk --cnr 12 --ppm 80
 
 # The same on a mobile path: Rayleigh fading with 20 Hz Doppler, 25 dB mean CNR
 vardefm sim --mode narrow --mod qpsk --cnr 25 --fading rayleigh:20
+
+# The same in a city: COST 207 bad-urban multipath
+vardefm sim --mode narrow --mod qpsk --cnr 25 --fading bu6:20
 
 # Bit-error table over signal level for every modulation (uncoded)
 vardefm sweep --mode wide
@@ -174,7 +195,7 @@ VARDEFM_TEST_WAV_DIR=wavs cargo test --test audio
 Benchmarks (ignored by default; run in release mode):
 ```sh
 cargo test --release -p vardefm-modem level_table -- --ignored --nocapture   # level vs CNR
-cargo test --release -p vardefm-modem fading_table -- --ignored --nocapture  # same, Rayleigh 5/20/80 Hz
+cargo test --release -p vardefm-modem fading_table -- --ignored --nocapture  # same, Rayleigh 5/20/80 Hz, or VARDEFM_FADING=<spec>; TRIALS=<bursts per point>
 cargo test --release -p vardefm-tnc --test simpair fading_soak -- --ignored --nocapture  # ARQ soak under fading
 cargo test --release -p vardefm-fec fer_curve -- --ignored --nocapture       # LDPC curves
 ```

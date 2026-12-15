@@ -32,8 +32,19 @@ On-air compatible with 0.3.0 to 0.3.3: only retry timing changed.
   `--fading rayleigh:<Doppler Hz>` or `--fading rician:<Doppler Hz>:<K dB>`, and the
   `fading_table` benchmark runs the level table at 5, 20 and 80 Hz Doppler. Simulator
   only: nothing on the air changes. (#114)
+- **Multipath in the FM channel simulator.** `Fading` is now a tapped delay line: each
+  `Tap` has a delay, a power, an optional K-factor (`inf` for a fixed amplitude) and an
+  optional start phase, and fades independently. `--fading` takes the COST 207
+  profiles `tu6`, `bu6`, `ra4` and `ht6` as `<name>:<Doppler Hz>`, and custom taps as
+  `taps:<Doppler Hz>:<delay us>/<power dB>[/<K dB>[/<phase deg>]],...`. This reproduces
+  the error floor that urban multipath leaves (#113). `fading_table` takes `TRIALS`.
+  Simulator only: nothing on the air changes.
 
 ### Changed
+- `vardefm_sim::Fading` holds a `Vec<Tap>` instead of a K-factor, so it is no longer
+  `Copy`, and `Fading::gains` takes a tap index. The fading gains are computed at
+  1 kHz and interpolated, so flat-fading runs give other samples with the same
+  statistics, and the Doppler is limited to 100 Hz (was fs/2).
 - `vardefm_audio::list_devices` returns `DeviceInfo` (name and id) instead of plain
   names.
 - `EngineConfig`, `RadioConfig`, `SimPairConfig` and the C `VfmConfig` have a new

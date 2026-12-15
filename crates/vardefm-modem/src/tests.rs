@@ -103,10 +103,11 @@ fn level_table() {
     }
 }
 
-/// The level table on Rayleigh fading channels (mobile or portable "picket fencing"),
-/// CNR being the mean CNR. Compare with `level_table`.
+/// The level table on fading channels, CNR being the mean CNR. Compare with `level_table`.
 /// `cargo test --release -p vardefm-modem fading_table -- --ignored --nocapture`
-/// `VARDEFM_FADING=rician:20:6` runs one fading spec instead of Rayleigh at 5, 20 and 80 Hz.
+/// By default it runs flat Rayleigh fading (mobile or portable "picket fencing") at 5, 20
+/// and 80 Hz. `VARDEFM_FADING=rician:20:6` (or a multipath spec such as `bu6:40`) runs one
+/// fading spec instead; `TRIALS=50` sets the bursts per point (default 8).
 #[test]
 #[ignore]
 fn fading_table() {
@@ -114,10 +115,11 @@ fn fading_table() {
         Ok(s) => vec![s.parse().unwrap()],
         Err(_) => [5.0, 20.0, 80.0].map(Fading::rayleigh).to_vec(),
     };
+    let trials = std::env::var("TRIALS").map_or(8, |t| t.parse().expect("TRIALS"));
     let cnrs = [10.0, 14.0, 17.0, 20.0, 24.0, 28.0, 33.0, 40.0, 50.0, 60.0];
-    for f in specs {
+    for f in &specs {
         for mode in ["narrow", "wide"] {
-            print_level_table(mode, Some(f), &cnrs, 8);
+            print_level_table(mode, Some(f), &cnrs, trials);
         }
     }
 }
@@ -125,7 +127,7 @@ fn fading_table() {
 /// One row per level: success rate / mean SNR per CNR, then the lowest CNR from which
 /// every burst decoded fully, and the highest reported SNR of any burst with a failed
 /// codeword (what `SNR_THRESHOLDS_DB` in vardefm-link must stay above).
-fn print_level_table(mode: &str, fading: Option<Fading>, cnrs: &[f32], trials: u32) {
+fn print_level_table(mode: &str, fading: Option<&Fading>, cnrs: &[f32], trials: u32) {
     let m = modem(mode);
     let fname = fading.map_or("static".into(), |f| f.to_string());
     println!("{mode} {fname}: net rates {:?}", (0..7).map(|l| m.net_rate(l) as u32).collect::<Vec<_>>());
@@ -143,7 +145,7 @@ fn print_level_table(mode: &str, fading: Option<Fading>, cnrs: &[f32], trials: u
                             let b = burst(level, m.max_ncw(level).min(4), 100 + t);
                             let cfg = FmChannelConfig {
                                 cnr_db: Some(cnr),
-                                fading,
+                                fading: fading.cloned(),
                                 seed: t as u64 + 1,
                                 ..FmChannelConfig::by_name(mode).unwrap()
                             };

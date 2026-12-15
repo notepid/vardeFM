@@ -159,7 +159,7 @@ fn session_fading(mode: &str, cnr: Option<f32>, ppm: f32, seed: u64, fading: Opt
 
 /// Full session with `bytes` each way. Returns the simulated seconds the transfer took.
 fn session_with(mode: &str, cnr: Option<f32>, ppm: f32, seed: u64, fading: Option<Fading>, bytes: usize) -> f64 {
-    let sp = sim_fading(mode, cnr, ppm, seed, fading);
+    let sp = sim_fading(mode, cnr, ppm, seed, fading.clone());
     let mut a = Host::connect("A", sp.addrs[0]);
     let mut b = Host::connect("B", sp.addrs[1]);
 
@@ -200,7 +200,7 @@ fn session_with(mode: &str, cnr: Option<f32>, ppm: f32, seed: u64, fading: Optio
     println!(
         "{mode} cnr={cnr:?} ppm={ppm} fading={} seed={seed}: 2 x {} kB in {secs:.1} s ({:.0} bit/s total), airtime A {:.1} s / B {:.1} s, \
          bursts {}, disconnect {:.1} s",
-        fading.map_or("none".into(), |f| f.to_string()),
+        fading.as_ref().map_or("none".into(), |f| f.to_string()),
         bytes / 1000,
         2.0 * bytes as f64 * 8.0 / secs,
         air.0,
@@ -255,7 +255,7 @@ fn fading_soak() {
     let mode = var("MODE", "narrow");
     assert!(mode == "narrow" || mode == "wide", "MODE must be narrow or wide");
     let mut secs: Vec<f64> =
-        (0..seeds).map(|s| session_with(&mode, Some(cnr), 0.0, 100 + s, Some(fading), 50_000)).collect();
+        (0..seeds).map(|s| session_with(&mode, Some(cnr), 0.0, 100 + s, Some(fading.clone()), 50_000)).collect();
     secs.sort_by(f64::total_cmp);
     println!(
         "{mode} {fading} at {cnr} dB: {seeds} sessions, transfer time min {:.0} s, median {:.0} s, max {:.0} s",
@@ -403,7 +403,7 @@ fn via_digipeater(cnr: Option<f32>, fading: Option<Fading>, seed: u64) {
     // A and B cannot hear each other; LA3DDD sits between them.
     let sp = SimPair::start(SimPairConfig {
         cnr_db: cnr,
-        fading,
+        fading: fading.clone(),
         seed,
         speed: 20.0,
         a_port: 0,
@@ -443,7 +443,7 @@ fn via_digipeater(cnr: Option<f32>, fading: Option<Fading>, seed: u64) {
     assert!(st.bursts[1] > 0, "the digipeater repeated nothing");
     println!(
         "via digipeater, fading {}: {:.0} s, airtime A {:.1} s / D1 {:.1} s / B {:.1} s",
-        fading.map_or("none".into(), |f| f.to_string()),
+        fading.as_ref().map_or("none".into(), |f| f.to_string()),
         st.now,
         st.airtime[0],
         st.airtime[1],
