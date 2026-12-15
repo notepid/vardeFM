@@ -43,14 +43,15 @@
 //!
 //! `WRITE=1 cargo test --release -p vardefm-modem fading_sweep -- --ignored --nocapture`
 //!
-//! Environment: `MODES`, `LEVELS` and `TRIALS` as in `level_eval`; `CHANNELS` (the
+//! Environment: `MODES` and `LEVELS` as in `level_eval`; `TRIALS` (bursts per motion
+//! point; the floor always sends `FLOOR_BURSTS`); `CHANNELS` (the
 //! motion channels, both by default; `none` for the floor only), `FLOOR` (0 skips
 //! the floor), `WRITE` (sweep only).
 
 use crate::detect_eval::{env_flag, env_list, env_modes, env_or, modem};
 use crate::level_eval::{
     check_point, commit, gate, sweep, Case, Layout, Point, Spec, Target, ALL_MODES, ALL_TARGETS, COARSE_BURSTS,
-    CODEWORDS, GATE_FIRST_TRIAL, HEADERS_PER_BURST, TARGET_RATE,
+    CODEWORDS, GATE_BURSTS, GATE_FIRST_TRIAL, HEADERS_PER_BURST, TARGET_RATE,
 };
 use vardefm_sim::Fading;
 
@@ -72,8 +73,6 @@ const LEVEL_LAYOUT: Layout = Layout { per_db: 2.0, half: 6, margin: 1.5, gate_bu
 /// header trial is its own burst, so those are independent.
 const HEADER_LAYOUT: Layout = Layout { per_db: 2.0, half: 8, margin: 2.0, gate_bursts: GATE_BURSTS };
 
-/// Bursts per point of the gate, as `level_gate`.
-const GATE_BURSTS: u32 = 100;
 /// Bursts per point of the sweep's fine grid.
 const RECORD_BURSTS: u32 = 200;
 /// Bursts per floor point, recorded and gated; header points send
@@ -170,9 +169,26 @@ fn floor_channel() -> Fading {
     FLOOR.parse().unwrap()
 }
 
-/// Finds `target`'s entry of a mode in `list`, by mode and level.
-fn find<'a, T>(list: &'a [T], key: impl Fn(&T) -> (&str, u8), mode: &str, target: Target) -> Option<&'a T> {
-    list.iter().find(|p| key(p) == (mode, target.level()))
+/// A recorded entry, found by mode and level.
+trait Keyed {
+    fn key(&self) -> (&str, u8);
+}
+
+impl Keyed for Point {
+    fn key(&self) -> (&str, u8) {
+        (&self.mode, self.level)
+    }
+}
+
+impl Keyed for Loss {
+    fn key(&self) -> (&str, u8) {
+        (&self.mode, self.level)
+    }
+}
+
+/// Finds `target`'s entry of a mode in `list`.
+fn find<'a, T: Keyed>(list: &'a [T], mode: &str, target: Target) -> Option<&'a T> {
+    list.iter().find(|p| p.key() == (mode, target.level()))
 }
 
 fn header_or_level<T>(target: Target, header: T, level: T) -> T {
@@ -287,7 +303,7 @@ fn fading_gate() {
             let m = modem(mode);
             for target in Target::all(&m, &specs) {
                 let list = header_or_level(target, &ch.header, &ch.level);
-                let p = find(list, |p| (&p.mode, p.level), mode, target);
+                let p = find(list, mode, target);
                 let p = p.unwrap_or_else(|| panic!("{BASELINE}: {name} has no {}", target.label(mode)));
                 let case = Case::faded(&m, mode, target, Some(f));
                 let margin = layout(target).margin;
@@ -312,7 +328,7 @@ fn fading_gate() {
             let m = modem(mode);
             for target in Target::all(&m, &specs) {
                 let list = header_or_level(target, &base.floor.header, &base.floor.level);
-                let p = find(list, |p| (&p.mode, p.level), mode, target);
+                let p = find(list, mode, target);
                 let p = p.unwrap_or_else(|| panic!("{BASELINE}: the floor has no {}", target.label(mode)));
                 let case = Case::faded(&m, mode, target, Some(&f));
                 let rate = case.noiseless_rate(GATE_FIRST_TRIAL, FLOOR_BURSTS);
@@ -368,14 +384,14 @@ fn check_baseline(b: &Baseline) {
             for ch in &b.motion {
                 let list = header_or_level(target, &ch.header, &ch.level);
                 let at = format!("{BASELINE}: {} {}", ch.fading, target.label(mode));
-                let p = find(list, |p| (&p.mode, p.level), mode, target).unwrap_or_else(|| panic!("{at} is missing"));
+                let p = find(list, mode, target).unwrap_or_else(|| panic!("{at} is missing"));
                 assert_eq!(p.name, target.name(), "{at} is named {:?}", p.name);
                 assert_eq!(p.drive, drive, "{at} was recorded at another drive");
                 check_point(&at, &p.grid_db, &p.rate, p.cnr_db, TARGET_RATE, layout(target).margin);
             }
             let list = header_or_level(target, &b.floor.header, &b.floor.level);
             let at = format!("{BASELINE}: floor {}", target.label(mode));
-            let p = find(list, |p| (&p.mode, p.level), mode, target).unwrap_or_else(|| panic!("{at} is missing"));
+            let p = find(list, mode, target).unwrap_or_else(|| panic!("{at} is missing"));
             assert_eq!(p.name, target.name(), "{at} is named {:?}", p.name);
             assert_eq!(p.drive, drive, "{at} was recorded at another drive");
         }

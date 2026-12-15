@@ -98,7 +98,7 @@ const HEADER_MARGIN_DB: f32 = 0.35;
 /// (1.4 times at narrow level 0), and the level point with the least room, wide
 /// level 6 at +0.25 dB, would sit about 2 sigma below 10 % rather than 4.5. The
 /// sweep's warning uses the independent sigma too.
-const GATE_BURSTS: u32 = 100;
+pub(crate) const GATE_BURSTS: u32 = 100;
 /// The gate's first trial. Its bursts and noise are independent of the recorded
 /// grid's (trials from 0), so the gate is a fresh sample rather than a replay of
 /// the recording, and the sigmas above apply.

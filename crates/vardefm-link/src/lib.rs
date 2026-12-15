@@ -63,13 +63,14 @@ use vardefm_modem::{Burst, Header, Kind, Modem, FLAG_ROUTED, FLAG_UP, LEVELS};
 /// Checked against Rayleigh fading at 5, 20 and 80 Hz Doppler (the `fading_table`
 /// benchmark, 8 bursts per point): a fade lowers the reported SNR of the burst it hits,
 /// so every burst with a failed codeword reported less than its level's threshold.
-/// Under the fading gate's channels (`rayleigh:40`, `bu6:40`, and static two-rays at
-/// 10 us in antiphase, 0.5 dB and 3 dB weaker; 100 bursts per point, CNR 10 to 60 dB)
-/// every burst with a failed codeword reported less than its level's threshold plus
-/// margin. Only level 6 failed above its bare threshold: at 18.1 dB on the 3 dB
-/// two-ray. On the 0.5 dB two-ray, wide level 6 has an error floor (about a third of
-/// codewords without noise, `perf/fading.toml` in vardefm-modem) at any SNR, which no
-/// threshold fixes. So the values stay; a fading margin is issue 113's next stage.
+/// Under fading and multipath (the `fading_table` benchmark, 100 bursts per point, CNR
+/// 10 to 60 dB, on `rayleigh:40`, `bu6:40`, `taps:0:0/0/inf/0,10/-0.5/inf/180` and
+/// `taps:0:0/0/inf/0,10/-3/inf/180`) every burst with a failed codeword reported less
+/// than its level's threshold plus margin. Only level 6 failed above its bare
+/// threshold: at 18.1 dB on the 3 dB two-ray. On the 0.5 dB two-ray, wide level 6 has
+/// an error floor at any SNR (about a third of its codewords fail without noise, as
+/// the fading gate's `perf/fading.toml` in vardefm-modem records), which no threshold
+/// fixes. So the values stay; a fading margin is issue 113's next stage.
 /// This does not show that the next burst's level is right under slow fading.
 pub const SNR_THRESHOLDS_DB: [f32; 7] = [-2.0, 1.5, 4.5, 7.0, 11.0, 15.0, 18.0];
 const SNR_MARGIN_DB: f32 = 1.0;
