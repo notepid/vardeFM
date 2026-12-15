@@ -214,7 +214,7 @@ or a code's 1 % FER point (`crates/vardefm-fec/perf/ldpc.toml`), has moved. Time
 from a 14-thread laptop:
 ```sh
 cargo test --release -p vardefm-modem level_gate -- --ignored --nocapture    # about 45 s
-cargo test --release -p vardefm-modem fading_gate -- --ignored --nocapture   # about FADING_GATE_TIME
+cargo test --release -p vardefm-modem fading_gate -- --ignored --nocapture   # about 3.5 min
 cargo test --release -p vardefm-fec fer_gate -- --ignored --nocapture        # about 7 s
 ```
 A deliberate change records new points in the same PR. Commit the code first, so the
