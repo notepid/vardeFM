@@ -140,20 +140,6 @@ impl Receiver {
         out
     }
 
-    /// Sample index (in `buf`) needed to demodulate `nsym` symbols after preamble B at
-    /// `b`: the end of the last FFT window, which `demodulate` centres in the cyclic
-    /// prefix, so ncp/2 before `burst_end`.
-    fn needed(&self, b: usize, nsym: usize) -> usize {
-        self.burst_end(b, nsym) - self.modem.ofdm.p.ncp / 2
-    }
-
-    /// Sample index (in `buf`) just past the last of `nsym` symbols after preamble B at
-    /// `b`, as `Frame::end` puts it.
-    fn burst_end(&self, b: usize, nsym: usize) -> usize {
-        let p = &self.modem.ofdm.p;
-        b + p.nfft + nsym * p.symbol_len()
-    }
-
     /// Keep the channel busy until absolute sample `end`. A burst is decoded from the
     /// end of its last FFT window, ncp/2 before its last sample, and a quiet one is
     /// not heard by the busy detector.
@@ -166,7 +152,7 @@ impl Receiver {
     fn burst_level(&self, b: usize, nsym: usize) -> AudioLevel {
         let p = &self.modem.ofdm.p;
         let start = b.saturating_sub(p.ncp + p.symbol_len());
-        let end = self.burst_end(b, nsym).min(self.buf.len());
+        let end = self.modem.ofdm.frame_end(b, nsym).min(self.buf.len());
         AudioLevel::of(&self.buf[start.min(end)..end])
     }
 
@@ -176,7 +162,7 @@ impl Receiver {
         let hdr_syms = m.header_symbols();
         if let Some(Pending { b, resume, header: h }) = self.pending {
             let nsym = hdr_syms + h.ncw as usize * m.symbols_per_codeword(h.level);
-            if self.buf.len() < self.needed(b, nsym) {
+            if self.buf.len() < m.ofdm.frame_needs(b, nsym) {
                 return Some(false);
             }
             self.pending = None;
@@ -199,7 +185,7 @@ impl Receiver {
         let found = m.ofdm.detect(&self.buf, self.search);
         match found.at {
             Some(b) => {
-                if self.buf.len() < self.needed(b, hdr_syms) {
+                if self.buf.len() < m.ofdm.frame_needs(b, hdr_syms) {
                     // Come back when the header has arrived. The same search then finds
                     // the same frame, as it starts at the same place: Schmidl-Cox scans
                     // no further than its fine timing needs, and the matched filter
@@ -237,7 +223,7 @@ impl Receiver {
                         if ncw > 0 {
                             let ncw = (ncw as usize).min(m.max_ncw(level));
                             let nsym = hdr_syms + ncw * m.symbols_per_codeword(level);
-                            self.hold(self.base + self.burst_end(b, nsym) as u64);
+                            self.hold(self.base + m.ofdm.frame_end(b, nsym) as u64);
                         }
                         self.search = f.end.min(self.buf.len());
                     }
