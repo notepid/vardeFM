@@ -62,7 +62,7 @@ in `about.toml` (`cargo about`), or CI fails.
   fix.
 - Say in the PR how you tested it: unit tests, `sim-pair`, or real radios.
 - If you change the DSP, the error correction or the modem, run the performance gates
-  (`level_gate` and `fer_gate`) by hand. CI does not run them. A change that moves
+  (`level_gate`, `fading_gate` and `fer_gate`) by hand. CI does not run them. A change that moves
   decoding performance on purpose records new points in the same PR. See
   [Tests](README.md#tests) in the README.
 - Write commit messages with a short imperative subject, as in the existing history:

@@ -69,7 +69,7 @@ use std::time::Instant;
 use vardefm_dsp::ofdm::MF_THRESHOLD;
 use vardefm_dsp::prng::Prng;
 use vardefm_dsp::CTCSS_HZ;
-use vardefm_sim::{transmit, Ctcss, FmChannelConfig};
+use vardefm_sim::{transmit, Ctcss, Fading, FmChannelConfig};
 
 /// The detector every other one is compared with in the paired test. Every detector
 /// in [`Detector::ALL`] is evaluated.
@@ -226,8 +226,22 @@ fn channel_seed(cnr: f32, t: u32) -> u64 {
 /// The audio the receiver gets when trial `t` sends `sent` over the `mode` channel
 /// at `cnr` dB.
 pub(crate) fn through_channel(m: &Modem, mode: &str, cnr: f32, sent: &Burst, t: u32) -> Vec<f32> {
-    let cfg =
-        FmChannelConfig { cnr_db: Some(cnr), seed: channel_seed(cnr, t), ..FmChannelConfig::by_name(mode).unwrap() };
+    through_faded(m, mode, None, Some(cnr), sent, t)
+}
+
+/// [`through_channel`] with `fading` on the carrier, and without noise when `cnr`
+/// is `None`. The seed draws the fading too, so every CNR point sees other fades.
+pub(crate) fn through_faded(
+    m: &Modem,
+    mode: &str,
+    fading: Option<&Fading>,
+    cnr: Option<f32>,
+    sent: &Burst,
+    t: u32,
+) -> Vec<f32> {
+    // The noiseless point takes a seed no CNR point has (those stay far below 2^31 / 100 dB).
+    let seed = channel_seed(cnr.unwrap_or(i32::MAX as f32 / 100.0), t);
+    let cfg = FmChannelConfig { cnr_db: cnr, fading: fading.cloned(), seed, ..FmChannelConfig::by_name(mode).unwrap() };
     transmit(&cfg, &m.modulate(sent))
 }
 
