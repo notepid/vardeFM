@@ -95,7 +95,7 @@ enum Cmd {
         /// Simulated radio key-up time, seconds
         #[arg(long, default_value_t = 0.05)]
         keyup: f32,
-        /// Fading: rayleigh:<Hz>, rician:<Hz>:<K dB>, multipath tu6|bu6|ra4|ht6:<Hz> or taps:<Hz>:<delay us>/<power dB>[/<K dB>[/<phase deg>]],... (Doppler at most 100 Hz; CNR is then the mean)
+        /// Fading: rayleigh:<Hz>, rician:<Hz>:<K dB>, multipath tu6|bu6|ra4|ht6:<Hz> or taps:<Hz>:<delay us>/<power dB>[/<K dB>[/<phase deg>]],... (Doppler at most 100 Hz; CNR is then that of the summed tap powers)
         #[arg(long)]
         fading: Option<Fading>,
     },
@@ -112,7 +112,7 @@ enum Cmd {
         /// Simulated radio key-up time, seconds
         #[arg(long, default_value_t = 0.05)]
         keyup: f32,
-        /// Fading: rayleigh:<Hz>, rician:<Hz>:<K dB>, multipath tu6|bu6|ra4|ht6:<Hz> or taps:<Hz>:<delay us>/<power dB>[/<K dB>[/<phase deg>]],... (Doppler at most 100 Hz; CNR is then the mean)
+        /// Fading: rayleigh:<Hz>, rician:<Hz>:<K dB>, multipath tu6|bu6|ra4|ht6:<Hz> or taps:<Hz>:<delay us>/<power dB>[/<K dB>[/<phase deg>]],... (Doppler at most 100 Hz; CNR is then that of the summed tap powers)
         #[arg(long)]
         fading: Option<Fading>,
     },
@@ -276,7 +276,7 @@ enum Cmd {
         /// Random seed for the channel noise
         #[arg(long, default_value_t = 1)]
         seed: u64,
-        /// Fading: rayleigh:<Hz>, rician:<Hz>:<K dB>, multipath tu6|bu6|ra4|ht6:<Hz> or taps:<Hz>:<delay us>/<power dB>[/<K dB>[/<phase deg>]],... (Doppler at most 100 Hz; CNR is then the mean; each transmission fades independently)
+        /// Fading: rayleigh:<Hz>, rician:<Hz>:<K dB>, multipath tu6|bu6|ra4|ht6:<Hz> or taps:<Hz>:<delay us>/<power dB>[/<K dB>[/<phase deg>]],... (Doppler at most 100 Hz; CNR is then that of the summed tap powers; each transmission fades independently)
         #[arg(long)]
         fading: Option<Fading>,
         /// Simulated seconds per real second (0 = as fast as possible)

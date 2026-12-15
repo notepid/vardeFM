@@ -25,7 +25,10 @@ pub struct Tap {
     /// Delay in microseconds.
     pub delay_us: f32,
     /// Mean power in dB, relative to the other taps. The powers are normalised to a sum
-    /// of 1 when used, so `FmChannelConfig::cnr_db` stays the mean CNR.
+    /// of 1 when used, and `FmChannelConfig::cnr_db` is the CNR of that sum. When the
+    /// taps fade that is the mean received CNR; taps with fixed phases can cancel, and
+    /// the received carrier is then weaker (28 dB at the notch of two antiphase taps
+    /// 0.5 dB apart).
     pub power_db: f32,
     /// Rician K-factor in dB: power of the direct component over the scattered power.
     /// None = Rayleigh. Infinity = no scattered part: a fixed amplitude, which still
@@ -52,7 +55,9 @@ const RA_K_DB: f32 = 8.26;
 /// Named tap profiles from the COST 207 final report (EUR 12160, annex 1, section
 /// 2.4.4): `tu6` is table 2.4.2d, `bu6` 2.4.3c, `ra4` 2.4.1a and `ht6` 2.4.4c.
 /// Every tap has the Jakes spectrum instead of COST 207's Gauss spectra, which the
-/// report allows as the worst case of time variance.
+/// report allows as the worst case of time variance. The direct path of `ra4` has the
+/// Doppler shift of a random angle, within the Doppler, instead of COST 207's fixed
+/// 0.7 times the Doppler.
 pub const PRESETS: [(&str, &[Tap]); 4] = [
     (
         "tu6",
@@ -168,7 +173,10 @@ impl Fading {
 
     /// Amplitude of each tap, normalised to a total power of 1.
     fn amplitudes(&self) -> Vec<f64> {
-        let p: Vec<f64> = self.taps.iter().map(|t| 10f64.powf(t.power_db as f64 / 10.0)).collect();
+        // Relative to the strongest tap, so that no finite power overflows or underflows
+        // the sum.
+        let max = self.taps.iter().map(|t| t.power_db).fold(f32::NEG_INFINITY, f32::max) as f64;
+        let p: Vec<f64> = self.taps.iter().map(|t| 10f64.powf((t.power_db as f64 - max) / 10.0)).collect();
         let sum: f64 = p.iter().sum();
         p.iter().map(|p| (p / sum).sqrt()).collect()
     }
@@ -404,7 +412,7 @@ pub struct FmChannelConfig {
     /// Carrier-to-noise ratio in the IF bandwidth, dB. None = no noise.
     pub cnr_db: Option<f32>,
     /// Fading of the carrier, flat or multipath (None = static channel). `cnr_db` is
-    /// then the mean CNR.
+    /// then the CNR of the summed tap powers (see `Tap::power_db`).
     pub fading: Option<Fading>,
     /// Deviation limiter: audio is clipped at this level after pre-emphasis.
     pub clip_level: f32,
@@ -647,8 +655,8 @@ mod tests {
         transmit(&FmChannelConfig { ctcss, ..FmChannelConfig::wide() }, &[0.0; 100]);
     }
 
-    // The fading statistics depend only on Doppler / sample rate, so the statistics
-    // tests run at 4.8 kHz: 10 s per seed for a tenth of the work.
+    // The gains are generated at a fixed 1 kHz, so their statistics do not depend on the
+    // sample rate; the statistics tests run at 4.8 kHz for a tenth of the work.
     const STAT_FS: f32 = 4_800.0;
     const STAT_LEN: usize = 48_000;
 
@@ -670,13 +678,13 @@ mod tests {
     fn rayleigh_and_rician_fade_depth() {
         // 10 s at 20 Hz: 200 Doppler periods per seed. P(|g|^2 < 0.1) is
         // 1 - exp(-0.1) = 9.5% for Rayleigh; for Rician it is the noncentral
-        // chi-square CDF: 7.3% at K = 0 dB, 1.6% at 6 dB, 0.07% at 10 dB. The
-        // tolerances separate each K from its neighbours (3 dB: 4.6%).
+        // chi-square CDF: 7.3 % at K = 0 dB, 1.6 % at 6 dB, 0.07 % at 10 dB. The
+        // tolerances separate each K from its neighbours (3 dB: 4.6 %, 13 dB: 0.0002 %).
         for (f, want, tol) in [
             (Fading::rayleigh(20.0), 0.095, 0.015),
             (Fading::rician(20.0, 0.0), 0.073, 0.012),
             (Fading::rician(20.0, 6.0), 0.0165, 0.006),
-            (Fading::rician(20.0, 10.0), 0.0007, 0.002),
+            (Fading::rician(20.0, 10.0), 0.0007, 0.0005),
             (Fading::rician(20.0, f32::INFINITY), 0.0, 1e-6),
         ] {
             let (power, deep) = fade_stats(&f, 0..8);
@@ -749,7 +757,7 @@ mod tests {
                 .collect()
         };
         let x = signal(0.0);
-        for d in [0.13, 0.5, 0.9, 2.4] {
+        for d in [0.13, 0.5, 0.9, 2.4, 3.0] {
             let (got, want) = (delay(&x, d), signal(d));
             let e = err_db(&got[100..3_900], &want[100..3_900]);
             // About -66 dB at the worst fraction, 0.5.
@@ -773,6 +781,31 @@ mod tests {
                     / gt.len() as f64;
                 assert!(c < 0.1, "taps {t} and {u}: correlation {c:.3}");
             }
+        }
+    }
+
+    #[test]
+    fn a_fixed_tap_turns_at_a_constant_doppler_shift() {
+        let limit = 2.0 * std::f64::consts::PI * 20.0 / STAT_FS as f64;
+        let mut turning = 0;
+        for seed in 0..8 {
+            let g = Fading::rician(20.0, f32::INFINITY).gains(0, STAT_FS, 4_800, seed);
+            let steps: Vec<f64> = g.windows(2).map(|w| (w[1] * w[0].conj()).arg() as f64).collect();
+            let rate = steps.iter().sum::<f64>() / steps.len() as f64;
+            assert!(g.iter().all(|g| (g.norm() - 1.0).abs() < 1e-3), "seed {seed}: modulus");
+            assert!(steps.iter().all(|s| (s - rate).abs() < 1e-4), "seed {seed}: rate not constant");
+            assert!(rate.abs() <= limit * 1.001, "seed {seed}: {rate} rad/sample beyond the Doppler");
+            turning += (rate.abs() > 0.1 * limit) as usize;
+        }
+        assert!(turning > 0, "no seed turns");
+    }
+
+    #[test]
+    fn extreme_tap_powers_normalise() {
+        for (s, want) in [("taps:5:0/4000,1/0", [1.0, 0.0]), ("taps:5:0/-4000,1/-4000", [0.5f64.sqrt(); 2])] {
+            let f: Fading = s.parse().unwrap();
+            let got = f.amplitudes();
+            assert!(got.iter().zip(want).all(|(g, w)| (g - w).abs() < 1e-12), "{s}: {got:?}");
         }
     }
 
@@ -874,12 +907,19 @@ mod tests {
             "taps:0:0/0/inf/0,10/-3/inf/180",
             "taps:5:0/0/6/30",
             "taps:5:2/0",
+            "taps:5:0/3",
         ] {
             assert_eq!(s.parse::<Fading>().map(|f| f.to_string()), Ok(s.to_string()));
         }
-        // The shortest form that parses back.
-        for (s, short) in [("taps:20:0/-3,0.2/0,0.5/-2,1.6/-6,2.3/-8,5/-10", "tu6:20"), ("taps:20:0/0", "rayleigh:20")]
-        {
+        // The shortest form that parses back. The presets are written out from the COST 207
+        // tables.
+        for (s, short) in [
+            ("taps:20:0/-3,0.2/0,0.5/-2,1.6/-6,2.3/-8,5/-10", "tu6:20"),
+            ("taps:20:0/-3,0.4/0,1/-3,1.6/-5,5/-2,6.6/-4", "bu6:20"),
+            ("taps:20:0/0/8.26,0.2/-2,0.4/-10,0.6/-20", "ra4:20"),
+            ("taps:20:0/0,0.2/-2,0.4/-4,0.6/-7,15/-6,17.2/-12", "ht6:20"),
+            ("taps:20:0/0", "rayleigh:20"),
+        ] {
             assert_eq!(s.parse::<Fading>().map(|f| f.to_string()), Ok(short.to_string()));
         }
         for bad in [

@@ -127,6 +127,9 @@ impl SimPair {
         if !vardefm_link::valid_hop_margin(cfg.hop_margin_s) {
             return invalid("hop margin must be from 0 to 10 seconds");
         }
+        if let Some(Err(e)) = cfg.fading.as_ref().map(Fading::validate) {
+            return invalid(&e);
+        }
         let channel = FmChannelConfig::by_name(&cfg.mode).unwrap();
         let data_port = |p: u16| if p == 0 { 0 } else { p + 1 };
         let ports = [
@@ -420,5 +423,12 @@ mod tests {
             let modem = shared_modem(&cfg, OfdmParams::narrow());
             assert_eq!(modem.ofdm.detector(), detector);
         }
+    }
+
+    #[test]
+    fn invalid_fading_is_refused_at_start() {
+        let cfg = SimPairConfig { fading: Some(Fading::rayleigh(150.0)), ..SimPairConfig::default() };
+        let err = SimPair::start(cfg).err().expect("start must fail");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
     }
 }

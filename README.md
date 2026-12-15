@@ -102,7 +102,7 @@ vardefm sim-pair --cnr 18 --ppm -40 --record wavs
 |---|---|
 | `--mode narrow\|wide` | mic/speaker audio or 9600 data port |
 | `--cnr <dB>` | carrier-to-noise ratio (omit for no noise) |
-| `--fading <spec>` | fading of a mobile or portable path, flat or multipath (see below); `--cnr` is then the mean CNR. Each transmission fades independently, which is only realistic above a few Hz of Doppler (fades much shorter than a burst); the squelch stays open through fades |
+| `--fading <spec>` | fading of a mobile or portable path, flat or multipath (see below); `--cnr` is then the CNR of the summed tap powers. Each transmission fades independently, which is only realistic above a few Hz of Doppler (fades much shorter than a burst); the squelch stays open through fades |
 | `--ppm <n>` | sound-card clock error |
 | `--keyup <s>`, `--txdelay <s>` | radio key-up time and the modem's leader (must be longer) |
 | `--a-port`, `--b-port` | command ports (data = +1); defaults 8300 and 8310 |
@@ -123,12 +123,18 @@ Fading specs. The Doppler is at most 100 Hz.
 
 Multipath is a tapped delay line: each tap is a delayed copy of the carrier with its
 own independent fade, all with the same Doppler. Delayed rays distort the discriminator
-output, so they leave an error floor that more CNR does not remove. Tap powers are
-relative; they are normalised so that `--cnr` stays the mean CNR. A tap without a K is
-Rayleigh. K = `inf` is a fixed amplitude, and the phase field sets its start phase
-(otherwise it is random per seed), so `taps:0:0/0/inf/0,10/-3/inf/180` is a static
-two-ray channel with a notch mid-channel. Every tap has the Jakes (Clarke) Doppler
-spectrum; COST 207's Gauss spectra for the longer delays are not modelled.
+output. When a delayed ray is nearly as strong as the direct one and near antiphase,
+this leaves an error floor that more CNR does not remove: `bu6:40` shows one on wide
+level 6, `tu6:40` does not. Tap powers are relative and normalised to a sum of 1, and
+`--cnr` is the CNR of that sum. That is the mean received CNR when the taps fade; taps
+with fixed phases can cancel, and the received carrier is then weaker. A tap without a K
+is Rayleigh. K = `inf` is a fixed amplitude, and the phase field sets its start phase
+(otherwise it is random per seed), so `taps:0:0/0/inf/0,10/-0.5/inf/180` is a static
+two-ray channel with a deep notch mid-channel (the carrier there is 28 dB below
+`--cnr`). It leaves a floor on wide level 6 even without noise. Every tap has the Jakes
+(Clarke) Doppler spectrum; COST 207's Gauss spectra for the longer delays are not
+modelled, and the direct path of `ra4` has the Doppler shift of a random angle instead
+of COST 207's fixed 0.7 times the Doppler.
 
 It prints one line per transmission and per reception:
 ```

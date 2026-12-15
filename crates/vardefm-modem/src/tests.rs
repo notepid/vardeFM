@@ -103,7 +103,7 @@ fn level_table() {
     }
 }
 
-/// The level table on fading channels, CNR being the mean CNR. Compare with `level_table`.
+/// The level table on fading channels, CNR being that of the summed tap powers. Compare with `level_table`.
 /// `cargo test --release -p vardefm-modem fading_table -- --ignored --nocapture`
 /// By default it runs flat Rayleigh fading (mobile or portable "picket fencing") at 5, 20
 /// and 80 Hz. `VARDEFM_FADING=rician:20:6` (or a multipath spec such as `bu6:40`) runs one
@@ -115,7 +115,8 @@ fn fading_table() {
         Ok(s) => vec![s.parse().unwrap()],
         Err(_) => [5.0, 20.0, 80.0].map(Fading::rayleigh).to_vec(),
     };
-    let trials = std::env::var("TRIALS").map_or(8, |t| t.parse().expect("TRIALS"));
+    let trials: u32 = crate::detect_eval::env_or("TRIALS", 8);
+    assert!(trials > 0, "TRIALS must be at least 1");
     let cnrs = [10.0, 14.0, 17.0, 20.0, 24.0, 28.0, 33.0, 40.0, 50.0, 60.0];
     for f in &specs {
         for mode in ["narrow", "wide"] {
