@@ -117,6 +117,7 @@ pub struct Fading {
 /// Rate at which the tap gains are computed.
 const GAIN_RATE_HZ: f64 = 1000.0;
 /// A tenth of the gain rate, so the cubic interpolation's images stay far below the fade.
+/// (Above half of it a fade would alias to a slower one without notice.)
 pub const MAX_DOPPLER_HZ: f32 = (GAIN_RATE_HZ / 10.0) as f32;
 /// Sinusoids per quadrature component of the scattered part.
 const FADING_SINUSOIDS: usize = 16;
@@ -144,8 +145,6 @@ impl Fading {
 
     pub fn validate(&self) -> Result<(), String> {
         let d = self.doppler_hz;
-        // Above a tenth of the gain rate the interpolation would distort the fade, and
-        // above half of it a fade would alias to a slower one without notice.
         if !(d.is_finite() && (0.0..=MAX_DOPPLER_HZ).contains(&d)) {
             return Err(format!("fading Doppler {d} Hz: must be between 0 and {MAX_DOPPLER_HZ} Hz"));
         }
@@ -188,8 +187,12 @@ impl Fading {
         if let Err(e) = self.validate() {
             panic!("{e}");
         }
+        self.interpolated_gains(tap, self.amplitudes()[tap], fs, n, seed)
+    }
+
+    /// `gains` for a validated `Fading`, given the tap's normalised amplitude.
+    fn interpolated_gains(&self, tap: usize, amp: f64, fs: f32, n: usize, seed: u64) -> Vec<Complex32> {
         let gen = self.generator(tap, fs, seed);
-        let amp = self.amplitudes()[tap];
         let step = fs as f64 / GAIN_RATE_HZ;
         // Knots at -1 .. last + 2 steps, for the cubic's four points around each sample.
         let knots = (n as f64 / step) as usize + 3;
@@ -213,13 +216,13 @@ impl Fading {
     /// The RF stage: the sum over taps of the delayed carrier times the tap's gain.
     /// Delayed samples before the start of `carrier` are zero; those past its end are lost.
     pub fn apply(&self, fs: f32, carrier: &[Complex32], seed: u64) -> Vec<Complex32> {
+        if let Err(e) = self.validate() {
+            panic!("{e}");
+        }
         let mut out = vec![Complex32::new(0.0, 0.0); carrier.len()];
-        for (i, tap) in self.taps.iter().enumerate() {
-            let g = self.gains(i, fs, carrier.len(), seed);
-            let d = delay(carrier, tap.delay_us as f64 * 1e-6 * fs as f64);
-            for ((o, x), g) in out.iter_mut().zip(d).zip(g) {
-                *o += x * g;
-            }
+        for (i, (tap, amp)) in self.taps.iter().zip(self.amplitudes()).enumerate() {
+            let g = self.interpolated_gains(i, amp, fs, carrier.len(), seed);
+            add_delayed(&mut out, carrier, tap.delay_us as f64 * 1e-6 * fs as f64, &g);
         }
         out
     }
@@ -249,12 +252,9 @@ impl TapGen {
             comps.push((wd * alpha.sin(), uniform(tau)));
         }
         let n = FADING_SINUSOIDS as f64;
-        // At K = inf the formulas below give inf / inf.
-        let (scatter, los) = match tap.k_db.map(|k| 10f64.powf(k as f64 / 10.0)) {
-            None => ((1.0 / n).sqrt(), 0.0),
-            Some(k) if k.is_infinite() => (0.0, 1.0),
-            Some(k) => ((1.0 / (n * (k + 1.0))).sqrt(), (k / (k + 1.0)).sqrt()),
-        };
+        // Rayleigh is K = 0. Written so that K = inf gives (0, 1), not inf / inf.
+        let k = tap.k_db.map_or(0.0, |k| 10f64.powf(k as f64 / 10.0));
+        let (scatter, los) = ((1.0 / (n * (1.0 + k))).sqrt(), (1.0 / (1.0 + 1.0 / k)).sqrt());
         let (los_w, random_phase) = (wd * uniform(tau).cos(), uniform(tau));
         let los_phase = tap.phase_deg.map_or(random_phase, |p| (p as f64).to_radians());
         Self { comps, scatter, los, los_w, los_phase }
@@ -274,23 +274,34 @@ impl TapGen {
     }
 }
 
-/// `x` delayed by `d` samples: a whole-sample shift, then a Kaiser-windowed sinc for the
-/// fraction. The output follows an IF filter, so the delay only has to be accurate
-/// inside the IF passband (a third of Nyquist), and the FIR's accuracy depends on the
-/// fraction alone.
-fn delay(x: &[Complex32], d: f64) -> Vec<Complex32> {
-    let whole = d.floor() as usize;
-    let frac = d - whole as f64;
-    let zero = Complex32::new(0.0, 0.0);
-    // Past the FIR's reach nothing arrives, and padding by `whole` could exhaust memory.
-    if whole >= x.len() + DELAY_TAPS {
-        return vec![zero; x.len()];
+/// Adds `x` delayed by `d` samples, times `gain`, to `out`: a whole-sample shift, then a
+/// Kaiser-windowed sinc for the fraction. The output follows an IF filter, so the delay
+/// only has to be accurate inside the IF passband (a third of Nyquist), and the FIR's
+/// accuracy depends on the fraction alone. Samples delayed past the end of `out` are lost.
+fn add_delayed(out: &mut [Complex32], x: &[Complex32], d: f64, gain: &[Complex32]) {
+    let whole = d.floor();
+    let frac = d - whole;
+    let filtered;
+    // out[n] += gain[n] * src[n - lag]
+    let (src, lag) = if frac == 0.0 {
+        (x, whole as i64)
+    } else {
+        let mut padded = x.to_vec();
+        padded.resize(x.len() + DELAY_TAPS, Complex32::new(0.0, 0.0));
+        filtered = fir_complex(&fractional_delay(frac), &padded);
+        // The FIR also delays by its centre tap.
+        (&filtered[..], whole as i64 - (DELAY_TAPS / 2 - 1) as i64)
+    };
+    let len = out.len() as i64;
+    let (first, end) = (lag.clamp(0, len), lag.saturating_add(src.len() as i64).clamp(0, len));
+    for n in first as usize..end as usize {
+        out[n] += gain[n] * src[(n as i64 - lag) as usize];
     }
-    if frac == 0.0 {
-        return std::iter::repeat_n(zero, whole.min(x.len())).chain(x.iter().copied()).take(x.len()).collect();
-    }
-    // y[n] = sum_m h[m] x[n - whole + mid - m] with h[m] ~ sinc(m - mid - frac).
-    let mid = DELAY_TAPS / 2 - 1;
+}
+
+/// FIR taps that delay by `DELAY_TAPS / 2 - 1 + frac` samples, with unit gain at DC.
+fn fractional_delay(frac: f64) -> Vec<f32> {
+    let mid = (DELAY_TAPS / 2 - 1) as f64;
     let half = DELAY_TAPS as f64 / 2.0;
     let i0 = |v: f64| {
         let (mut sum, mut term) = (1.0, 1.0);
@@ -300,27 +311,15 @@ fn delay(x: &[Complex32], d: f64) -> Vec<Complex32> {
         }
         sum
     };
-    let mut h: Vec<f64> = (0..DELAY_TAPS)
+    let h: Vec<f64> = (0..DELAY_TAPS)
         .map(|m| {
-            let t = m as f64 - mid as f64 - frac;
+            let t = m as f64 - mid - frac;
             let sinc = if t == 0.0 { 1.0 } else { (std::f64::consts::PI * t).sin() / (std::f64::consts::PI * t) };
             sinc * i0(DELAY_BETA * (1.0 - (t / half).powi(2)).max(0.0).sqrt()) / i0(DELAY_BETA)
         })
         .collect();
     let sum: f64 = h.iter().sum();
-    h.iter_mut().for_each(|v| *v /= sum);
-    let h: Vec<f32> = h.iter().map(|&v| v as f32).collect();
-    // Padded so that index n + pad - whole + mid - m is never out of range.
-    let pad = whole + DELAY_TAPS;
-    let mut xp = vec![zero; pad];
-    xp.extend_from_slice(x);
-    xp.resize(pad + x.len() + DELAY_TAPS, zero);
-    (0..x.len())
-        .map(|n| {
-            let top = n + pad + mid - whole;
-            h.iter().enumerate().fold(zero, |acc, (m, &c)| acc + xp[top - m] * c)
-        })
-        .collect()
+    h.iter().map(|&v| (v / sum) as f32).collect()
 }
 
 impl fmt::Display for Fading {
@@ -698,6 +697,13 @@ mod tests {
             let rate = ups as f32 / 80.0;
             assert!((rate / (0.92 * fd) - 1.0).abs() < 0.2, "fd {fd}: {rate} crossings/s");
         }
+    }
+
+    /// `x` delayed by `d` samples.
+    fn delay(x: &[Complex32], d: f64) -> Vec<Complex32> {
+        let mut out = vec![Complex32::new(0.0, 0.0); x.len()];
+        add_delayed(&mut out, x, d, &vec![Complex32::new(1.0, 0.0); x.len()]);
+        out
     }
 
     /// Error power over reference power, in dB.
