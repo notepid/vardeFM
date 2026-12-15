@@ -110,13 +110,14 @@ pub struct Fading {
     /// Maximum Doppler shift in Hz (speed / wavelength: 50 km/h on 2 m is about 7 Hz,
     /// 100 km/h on 70 cm about 40 Hz). At most `MAX_DOPPLER_HZ`.
     pub doppler_hz: f32,
+    /// The delay line, in any order. Tap powers are relative to each other.
     pub taps: Vec<Tap>,
 }
 
 /// Rate at which the tap gains are computed.
 const GAIN_RATE_HZ: f64 = 1000.0;
 /// A tenth of the gain rate, so the cubic interpolation's images stay far below the fade.
-pub const MAX_DOPPLER_HZ: f32 = 100.0;
+pub const MAX_DOPPLER_HZ: f32 = (GAIN_RATE_HZ / 10.0) as f32;
 /// Sinusoids per quadrature component of the scattered part.
 const FADING_SINUSOIDS: usize = 16;
 /// Length and Kaiser window of the fractional-delay FIR.
@@ -281,6 +282,10 @@ fn delay(x: &[Complex32], d: f64) -> Vec<Complex32> {
     let whole = d.floor() as usize;
     let frac = d - whole as f64;
     let zero = Complex32::new(0.0, 0.0);
+    // Past the FIR's reach nothing arrives, and padding by `whole` could exhaust memory.
+    if whole >= x.len() + DELAY_TAPS {
+        return vec![zero; x.len()];
+    }
     if frac == 0.0 {
         return std::iter::repeat_n(zero, whole.min(x.len())).chain(x.iter().copied()).take(x.len()).collect();
     }
@@ -823,6 +828,17 @@ mod tests {
             let err = a.iter().zip(b).map(|(x, y)| (x - y).powi(2)).sum::<f32>() / b.iter().map(|y| y * y).sum::<f32>();
             assert!(err < 1e-3, "{spec}: relative error {err}");
         }
+    }
+
+    #[test]
+    fn a_tap_past_the_carrier_adds_nothing() {
+        let x = vec![Complex32::new(1.0, 0.0); 100];
+        assert_eq!(delay(&x, 4.8e11 + 0.5), vec![Complex32::new(0.0, 0.0); 100]);
+        let far: Fading = "taps:0:0/0/inf/0,1e13/0/inf/0".parse().unwrap();
+        let near: Fading = "taps:0:0/0/inf/0".parse().unwrap();
+        let (a, b) = (far.apply(48_000.0, &x, 1), near.apply(48_000.0, &x, 1));
+        // Tap 0 carries half the power once the far tap is counted.
+        assert!(a.iter().zip(&b).all(|(a, b)| (a * 2f32.sqrt() - b).norm() < 1e-5), "{:?} vs {:?}", a[0], b[0]);
     }
 
     #[test]

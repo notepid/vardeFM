@@ -66,7 +66,8 @@ use vardefm_modem::{Burst, Header, Kind, Modem, FLAG_ROUTED, FLAG_UP, LEVELS};
 /// Under multipath (COST 207 `tu6` and `bu6`, two-ray at 10 us; 50 bursts per point)
 /// the margin is thinner: level 2 failed at 4.9 dB on a static two-ray channel, above
 /// its threshold but below threshold plus margin, and levels 3, 4 and 6 failed within
-/// 0.4 dB of theirs.
+/// 0.4 dB of theirs. The fading gate of issue 113 reruns these channels with more
+/// bursts and settles the thresholds.
 /// This does not show that the next burst's level is right under slow fading.
 pub const SNR_THRESHOLDS_DB: [f32; 7] = [-2.0, 1.5, 4.5, 7.0, 11.0, 15.0, 18.0];
 const SNR_MARGIN_DB: f32 = 1.0;
