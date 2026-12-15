@@ -147,7 +147,8 @@ fn print_level_table(mode: &str, fading: Option<&Fading>, cnrs: &[f32], trials: 
                             let cfg = FmChannelConfig {
                                 cnr_db: Some(cnr),
                                 fading: fading.cloned(),
-                                seed: t as u64 + 1,
+                                // Each CNR column gets its own fades, so its points are independent.
+                                seed: (((cnr * 100.0).round() as i64 as u64) << 32) | (t as u64 + 1),
                                 ..FmChannelConfig::by_name(mode).unwrap()
                             };
                             let got = receive(&mut Receiver::new(m.clone()), &transmit(&cfg, &m.modulate(&b)));

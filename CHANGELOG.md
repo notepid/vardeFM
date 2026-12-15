@@ -38,6 +38,13 @@ On-air compatible with 0.3.0 to 0.3.3: only retry timing changed.
   more CNR does not remove (#113). The `fading_table` benchmark runs the level table at
   5, 20 and 80 Hz Doppler, or on `VARDEFM_FADING`, with `TRIALS` bursts per point.
   Simulator only: nothing on the air changes. (#114, #116)
+- **Fading performance gate.** `fading_gate` checks the 10 % header and codeword error
+  points of every mode and level under `rayleigh:40` and `bu6:40`, and the loss without
+  noise on a static two-ray channel whose delayed ray is 0.5 dB weaker and in antiphase,
+  against `crates/vardefm-modem/perf/fading.toml`. `fading_sweep` records them. Both
+  decode from the known burst position, header and codewords apart, as the baseline
+  for a more robust header and a fading margin in rate adaptation. Test only: nothing
+  on the air changes. (#113)
 
 ### Changed
 - `vardefm_audio::list_devices` returns `DeviceInfo` (name and id) instead of plain

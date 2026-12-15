@@ -73,13 +73,14 @@
 
 use super::*;
 use crate::detect_eval::{
-    burst, env_flag, env_list, env_modes, env_or, header_at, modem, on_every_core, payload_seed, through_channel,
+    burst, env_flag, env_list, env_modes, env_or, header_at, modem, on_every_core, payload_seed, through_faded,
     true_position,
 };
 use vardefm_dsp::prng::Prng;
+use vardefm_sim::Fading;
 
 /// Error rate at which a point is recorded and gated.
-const TARGET_RATE: f32 = 0.1;
+pub(crate) const TARGET_RATE: f32 = 0.1;
 /// The gate measures this far either side of a level's recorded point, dB.
 const GATE_MARGIN_DB: f32 = 0.25;
 /// ... and this far for the header. Its curve falls only by about a factor of 1.5
@@ -97,34 +98,34 @@ const HEADER_MARGIN_DB: f32 = 0.35;
 /// (1.4 times at narrow level 0), and the level point with the least room, wide
 /// level 6 at +0.25 dB, would sit about 2 sigma below 10 % rather than 4.5. The
 /// sweep's warning uses the independent sigma too.
-const GATE_BURSTS: u32 = 100;
+pub(crate) const GATE_BURSTS: u32 = 100;
 /// The gate's first trial. Its bursts and noise are independent of the recorded
 /// grid's (trials from 0), so the gate is a fresh sample rather than a replay of
 /// the recording, and the sigmas above apply.
-const GATE_FIRST_TRIAL: u32 = 1 << 20;
+pub(crate) const GATE_FIRST_TRIAL: u32 = 1 << 20;
 /// Bursts per point of the sweep's fine grid.
 const RECORD_BURSTS: u32 = 200;
 /// Bursts per point of the sweep's coarse search for the crossing.
-const COARSE_BURSTS: u32 = 25;
+pub(crate) const COARSE_BURSTS: u32 = 25;
 /// Half-width of the sweep's fine grid in 0.25 dB steps: ±1 dB.
 const FINE_STEPS: i32 = 4;
 /// Times the sweep may move its fine grid before it gives up.
 const MAX_MOVES: u32 = 4;
 /// The sweep's search gives up above this CNR, dB: a level that still fails there
 /// has an error floor.
-const MAX_CNR_DB: i32 = 40;
+pub(crate) const MAX_CNR_DB: i32 = 40;
 /// ... and below this one, where nothing decodes.
-const MIN_CNR_DB: i32 = -10;
+pub(crate) const MIN_CNR_DB: i32 = -10;
 /// The modes and targets a recorded baseline covers.
-const ALL_MODES: &str = "narrow,wide";
-const ALL_TARGETS: &str = "h,0,1,2,3,4,5,6";
+pub(crate) const ALL_MODES: &str = "narrow,wide";
+pub(crate) const ALL_TARGETS: &str = "h,0,1,2,3,4,5,6";
 /// Codewords per burst, or fewer where a level's burst holds fewer (2 at narrow
 /// level 0).
-const CODEWORDS: usize = 4;
+pub(crate) const CODEWORDS: usize = 4;
 /// Headers measured for each burst of a level. The header's shallow curve needs
 /// more decisions than a level's: 1600 per gate point put sigma at 0.75 %. Header
 /// trials send bursts of one codeword, so they are cheap.
-const HEADERS_PER_BURST: u32 = 16;
+pub(crate) const HEADERS_PER_BURST: u32 = 16;
 
 /// Seed of the header fields that header trials draw, mixed with the trial.
 const HEADER_SEED: u32 = 0x4ead_0001;
@@ -162,22 +163,22 @@ struct Source {
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Point {
-    mode: String,
+    pub(crate) mode: String,
     /// The level; for the header, the lowest level sent at its drive.
-    level: u8,
-    name: String,
+    pub(crate) level: u8,
+    pub(crate) name: String,
     /// The level's drive, `Modem::tx_rms`.
-    drive: f32,
+    pub(crate) drive: f32,
     /// CNR at which the error rate crosses `TARGET_RATE`, dB.
     pub(crate) cnr_db: f32,
     /// The fine grid the crossing comes from, for review in diffs.
-    grid_db: Vec<f32>,
-    rate: Vec<f32>,
+    pub(crate) grid_db: Vec<f32>,
+    pub(crate) rate: Vec<f32>,
 }
 
 /// An item of `LEVELS`: the header at every drive, or the codewords of a level.
 #[derive(Clone, Copy, PartialEq, Debug)]
-enum Spec {
+pub(crate) enum Spec {
     Header,
     Level(u8),
 }
@@ -213,7 +214,7 @@ pub(crate) enum Target {
 
 impl Target {
     /// The points `specs` stand for in mode `m`, in order.
-    fn all(m: &Modem, specs: &[Spec]) -> Vec<Target> {
+    pub(crate) fn all(m: &Modem, specs: &[Spec]) -> Vec<Target> {
         let one = |s: &Spec| match *s {
             Spec::Header => drive_levels(m).into_iter().map(Target::Header).collect(),
             Spec::Level(l) => vec![Target::Level(l)],
@@ -222,13 +223,13 @@ impl Target {
     }
 
     /// The level of the bursts sent.
-    fn level(self) -> u8 {
+    pub(crate) fn level(self) -> u8 {
         match self {
             Target::Header(l) | Target::Level(l) => l,
         }
     }
 
-    fn name(self) -> &'static str {
+    pub(crate) fn name(self) -> &'static str {
         match self {
             Target::Header(_) => "header",
             Target::Level(l) => LEVELS[l as usize].name,
@@ -244,14 +245,14 @@ impl Target {
     }
 
     /// `HER` or `CER`, for output.
-    fn rate_name(self) -> &'static str {
+    pub(crate) fn rate_name(self) -> &'static str {
         match self {
             Target::Header(_) => "HER",
             Target::Level(_) => "CER",
         }
     }
 
-    fn label(self, mode: &str) -> String {
+    pub(crate) fn label(self, mode: &str) -> String {
         match self {
             Target::Header(l) => format!("{mode} header at L{l} drive"),
             Target::Level(l) => format!("{mode} L{l} {}", self.name()),
@@ -276,36 +277,44 @@ impl Baseline {
 }
 
 /// One mode and target under test, with what all its trials share.
-struct Case<'a> {
+pub(crate) struct Case<'a> {
     m: &'a Modem,
     mode: &'a str,
-    target: Target,
+    pub(crate) target: Target,
+    /// Fading of the carrier; `None` is the static channel.
+    fading: Option<&'a Fading>,
     /// The level of the bursts sent.
     level: u8,
     /// Codewords per burst: `CODEWORDS`, or fewer where the level's burst holds
     /// fewer; 1 for the header, whose bursts are kept short.
-    ncw: usize,
+    pub(crate) ncw: usize,
     /// Where preamble B lands, the same in every trial.
     truth: usize,
 }
 
 impl<'a> Case<'a> {
-    fn new(m: &'a Modem, mode: &'a str, target: Target) -> Self {
+    pub(crate) fn new(m: &'a Modem, mode: &'a str, target: Target) -> Self {
+        Self::faded(m, mode, target, None)
+    }
+
+    /// A case on a fading channel. Preamble B stays where the static channel puts it:
+    /// the tap delays are microseconds, far inside the cyclic prefix.
+    pub(crate) fn faded(m: &'a Modem, mode: &'a str, target: Target, fading: Option<&'a Fading>) -> Self {
         let level = target.level();
         let ncw = match target {
             Target::Header(_) => 1,
             Target::Level(l) => m.max_ncw(l).min(CODEWORDS),
         };
         let truth = true_position(m, mode, level, ncw);
-        Case { m, mode, target, level, ncw, truth }
+        Case { m, mode, target, fading, level, ncw, truth }
     }
 
-    /// Failed decisions of trial `t` at `cnr` dB, from the true position: whether
-    /// the header fails, or how many codewords do.
-    fn errors(&self, cnr: f32, t: u32) -> u32 {
+    /// Failed decisions of trial `t` at `cnr` dB (`None`: no noise), from the true
+    /// position: whether the header fails, or how many codewords do.
+    fn errors(&self, cnr: Option<f32>, t: u32) -> u32 {
         let (m, ncw) = (self.m, self.ncw);
         let sent = trial_burst(self.level, ncw, t);
-        let rx = through_channel(m, self.mode, cnr, &sent, t);
+        let rx = through_faded(m, self.mode, self.fading, cnr, &sent, t);
         if let Target::Header(_) = self.target {
             return u32::from(header_at(m, &rx, self.truth) != Some(sent.header));
         }
@@ -323,7 +332,7 @@ impl<'a> Case<'a> {
 
     /// Trials and decisions for `bursts` bursts' worth: one per codeword of a level's
     /// burst, `HEADERS_PER_BURST` headers for each burst of the header.
-    fn trials(&self, bursts: u32) -> (u32, usize) {
+    pub(crate) fn trials(&self, bursts: u32) -> (u32, usize) {
         match self.target {
             Target::Header(_) => (bursts * HEADERS_PER_BURST, (bursts * HEADERS_PER_BURST) as usize),
             Target::Level(_) => (bursts, bursts as usize * self.ncw),
@@ -332,7 +341,16 @@ impl<'a> Case<'a> {
 
     /// Error rate over `bursts` bursts' worth of trials at `cnr` dB, starting at
     /// trial `first`, on every core.
-    fn rate(&self, cnr: f32, first: u32, bursts: u32) -> f32 {
+    pub(crate) fn rate(&self, cnr: f32, first: u32, bursts: u32) -> f32 {
+        self.rate_at_cnr(Some(cnr), first, bursts)
+    }
+
+    /// [`Case::rate`] without noise.
+    pub(crate) fn noiseless_rate(&self, first: u32, bursts: u32) -> f32 {
+        self.rate_at_cnr(None, first, bursts)
+    }
+
+    fn rate_at_cnr(&self, cnr: Option<f32>, first: u32, bursts: u32) -> f32 {
         let (trials, decisions) = self.trials(bursts);
         let errors: u32 = on_every_core(trials, |t| self.errors(cnr, first + t)).iter().sum();
         errors as f32 / decisions as f32
@@ -375,7 +393,7 @@ fn trial_header(level: u8, ncw: usize, t: u32) -> Header {
 /// `None` when the grid does not bracket the target. A waterfall bends down in log
 /// scale, so the chord lies below it and the crossing comes out slightly low; on
 /// the recorded grids the bias is well inside the gate's margin.
-fn crossing(grid: &[f32], rates: &[f32], target: f32) -> Option<f32> {
+pub(crate) fn crossing(grid: &[f32], rates: &[f32], target: f32) -> Option<f32> {
     let i = rates.windows(2).position(|w| w[0] >= target && w[1] < target)?;
     let (x0, x1, y0, y1) = (grid[i], grid[i + 1], rates[i], rates[i + 1]);
     let t =
@@ -385,7 +403,7 @@ fn crossing(grid: &[f32], rates: &[f32], target: f32) -> Option<f32> {
 
 /// What [`fine_grid`] returns: the grid, its rates and the crossing; or the last
 /// grid and its rates when no grid carries the gate.
-type FineGrid = Result<(Vec<f32>, Vec<f32>, f32), (Vec<f32>, Vec<f32>)>;
+pub(crate) type FineGrid = Result<(Vec<f32>, Vec<f32>, f32), (Vec<f32>, Vec<f32>)>;
 
 /// The sweep's fine grid: whole steps of `1 / per_db` dB, `half` steps either side
 /// of `centre` (in steps), with `rate` measured at each point. The grid is moved to
@@ -393,7 +411,7 @@ type FineGrid = Result<(Vec<f32>, Vec<f32>, f32), (Vec<f32>, Vec<f32>)>;
 /// the crossing lies at least `margin` dB inside both ends, at most `MAX_MOVES`
 /// times. Returns the grid, its rates and the crossing rounded to 0.01 dB; or, when
 /// no grid carries the gate, the last grid and its rates.
-fn fine_grid(
+pub(crate) fn fine_grid(
     mut centre: i32,
     per_db: f32,
     half: i32,
@@ -422,7 +440,7 @@ fn fine_grid(
 
 /// The rate at `x` on a grid, interpolated in log10 between the neighbouring points
 /// as in [`crossing`], or linearly next to a 0; clamped to the ends of the grid.
-fn rate_at(grid: &[f32], rates: &[f32], x: f32) -> f32 {
+pub(crate) fn rate_at(grid: &[f32], rates: &[f32], x: f32) -> f32 {
     let Some(i) = grid.windows(2).position(|w| x <= w[1]) else {
         return rates[rates.len() - 1];
     };
@@ -438,7 +456,7 @@ fn rate_at(grid: &[f32], rates: &[f32], x: f32) -> f32 {
 /// The commit of the working tree, marked when tracked files have uncommitted
 /// changes other than recorded baselines; untracked files do not count. "unknown"
 /// without git or outside a repository.
-fn commit() -> String {
+pub(crate) fn commit() -> String {
     let git = |args: &[&str]| {
         std::process::Command::new("git")
             .args(args)
@@ -460,12 +478,32 @@ fn commit() -> String {
     }
 }
 
+/// The sweep's fine grid, and the gate it must carry.
+#[derive(Clone, Copy)]
+pub(crate) struct Layout {
+    /// Grid points per dB.
+    pub(crate) per_db: f32,
+    /// Half-width of the grid, in steps.
+    pub(crate) half: i32,
+    /// How far either side of the point the gate measures, dB.
+    pub(crate) margin: f32,
+    /// Bursts per point of the gate.
+    pub(crate) gate_bursts: u32,
+}
+
+impl Layout {
+    /// The static channel's: 0.25 dB steps over ±1 dB, and `target`'s margin.
+    fn of(target: Target) -> Self {
+        Layout { per_db: 4.0, half: FINE_STEPS, margin: target.margin(), gate_bursts: GATE_BURSTS }
+    }
+}
+
 /// Measures the 10 % point of `case`: a 1 dB search for the crossing from `start`,
-/// then a 0.25 dB grid of ±1 dB around it, moved until it crosses 10 % with the
+/// then the fine grid of `layout` around it, moved until it crosses 10 % with the
 /// gate's two points on it. Returns the point and the whole dB the
 /// search ended at. Warns when the curve is too flat for the gate to tell a shift of
-/// the target's margin from noise.
-fn sweep(case: &Case, start: i32, bursts: u32) -> (Point, i32) {
+/// the margin from noise.
+pub(crate) fn sweep(case: &Case, start: i32, bursts: u32, layout: &Layout) -> (Point, i32) {
     let label = case.target.label(case.mode);
     let rate_name = case.target.rate_name();
     let mut seen = std::collections::BTreeMap::new();
@@ -480,12 +518,13 @@ fn sweep(case: &Case, start: i32, bursts: u32) -> (Point, i32) {
         c += 1;
         assert!(c < MAX_CNR_DB, "{label}: {rate_name} is still 10 % or more at {MAX_CNR_DB} dB");
     }
-    // Whole quarter dB steps, so the recorded grid reads as written. The search rests
+    // Whole grid steps, so the recorded grid reads as written. The search rests
     // on few bursts, so its crossing can be off by more than the grid allows, and
     // `fine_grid` moves the grid until it carries the gate. A grid that cannot stops
     // the run here, not after the whole sweep.
-    let margin = case.target.margin();
-    let measured = fine_grid(c * 4 + 2, 4.0, FINE_STEPS, TARGET_RATE, margin, |g| case.rate(g, 0, bursts));
+    let Layout { per_db, half, margin, gate_bursts } = *layout;
+    let centre = (c as f32 * per_db + per_db / 2.0).round() as i32;
+    let measured = fine_grid(centre, per_db, half, TARGET_RATE, margin, |g| case.rate(g, 0, bursts));
     let (grid, rates, cnr_db) = measured.unwrap_or_else(|(grid, rates)| {
         panic!("{label}: the fine grid {grid:?} does not carry the gate: {rate_name} {rates:?}")
     });
@@ -494,7 +533,7 @@ fn sweep(case: &Case, start: i32, bursts: u32) -> (Point, i32) {
     println!("{label}: 10 % {rate_name} at {cnr_db:.2} dB;{line}");
     // The rate the gate would see on either side, interpolated on the grid, against
     // the binomial sigma, which is somewhat optimistic (see `GATE_BURSTS`).
-    let decisions = case.trials(GATE_BURSTS).1;
+    let decisions = case.trials(gate_bursts).1;
     let sigma = (TARGET_RATE * (1.0 - TARGET_RATE) / decisions as f32).sqrt();
     for d in [-margin, margin] {
         let r = rate_at(&grid, &rates, cnr_db + d);
@@ -543,7 +582,7 @@ fn level_sweep() {
                 Target::Header(_) => (&mut header, &mut header_start),
                 Target::Level(_) => (&mut level, &mut level_start),
             };
-            let (p, c) = sweep(&case, *start, bursts);
+            let (p, c) = sweep(&case, *start, bursts, &Layout::of(target));
             list.push(p);
             *start = c;
         }
@@ -612,7 +651,7 @@ fn level_gate() {
 
 /// The gate's verdict on a point recorded at `point`: `rate` measured `margin` dB
 /// below and above it, and whether it still crosses `target` between them.
-fn gate(point: f32, margin: f32, target: f32, mut rate: impl FnMut(f32) -> f32) -> (f32, f32, bool) {
+pub(crate) fn gate(point: f32, margin: f32, target: f32, mut rate: impl FnMut(f32) -> f32) -> (f32, f32, bool) {
     let below = rate(point - margin);
     let above = rate(point + margin);
     (below, above, above < target && below > target)
@@ -664,7 +703,7 @@ fn crossing_interpolates_in_log() {
 /// A waterfall falling a decade per 0.5 dB from 1 at `x0` dB: it crosses 10 % at
 /// `x0 + 0.5`.
 #[cfg(test)]
-fn waterfall(x0: f32) -> impl Fn(f32) -> f32 {
+pub(crate) fn waterfall(x0: f32) -> impl Fn(f32) -> f32 {
     move |x| 10f32.powf(-2.0 * (x - x0)).min(1.0)
 }
 
@@ -861,7 +900,7 @@ fn baseline_covers_every_mode_and_level() {
 
 /// A recorded point is the crossing of its own grid, and the gate's two points lie
 /// on that grid.
-fn check_point(at: &str, grid: &[f32], rates: &[f32], point: f32, target: f32, margin: f32) {
+pub(crate) fn check_point(at: &str, grid: &[f32], rates: &[f32], point: f32, target: f32, margin: f32) {
     assert_eq!(grid.len(), rates.len(), "{at}: grid and rates differ in length");
     assert!(grid.windows(2).all(|w| w[0] < w[1]), "{at}: grid is not increasing");
     let x = crossing(grid, rates, target).unwrap_or_else(|| panic!("{at}: the grid does not cross the target"));
