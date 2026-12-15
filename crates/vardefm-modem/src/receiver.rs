@@ -140,10 +140,11 @@ impl Receiver {
         out
     }
 
-    /// Sample index (in `buf`) needed to demodulate `nsym` symbols after preamble B at `b`.
+    /// Sample index (in `buf`) needed to demodulate `nsym` symbols after preamble B at
+    /// `b`: the end of the last FFT window, which `demodulate` centres in the cyclic
+    /// prefix, so ncp/2 before `burst_end`.
     fn needed(&self, b: usize, nsym: usize) -> usize {
-        let p = &self.modem.ofdm.p;
-        b - p.ncp / 2 + (nsym + 1) * p.symbol_len() + p.nfft
+        self.burst_end(b, nsym) - self.modem.ofdm.p.ncp / 2
     }
 
     /// Sample index (in `buf`) just past the last of `nsym` symbols after preamble B at

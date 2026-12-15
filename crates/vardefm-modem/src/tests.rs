@@ -399,6 +399,22 @@ fn end_sample_is_where_the_burst_ends() {
 }
 
 #[test]
+fn a_burst_is_received_as_soon_as_its_audio_is_in() {
+    for mode in ["narrow", "wide"] {
+        let m = modem(mode);
+        let mut ack = burst(0, 0, 7);
+        ack.header.kind = Kind::DiscAck;
+        for b in [burst(2, 1, 6), ack] {
+            let mut audio = vec![0.0; 9600];
+            audio.extend(m.modulate(&b));
+            let mut rx = Receiver::new(m.clone());
+            let got: Vec<RxBurst> = audio.chunks(480).flat_map(|c| rx.push(c)).collect();
+            assert_eq!(got.len(), 1, "{mode} {:?}: not received by the end of its audio", b.header.kind);
+        }
+    }
+}
+
+#[test]
 fn a_burst_two_cyclic_prefixes_after_another_is_received() {
     for mode in ["narrow", "wide"] {
         for detector in Detector::ALL {

@@ -48,6 +48,10 @@ On-air compatible with 0.3.0 to 0.3.3: only retry timing changed.
   exactly with an SDR and a carrier null. The old level advice left wide (3 kHz)
   stations about 20 % low. The RADIO.md setup steps no longer suggest adjusting
   `--tx-gain` while sending `tone`, which had no effect. (#98)
+- **Bursts are decoded one OFDM symbol sooner.** The receiver waited for one symbol
+  of audio after a burst that it never used, 24 ms in narrow mode and 12 ms in wide,
+  before decoding it. Every reply now starts that much sooner. Receive-only: nothing
+  on the air changes.
 
 ### Fixed
 - **DISCONNECT waits for earlier data correctly after the data port reconnects or
