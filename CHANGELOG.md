@@ -6,7 +6,8 @@ run the same minor version.
 
 ## [Unreleased]
 
-On-air compatible with 0.3.0 to 0.3.3: only retry timing changed.
+On-air compatible with 0.3.0 to 0.3.3: only timing changed: retries, and replies start
+sooner.
 
 ### Added
 - **`vardefm devices` shows each sound card's id, and `--audio-in` / `--audio-out`

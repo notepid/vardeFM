@@ -407,8 +407,12 @@ fn a_burst_is_received_as_soon_as_its_audio_is_in() {
         for b in [burst(2, 1, 6), ack] {
             let mut audio = vec![0.0; 9600];
             audio.extend(m.modulate(&b));
+            // The last symbol one sample at a time: a receiver that waits too long
+            // misses the end of the audio, one that demodulates too soon drops the burst.
+            let tail = audio.len() - m.ofdm.p.symbol_len();
             let mut rx = Receiver::new(m.clone());
-            let got: Vec<RxBurst> = audio.chunks(480).flat_map(|c| rx.push(c)).collect();
+            let mut got: Vec<RxBurst> = audio[..tail].chunks(480).flat_map(|c| rx.push(c)).collect();
+            got.extend(audio[tail..].chunks(1).flat_map(|c| rx.push(c)));
             assert_eq!(got.len(), 1, "{mode} {:?}: not received by the end of its audio", b.header.kind);
         }
     }

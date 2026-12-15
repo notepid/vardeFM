@@ -154,6 +154,13 @@ impl Receiver {
         b + p.nfft + nsym * p.symbol_len()
     }
 
+    /// Keep the channel busy until absolute sample `end`. A burst is decoded from the
+    /// end of its last FFT window, ncp/2 before its last sample, and a quiet one is
+    /// not heard by the busy detector.
+    fn hold(&mut self, end: u64) {
+        self.hold_until = Some(self.hold_until.map_or(end, |t| t.max(end)));
+    }
+
     /// Level of the burst whose preamble B body starts at `b`, from the start of
     /// preamble A to the end of its last data symbol.
     fn burst_level(&self, b: usize, nsym: usize) -> AudioLevel {
@@ -182,13 +189,9 @@ impl Receiver {
             };
             let payload = m.decode_payload(&h, &frame);
             let level = self.burst_level(b, nsym);
-            out.push(RxBurst {
-                header: h,
-                payload,
-                snr_db: frame.snr_db,
-                end_sample: self.base + frame.end as u64,
-                level,
-            });
+            let end_sample = self.base + frame.end as u64;
+            out.push(RxBurst { header: h, payload, snr_db: frame.snr_db, end_sample, level });
+            self.hold(end_sample);
             self.search = frame.end.min(self.buf.len());
             return Some(true);
         }
@@ -215,13 +218,10 @@ impl Receiver {
                         let known = m.header_carriers(&h);
                         let snr_db =
                             m.ofdm.demodulate_known(&self.buf, b, hdr_syms, &known).map_or(f.snr_db, |g| g.snr_db);
-                        out.push(RxBurst {
-                            header: h,
-                            payload: Vec::new(),
-                            snr_db,
-                            end_sample: self.base + f.end as u64,
-                            level: self.burst_level(b, hdr_syms),
-                        });
+                        let end_sample = self.base + f.end as u64;
+                        let level = self.burst_level(b, hdr_syms);
+                        out.push(RxBurst { header: h, payload: Vec::new(), snr_db, end_sample, level });
+                        self.hold(end_sample);
                         self.search = f.end.min(self.buf.len());
                     }
                     Some((Unpacked::Known(h), _)) => {
@@ -237,8 +237,7 @@ impl Receiver {
                         if ncw > 0 {
                             let ncw = (ncw as usize).min(m.max_ncw(level));
                             let nsym = hdr_syms + ncw * m.symbols_per_codeword(level);
-                            let end = self.base + self.burst_end(b, nsym) as u64;
-                            self.hold_until = Some(self.hold_until.map_or(end, |t| t.max(end)));
+                            self.hold(self.base + self.burst_end(b, nsym) as u64);
                         }
                         self.search = f.end.min(self.buf.len());
                     }
