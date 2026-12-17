@@ -317,6 +317,52 @@ fn our_new_sessions_data_waits_for_the_aborted_sessions_disc_ack() {
     }
 }
 
+/// As above, but the channel turns busy while A's data waits for B's DiscAck: the data
+/// gives way, as it does to any busy channel, and A goes back to listening rather than
+/// keeping a stale burst due.
+#[test]
+fn our_new_sessions_data_gives_way_to_a_busy_channel_while_it_waits_for_the_aborted_session() {
+    let seed = 446;
+    let mut net = quiet_session(seed, &[]);
+    let b = net.b();
+    let id = session_id(&net);
+    net.nodes[b].dead = true;
+    let c = add_caller(&mut net, seed, A);
+    net.nodes[A].node.link.set_listen(true);
+    let t0 = net.now;
+    net.nodes[A].node.link.abort(t0);
+    net.nodes[c].node.link.connect(t0 + 5.0, "LA9CCC-1", "LA1AAA", &[]).unwrap();
+    let ok = run_for(&mut net, 60.0, |n| n.nodes[A].node.link.is_connected() && n.nodes[c].node.link.is_connected());
+    assert!(ok, "C did not connect");
+    let quiet = net.now + 5.0;
+    net.run_until(30.0, |n| n.now >= quiet && n.nodes.iter().all(|x| x.tx.is_none()));
+    let t = net.now;
+    let link = &mut net.nodes[A].node.link;
+    link.send_data(&data(200, seed));
+    link.on_burst(t, &probe(id, false, 0));
+    let at = t + link.cfg.turnaround_s;
+    let disc = link.poll(at, false).expect("B's burst got no Disc");
+    assert_eq!(disc.header.kind, Kind::Disc);
+    let end = at + link.disc_s();
+    link.tx_done(end);
+    // On a clear channel the data comes due, but waits for the Disc's answer.
+    let due = |link: &Link, now: f64| {
+        matches!(&link.state, State::Connected(s)
+            if matches!(s.phase, Phase::Respond { initiated: true, at, .. } if at <= now))
+    };
+    let mut now = end;
+    while !due(link, now) {
+        now += 0.01;
+        assert!(link.after.holds(now), "the Disc's answer wait ended before A's data was due");
+        assert!(link.poll(now, false).is_none(), "A's data went inside the Disc's answer wait");
+    }
+    assert!(link.poll(now, true).is_none());
+    assert!(
+        matches!(&link.state, State::Connected(s) if matches!(s.phase, Phase::Idle)),
+        "A's data did not give way to the busy channel"
+    );
+}
+
 /// ABORT while a DISCONNECT's Disc waits for its DiscAck, then CONNECT: the ConnectReq
 /// waits for that answer, as after the ABORT's own Disc.
 #[test]

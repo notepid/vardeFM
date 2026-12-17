@@ -210,15 +210,15 @@ impl Link {
                     }
                 }
                 let Phase::Respond { kind, initiated, .. } = s.phase else { return None };
-                // A burst we start ourselves waits for the closed session, as a ConnectReq
-                // does. Answers to our peer go in their slot.
-                if initiated && holds {
-                    return None;
-                }
                 if busy && initiated {
                     // Someone else started talking; go back to listening.
                     s.gave_way = kind == Kind::Data && s.retries > 0;
                     s.phase = Phase::Idle;
+                    return None;
+                }
+                // A burst we start ourselves waits for the closed session, as a ConnectReq
+                // does. Answers to our peer go in their slot.
+                if initiated && holds {
                     return None;
                 }
                 let retry = s.retries;
