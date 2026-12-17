@@ -32,6 +32,7 @@
 //!   repeated. The endpoints accept only the copy that has passed every digipeater,
 //!   and wait longer for answers.
 
+mod afterlife;
 mod commands;
 mod digi;
 mod node;
@@ -43,10 +44,12 @@ mod wire;
 pub use digi::Digipeater;
 pub use node::Node;
 
+use afterlife::Afterlife;
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 use vardefm_dsp::prng::Prng;
-use vardefm_modem::{Burst, Header, Kind, Modem, FLAG_ROUTED, FLAG_UP, LEVELS};
+use vardefm_modem::{Header, Kind, Modem, RxBurst, FLAG_ROUTED, FLAG_UP, LEVELS};
+use wire::parse_calls;
 
 /// Estimated SNR (dB, as reported by the receiver) on a burst sent at each level, at
 /// which that level decodes reliably in the FM channel simulator (see the
@@ -103,7 +106,7 @@ const CONNECT_JITTER_S: f64 = 0.5;
 /// While the channel is busy, a burst that is due is put off by this much, again and
 /// again until the channel is clear.
 const BUSY_RECHECK_S: f64 = 0.3;
-/// Most Discs a session sends when it closes, by DISCONNECT and ABORT together.
+/// Most Discs a session sends when it closes by DISCONNECT.
 const MAX_DISC_TRIES: u32 = 4;
 /// Largest `hop_margin_s`. A digipeater does not know the end stations' margin, so the
 /// lifetimes of its sessions are sized for this one.
@@ -142,19 +145,15 @@ pub struct LinkConfig {
     /// digipeater repeat. Without this a carrier or other stations' traffic could keep a
     /// dead session, or a connect attempt, open forever. A dropped session's Disc goes
     /// out once the channel is quiet, in case the peer is there but we cannot decode it,
-    /// unless the channel stays busy for this long again. An aborted session ends at the
-    /// latest this long after the ABORT (as raised to the route's floor), or after the
-    /// longest an unanswered abort takes on a clear channel if that is longer, or if this
-    /// is infinite. It gets the parting Disc only if none of its Discs went out, and no
-    /// CONNECT was waiting.
+    /// unless the channel stays busy for this long again. An ABORT's Disc is dropped the
+    /// same way, once a busy channel has held it back this long (see [`Link::abort`]).
     ///
     /// The link raises a smaller value to a floor chosen to cover an exchange with the
     /// peer through the session's digipeaters (the longest burst plus two of the called
     /// station's longest retry waits), so that the peer's own bursts and their repeats do
     /// not trigger it; 0 means "use the floor". `f64::INFINITY` turns the drop off for a
-    /// session or a connect attempt, but not for an aborted session: its deadline is then
-    /// the longest an unanswered abort takes on a clear channel, and a parting Disc held
-    /// back that long is dropped if the channel stays busy that long again.
+    /// session or a connect attempt, but not for an ABORT's Disc: that is then dropped
+    /// once a busy channel has held it back for the floor.
     /// [`Link::new`] panics on a negative or NaN value.
     pub busy_timeout_s: f64,
 }
@@ -228,8 +227,7 @@ pub enum LinkState {
     Connecting,
     /// Connected to a peer.
     Connected,
-    /// Connected, but closing: sending what is queued, then the disconnect. After an
-    /// abort, the host has been told the link is down while the disconnect still goes out.
+    /// Connected, but closing: sending what is queued, then the disconnect.
     Disconnecting,
 }
 
@@ -347,38 +345,34 @@ struct Session {
     /// Called station: the end of the caller's call window, from its first ConnectReq.
     /// Unlike `ack_until` it is kept once answered. `NEG_INFINITY` for the caller.
     call_until: f64,
-    /// After ABORT: when the abort ends at the latest (see `abort_s`).
-    abort_until: f64,
 }
 
-/// A recently closed session.
-struct Closed {
-    id: u8,
-    route: Route,
-    local: String,
-    remote: String,
+/// The calls of a session's ConnectReq and ConnectAck, normalised: caller, called
+/// station, and the path as listed from the caller.
+#[derive(Clone, Debug, PartialEq)]
+struct Calls {
+    caller: String,
+    called: String,
+    path: Vec<String>,
 }
 
-impl Closed {
-    fn of(s: &Session) -> Closed {
-        Closed { id: s.id, route: s.route.clone(), local: s.local.clone(), remote: s.remote.clone() }
+impl Calls {
+    /// True if these are the calls parsed from a ConnectReq or ConnectAck.
+    fn are(&self, src: &str, dst: &str, path: &[String]) -> bool {
+        self.caller == src && self.called == dst && self.path == path
     }
-}
 
-/// A call the host aborted: until `until`, the end of the call window, the caller may
-/// still be retrying its ConnectReq, and that is not taken as a new call.
-struct Refused {
-    call: Closed,
-    until: f64,
-}
+    /// True if `rx` is a ConnectReq or ConnectAck carrying these calls.
+    fn carried_by(&self, rx: &RxBurst) -> bool {
+        parse_calls(rx).is_some_and(|(src, dst, path)| self.are(&src, &dst, &path))
+    }
 
-impl Refused {
-    /// The refusal for an aborted session, if any. Only a called station refuses
-    /// anything. A caller's would never match anyway (a ConnectReq's route is never a
-    /// caller's), but it is not left to that, nor to a caller's `call_until` being
-    /// `NEG_INFINITY`.
-    fn of(s: &Session) -> Option<Refused> {
-        (!s.route.caller).then(|| Refused { call: Closed::of(s), until: s.call_until })
+    /// The calls of a call the other way: called station and caller swapped, the path
+    /// reversed.
+    fn reversed(self) -> Calls {
+        let mut path = self.path;
+        path.reverse();
+        Calls { caller: self.called, called: self.caller, path }
     }
 }
 
@@ -394,21 +388,6 @@ enum State {
         sending: bool,
     },
     Connected(Box<Session>),
-    /// After ABORT: the host has been told DISCONNECTED, but the session is kept for its
-    /// Disc. The Disc goes in our answer slot after the peer's next burst, or on a clear
-    /// channel, and is repeated as DISCONNECT's is, giving way to a busy channel:
-    /// `MAX_DISC_TRIES` in all, counting those a DISCONNECT already sent. It ends on the
-    /// peer's DiscAck, or its own Disc (which we answer with a DiscAck, the one other
-    /// burst we send), once the tries are used up, or at its deadline (`abort_s`).
-    /// No data is delivered or acked meanwhile; a CONNECT waits in `queued_connect`.
-    Aborting(Box<Session>),
-}
-
-/// A CONNECT that arrived while an aborted session's Disc was being repeated.
-struct QueuedConnect {
-    mycall: String,
-    target: String,
-    via: Vec<String>,
 }
 
 pub struct Link {
@@ -422,23 +401,8 @@ pub struct Link {
     /// Report BUFFER at the next `take_events` even if unchanged (after host data).
     force_buffer: bool,
     rng: Prng,
-    /// A burst to send once even though we are disconnected (a DiscAck re-sent to a closed
-    /// session's repeated Disc).
-    oneshot: Option<Burst>,
-    /// A Disc for a session a busy channel ended, and the time after which it is too late
-    /// to send. It goes out once the channel is quiet, so that it is not lost under the
-    /// carrier. Dropped if a new session starts first, or once it is too late: the peer
-    /// has given up by then, and a late Disc could end its next session if that one got
-    /// the same id.
-    parting: Option<(f64, Burst)>,
-    /// Recently closed session, so a repeated Disc can still be answered.
-    closed: Option<Closed>,
-    /// The last call the host aborted, so its caller's retries are not taken as a new
-    /// call. Kept apart from `closed`, so another session ending does not lift it; a
-    /// later aborted call replaces it.
-    refused: Option<Refused>,
-    /// A CONNECT accepted while `State::Aborting`, started once the Disc exchange ends.
-    queued_connect: Option<QueuedConnect>,
+    /// What is left of sessions that have ended.
+    after: Afterlife,
     /// When each session id was last heard on the channel, in any burst.
     heard_ids: [f64; 256],
     /// Longest burst any level can send, seconds.
@@ -446,7 +410,8 @@ pub struct Link {
     /// Since when something we want to send has been held back by a busy channel. Only
     /// progress restarts it: a burst of our own link going out, or one from the peer
     /// accepted. A quiet moment does not, as it may be too short for the burst to go out.
-    /// It is cleared whenever nothing waits to be sent.
+    /// It is cleared whenever nothing waits to be sent, and while the channel is clear and
+    /// only a closed session holds our burst back (`Afterlife::holds`).
     held_since: Option<f64>,
     /// When `poll` last ran.
     polled_at: f64,
@@ -479,6 +444,7 @@ impl Link {
         Self {
             max_burst_s,
             modem,
+            after: Afterlife::new(cfg.turnaround_s),
             cfg,
             mycalls: Vec::new(),
             listen: false,
@@ -487,11 +453,6 @@ impl Link {
             last_buffer: 0,
             force_buffer: false,
             rng: Prng::new(seed),
-            oneshot: None,
-            parting: None,
-            closed: None,
-            refused: None,
-            queued_connect: None,
             heard_ids: [f64::NEG_INFINITY; 256],
             held_since: None,
             polled_at: f64::NEG_INFINITY,
@@ -517,17 +478,16 @@ impl Link {
         matches!(self.state, State::Connected(_))
     }
 
-    /// No session, no connect attempt, and nothing left to send. False while an aborted
-    /// session's Disc is still to be sent or repeated, though the host has already had
-    /// its DISCONNECTED ([`LinkEvent::Disconnected`]), and while a CONNECT waits for that
-    /// to end.
+    /// No session, no connect attempt, and nothing left to send. False while a closed
+    /// session's burst (an ABORT's Disc, or an answer) is still to be sent, though the
+    /// host has already had its DISCONNECTED ([`LinkEvent::Disconnected`]). An aborted
+    /// session still being answered does not count: nothing is due until its peer sends.
     pub fn is_idle(&self) -> bool {
-        matches!(self.state, State::Idle)
+        matches!(self.state, State::Idle) && !self.after.pending()
     }
 
-    /// Where the link stands, its peer, level and queue. A CONNECT waiting for an
-    /// aborted session's Disc exchange to end does not show: the view is that of the
-    /// aborted session until then.
+    /// Where the link stands, its peer, level and queue. An aborted session does not
+    /// show: the link is free for a new call at once, though its Disc may still go out.
     pub fn view(&self) -> LinkView {
         match &self.state {
             State::Idle => LinkView {
@@ -538,7 +498,7 @@ impl Link {
                 LinkView { state: LinkState::Connecting, peer: Some(target.clone()), ..LinkView::default() }
             }
             State::Connected(s) if s.closing.is_none() => self.session_view(LinkState::Connected, s),
-            State::Connected(s) | State::Aborting(s) => self.session_view(LinkState::Disconnecting, s),
+            State::Connected(s) => self.session_view(LinkState::Disconnecting, s),
         }
     }
 
