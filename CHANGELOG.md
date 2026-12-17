@@ -6,8 +6,9 @@ run the same minor version.
 
 ## [Unreleased]
 
-On-air compatible with 0.3.0 to 0.3.3: only retry timing and the ABORT's `Disc`s
-changed.
+On-air compatible with 0.3.0 to 0.3.3. A redial after a missed ABORT `Disc` gets
+through at once only if the station that missed it runs this version; see Changed
+below. Otherwise only retry timing changed.
 
 ### Changed
 - **ABORT no longer holds the station.** In 0.3.3 an aborting station repeated its
@@ -27,6 +28,13 @@ changed.
   `CONNECT` (DISCONNECTED), as for any call; in 0.3.3 the `CONNECT` waited for the
   abort's deadline and then started. See section 3.3 of
   [docs/PROTOCOL.md](docs/PROTOCOL.md). On-air compatible. (#58, #84, #85)
+- **A call from our peer under a new session id ends our session.** A call from our
+  session's peer to us, under a new session id and over the session's path, now ends
+  the old session (DISCONNECTED), and is taken if the station is listening. Before, the
+  call was ignored until the old session timed out. A peer that missed our ABORT's
+  `Disc` and runs 0.3.3 or older still ignores our redial until its next burst, by
+  default its keepalive, draws our `Disc`. See section 3.3 of
+  [docs/PROTOCOL.md](docs/PROTOCOL.md). (#84)
 
 ### Added
 - **`vardefm devices` shows each sound card's id, and `--audio-in` / `--audio-out`
