@@ -2,7 +2,7 @@
 
 use super::session::{expand, merge};
 use super::wire::{has_void, parse_calls, without_voids};
-use super::{level_by_snr, norm_call, ClosedAnswer, Link, LinkEvent, Phase, Route, Session, State, SEGMENT_HEADER};
+use super::{level_by_snr, norm_call, Link, LinkEvent, Phase, Route, Session, State, SEGMENT_HEADER};
 use std::collections::{BTreeMap, VecDeque};
 use vardefm_modem::{Kind, RxBurst, FLAG_POLL};
 
@@ -29,7 +29,12 @@ impl Link {
         self.stats.codewords_failed += rx.payload.iter().filter(|p| p.is_none()).count() as u64;
         let req = self.level_for(rx);
         let turnaround = self.cfg.turnaround_s;
-        if self.on_closed_burst(now, rx) {
+        let live = match &self.state {
+            State::Idle => None,
+            State::Connecting { session, .. } => Some(*session),
+            State::Connected(s) => Some(s.id),
+        };
+        if self.after.on_rx(now, rx, live) {
             return;
         }
 
@@ -110,11 +115,7 @@ impl Link {
         }
         let Some(local) = self.mycalls.iter().find(|c| norm_call(c) == dst).cloned() else { return };
         // The caller of a call we aborted, still retrying within its call window.
-        let aborted = self
-            .refused
-            .as_ref()
-            .is_some_and(|r| r.id == rx.header.session && r.calls.are(&src, &dst, &route.digis) && now < r.until);
-        if aborted {
+        if self.after.refuses(rx.header.session, &src, &dst, &route.digis, now) {
             return;
         }
         self.events.push(LinkEvent::Pending);
@@ -262,84 +263,5 @@ impl Link {
         if !delivered.is_empty() {
             self.events.push(LinkEvent::Data(delivered));
         }
-    }
-
-    /// Handles a burst of a closed session, if `rx` is one, and returns true. Its Disc
-    /// gets a DiscAck in its slot: while idle, or while the aborted session is
-    /// answered. While it is, a DiscAck ends our wait for one, and anything else gets a
-    /// Disc. Neither a ConnectReq, which is a call (see `refused`), nor a burst of our
-    /// live session if it has the same id.
-    fn on_closed_burst(&mut self, now: f64, rx: &RxBurst) -> bool {
-        let h = rx.header;
-        let live = match &self.state {
-            State::Idle => None,
-            State::Connecting { session, .. } => Some(*session),
-            State::Connected(s) => Some(s.id),
-        };
-        // A new session starting on the aborted id, over any route: a ConnectReq or
-        // ConnectAck that is not our old session's (another caller, called station or
-        // path; or calls we could not decode). Our Discs would end it, so the answers end
-        // here. The old caller's retries of its call are ours, and change nothing. Our
-        // old peer calling us again uses a new id: that is the redial rule, not this one.
-        let connect = matches!(h.kind, Kind::ConnectReq | Kind::ConnectAck);
-        let new_session = self
-            .aborted
-            .as_ref()
-            .is_some_and(|c| connect && c.id == h.session && c.answered(now) && !c.is_own_call(rx));
-        if new_session {
-            self.end_answers();
-        }
-        if h.kind == Kind::ConnectReq || live == Some(h.session) {
-            return false;
-        }
-        let at = now + self.cfg.turnaround_s;
-        let answer = |kind, aborted| Some(ClosedAnswer { at, kind, aborted });
-        let retries = match &self.aborted {
-            Some(c) if c.owns(rx) => self.peer_retries_s(&c.route),
-            _ => 0.0,
-        };
-        if let Some(c) = self.aborted.as_mut().filter(|c| c.owns(rx)) {
-            let answered = c.answered(now);
-            match h.kind {
-                // The peer has closed.
-                Kind::DiscAck if answered => {
-                    self.end_answers();
-                    return true;
-                }
-                // The peer is closing: answer its Disc. Our own Disc is no longer needed.
-                Kind::Disc if answered || live.is_none() => {
-                    c.window = None;
-                    self.closed_answer = answer(Kind::DiscAck, true);
-                    self.abort_disc = None;
-                    return true;
-                }
-                // The peer is still in the session, and stays for its retries at most.
-                _ if answered => {
-                    if let Some(w) = c.window.as_mut().filter(|w| w.extends_left > 0) {
-                        w.extends_left -= 1;
-                        w.until = w.until.max(now + retries);
-                    }
-                    self.closed_answer = answer(Kind::Disc, true);
-                    self.abort_disc = None;
-                    return true;
-                }
-                _ => {}
-            }
-        }
-        if h.kind == Kind::Disc && live.is_none() && self.closed.as_ref().is_some_and(|c| c.owns(rx)) {
-            self.closed_answer = answer(Kind::DiscAck, false);
-            return true;
-        }
-        false
-    }
-
-    /// Ends the aborted session's answers, with any answer or wait for one still pending.
-    fn end_answers(&mut self) {
-        if let Some(c) = self.aborted.as_mut() {
-            c.window = None;
-        }
-        self.closed_answer = None;
-        self.abort_disc = None;
-        self.closed_wait = f64::NEG_INFINITY;
     }
 }

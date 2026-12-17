@@ -1,6 +1,7 @@
 //! How long the link waits: a random time, answer and retry waits, keepalives, and the
 //! busy timeout, and how long an aborted session's peer may stay in it.
 
+use super::afterlife::AbortTiming;
 use super::session::keepalive_factor;
 use super::{
     Link, Phase, Route, Session, BUSY_LAG_S, BUSY_RECHECK_S, CALLED_RETRY_SLOTS, CONNECT_JITTER_S, RETRY_BACKOFF_S,
@@ -171,6 +172,21 @@ impl Link {
     /// repeats before we decode the answer.
     pub(crate) fn busy_floor_s(&self, hops: u8) -> f64 {
         self.max_burst_s + 2.0 * self.retry_wait(hops, false, 0.0)
+    }
+
+    /// The timing of the aborted session `s`, fixed at the ABORT: the configuration and
+    /// the route do not change after it.
+    pub(crate) fn abort_timing(&self, s: &Session) -> AbortTiming {
+        let hops = s.route.hops();
+        let busy = self.busy_timeout_s(hops);
+        AbortTiming {
+            horizon_s: self.peer_horizon_s(&s.route),
+            retries_s: self.peer_retries_s(&s.route),
+            extends: self.cfg.max_retries + 2,
+            disc_wait_s: self.response_wait(hops, self.disc_s()),
+            busy_limit_s: if busy.is_finite() { busy } else { self.busy_floor_s(hops) },
+            after_tx_s: self.after_tx_s(s),
+        }
     }
 
     /// How long the peer of an aborted session through `route` may still be in it, from

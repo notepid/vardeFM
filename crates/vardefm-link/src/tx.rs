@@ -1,10 +1,7 @@
 //! Transmit: which burst goes out when, and what follows once it has been sent.
 
 use super::wire::calls_payload;
-use super::{
-    ClosedAnswer, ClosedOnAir, Link, Phase, Route, State, TxInfo, BUSY_RECHECK_S, CONNECT_JITTER_S, MAX_DISC_TRIES,
-    RETRY_BACKOFF_S,
-};
+use super::{Link, Phase, Route, State, TxInfo, BUSY_RECHECK_S, CONNECT_JITTER_S, MAX_DISC_TRIES, RETRY_BACKOFF_S};
 use vardefm_modem::{Burst, Header, Kind, FLAG_POLL};
 
 impl Link {
@@ -38,22 +35,18 @@ impl Link {
     pub(crate) fn poll(&mut self, now: f64, busy: bool) -> Option<Burst> {
         let polled_at = std::mem::replace(&mut self.polled_at, now);
         let was_clear = std::mem::replace(&mut self.polled_clear, !busy);
-        // A new session, or a Disc too late to send, drops the parting Disc.
-        if !matches!(self.state, State::Idle) || self.parting.as_ref().is_some_and(|&(until, _)| now > until) {
-            self.parting = None;
-        }
-        if let Some(b) = self.closed_burst(now, busy) {
+        let live = !matches!(self.state, State::Idle);
+        let live_quiet = match &self.state {
+            State::Connected(s) => matches!(s.phase, Phase::Idle | Phase::Respond { initiated: true, .. }),
+            _ => true,
+        };
+        if let Some(b) = self.after.poll(now, busy, live, live_quiet) {
+            self.note_one_off(b.header.kind);
             return Some(b);
-        }
-        if !busy {
-            if let Some((_, b)) = self.parting.take() {
-                self.note_one_off(b.header.kind);
-                return Some(b);
-            }
         }
         let cfg = self.cfg.clone();
         let backoff = self.rand_s(RETRY_BACKOFF_S);
-        let holds = self.closed_holds(now);
+        let holds = self.after.holds(now);
         let slot_s = self.retry_slot_s();
         let (keepalive, busy_timeout) = match &self.state {
             State::Connected(s) => (self.keepalive_s(s.route.hops()), self.busy_timeout_s(s.route.hops())),
@@ -61,7 +54,7 @@ impl Link {
             State::Idle => (cfg.keepalive_s, f64::INFINITY),
         };
         // A clear channel on which only the closed session holds our burst back
-        // (`closed_holds`) is not a busy channel: that wait ends by itself, at the peer's
+        // (`Afterlife::holds`) is not a busy channel: that wait ends by itself, at the peer's
         // DiscAck or link-lost horizon.
         if !self.wants_to_send(now, keepalive) || holds && !busy {
             self.held_since = None;
@@ -85,7 +78,8 @@ impl Link {
             // Tell the peer, in case it is there but we cannot decode it under the carrier.
             // The Disc is too late after the busy timeout again: not so late that it could
             // end a later session that got the same id.
-            self.parting = self.disc_burst().map(|b| (now + busy_timeout, b));
+            let disc = self.disc_burst();
+            self.after.set_parting(now + busy_timeout, disc);
             self.close();
             return None;
         }
@@ -253,22 +247,7 @@ impl Link {
         // A burst of a closed session: our live session's timers are not its. That
         // includes the held-back timer: the live session's own burst is still waiting for
         // the channel.
-        if let Some(on_air) = self.closed_on_air.take() {
-            match on_air {
-                ClosedOnAir::Answer => {}
-                // Our Disc: wait for its DiscAck, over the route of the session it was sent
-                // for (a later ABORT may have replaced that session meanwhile).
-                ClosedOnAir::Disc { wait } => self.closed_wait = now + wait,
-                // The session's own burst, on the air at the ABORT: the Disc follows its
-                // answer wait, unless the answer comes first (and takes the Disc to its
-                // slot).
-                ClosedOnAir::SessionBurst { wait } => {
-                    self.closed_wait = now + wait;
-                    if let Some(d) = self.abort_disc.as_mut().filter(|d| d.at.is_none()) {
-                        d.at = Some(now + wait);
-                    }
-                }
-            }
+        if self.after.tx_done(now) {
             return;
         }
         self.held_since = None;
@@ -305,89 +284,6 @@ impl Link {
             }
             State::Idle => {}
         }
-    }
-
-    /// True while a closed session holds back a burst we would start ourselves: its
-    /// Disc or an answer is still to go, or the burst on the air is its, or the aborted
-    /// session's DiscAck may still be coming.
-    fn closed_holds(&self, now: f64) -> bool {
-        self.closed_answer.is_some()
-            || self.abort_disc.is_some()
-            || self.closed_on_air.is_some()
-            || now < self.closed_wait
-    }
-
-    /// A closed session's burst, if one is due and may go now. An answer goes in its
-    /// slot, busy channel or not, and is dropped once its slot has passed: the peer is no
-    /// longer listening for it. While one is due, the ABORT's Disc waits. That Disc waits
-    /// for a clear channel, and for our live session to have nothing on hand. It is
-    /// dropped once a busy channel has held it back for the route's busy timeout
-    /// (`busy_floor_s` if that is turned off), as the parting Disc of a session that the
-    /// busy timeout drops is, or once the session is no longer answered.
-    fn closed_burst(&mut self, now: f64, busy: bool) -> Option<Burst> {
-        if let Some(a) = self.closed_answer {
-            if now < a.at {
-                return None;
-            }
-            self.closed_answer = None;
-            let c = if a.aborted { self.aborted.as_ref() } else { self.closed.as_ref() };
-            if let Some(c) = c.filter(|_| self.in_slot(a, now)) {
-                let (header, hops) = (Header { kind: a.kind, ..c.disc }, c.route.hops());
-                return Some(self.closed_send(header, hops));
-            }
-        }
-        let d = self.abort_disc?;
-        let c = self.aborted.as_ref()?;
-        let hops = c.route.hops();
-        let limit =
-            || Some(self.busy_timeout_s(hops)).filter(|t| t.is_finite()).unwrap_or_else(|| self.busy_floor_s(hops));
-        if !c.answered(now) || d.held.is_some_and(|t| now - t > limit()) {
-            self.abort_disc = None;
-            return None;
-        }
-        if d.at.is_none_or(|at| now < at) {
-            return None;
-        }
-        let header = c.disc;
-        let idle = match &self.state {
-            State::Connected(s) => matches!(s.phase, Phase::Idle | Phase::Respond { initiated: true, .. }),
-            _ => true,
-        };
-        let held = self.abort_disc.as_mut().map(|d| &mut d.held)?;
-        if busy {
-            held.get_or_insert(now);
-            return None;
-        }
-        if !idle {
-            // The channel is clear: it is our live session that holds the Disc back now.
-            *held = None;
-            return None;
-        }
-        self.abort_disc = None;
-        Some(self.closed_send(header, hops))
-    }
-
-    /// True if `now` is within the slot of the closed session's answer `a`: from its time
-    /// to one turnaround after it. Past that the peer no longer listens for it.
-    fn in_slot(&self, a: ClosedAnswer, now: f64) -> bool {
-        now >= a.at && now - a.at <= self.cfg.turnaround_s
-    }
-
-    /// True if a closed session's answer is due now, and goes at the next `poll`.
-    #[cfg(test)]
-    pub(crate) fn closed_answer_due(&self, now: f64) -> bool {
-        self.closed_answer.is_some_and(|a| self.in_slot(a, now))
-    }
-
-    /// Puts a closed session's burst on the air, through `hops` digipeaters.
-    fn closed_send(&mut self, header: Header, hops: u8) -> Burst {
-        self.closed_on_air = Some(if header.kind == Kind::Disc {
-            ClosedOnAir::Disc { wait: self.response_wait(hops, self.disc_s()) }
-        } else {
-            ClosedOnAir::Answer
-        });
-        self.note_one_off(header.kind);
-        Burst { header, payload: Vec::new() }
     }
 
     /// Notes a burst that goes outside the live session (a parting Disc, a closed

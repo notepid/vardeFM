@@ -5,7 +5,7 @@
 
 use super::wire::{calls_payload, parse_calls_payload};
 use super::*;
-use vardefm_modem::{OfdmParams, RxBurst, FLAG_POLL, MAX_DIGIS};
+use vardefm_modem::{Burst, OfdmParams, RxBurst, FLAG_POLL, MAX_DIGIS};
 
 mod abort;
 mod abort_connect;
@@ -337,7 +337,7 @@ impl Net {
         if repeat {
             return false;
         }
-        if self.nodes[i].node.link.closed_on_air.is_some() {
+        if self.nodes[i].node.link.after.on_air() {
             return !answer_due;
         }
         if header.kind == Kind::ConnectReq {
@@ -418,7 +418,7 @@ impl Net {
             }
             let busy = self.busy(i);
             // A closed session's answer due now goes in this poll (see `initiated`).
-            let answer_due = self.nodes[i].node.link.closed_answer_due(now);
+            let answer_due = self.nodes[i].node.link.after.answer_due(now);
             let polled = self.nodes[i].node.poll(now, busy);
             let Some((b, digi)) = polled else {
                 self.after_call(i);
@@ -900,7 +900,10 @@ fn aborted_with_a_lost_disc_ack(seed: u32, digis: &[&str]) -> (Net, u8) {
     net.run_until(30.0, |n| n.now >= t0 + 10.0 && n.nodes.iter().all(|x| x.tx.is_none()));
     assert_eq!((disconnects(&net, A), disconnects(&net, b)), (1, 1), "via {digis:?}: not both closed");
     assert_eq!(sent_by(&net, b, Kind::DiscAck, t0).len(), 1, "via {digis:?}: B sent no DiscAck");
-    assert!(net.nodes[A].node.link.aborted.as_ref().unwrap().answered(net.now), "via {digis:?}: A stopped answering");
+    assert!(
+        net.nodes[A].node.link.after.aborted.as_ref().unwrap().answered(net.now),
+        "via {digis:?}: A stopped answering"
+    );
     (net, id)
 }
 

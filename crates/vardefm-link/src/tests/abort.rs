@@ -653,7 +653,7 @@ fn a_quiet_peer_that_missed_the_disc_closes_at_its_next_keepalive() {
         net.lose_next = Some((b - 1, b));
         let t0 = net.now;
         net.nodes[A].node.link.abort(t0);
-        let until = net.nodes[A].node.link.aborted.as_ref().and_then(|c| c.window).map(|w| w.until);
+        let until = net.nodes[A].node.link.after.aborted.as_ref().and_then(|c| c.window).map(|w| w.until);
         let until = until.expect("the answer window did not open");
         let closed = run_for(&mut net, until - t0, |n| disconnects(n, b) == 1);
         assert!(closed, "via {digis:?}: B still connected when the window closed at {until:.1}");
@@ -677,7 +677,7 @@ fn the_abort_disc_is_dropped_when_the_answers_end() {
     net.nodes[b].dead = true;
     let t0 = net.now;
     net.nodes[A].node.link.abort(t0);
-    let until = net.nodes[A].node.link.aborted.as_ref().and_then(|c| c.window).map(|w| w.until).unwrap();
+    let until = net.nodes[A].node.link.after.aborted.as_ref().and_then(|c| c.window).map(|w| w.until).unwrap();
     assert!(until - t0 < 300.0, "window {:.1} s", until - t0);
     let end = until + 30.0;
     net.carrier(b, t0 - 0.2, end);
@@ -707,7 +707,7 @@ fn the_aborted_session_is_answered_while_connecting_and_only_for_a_while() {
     link.tx_done(t + turnaround + link.disc_s());
     // The CONNECT ends; a burst of the aborted session after the window gets nothing.
     link.abort(t + 5.0);
-    let until = link.aborted.as_ref().unwrap().window.unwrap().until;
+    let until = link.after.aborted.as_ref().unwrap().window.unwrap().until;
     assert!(until >= t + link.peer_retries_s(&Route::default()), "the window did not cover the peer's retries");
     let late = until + 1.0;
     link.on_burst(late, &probe(id, false, 0));
@@ -1084,8 +1084,8 @@ fn each_burst_of_the_aborted_session_extends_the_answers() {
     let t0 = net.now;
     let link = &mut net.nodes[A].node.link;
     abort_and_send_disc(link, t0);
-    let until = link.aborted.as_ref().unwrap().window.unwrap().until;
-    let retries = link.peer_retries_s(&link.aborted.as_ref().unwrap().route);
+    let until = link.after.aborted.as_ref().unwrap().window.unwrap().until;
+    let retries = link.peer_retries_s(&link.after.aborted.as_ref().unwrap().closed.route);
     let answered = |link: &mut Link, t: f64| answered_with_a_disc(link, id, t);
     let late = until - 5.0;
     assert!(answered(link, late), "a burst inside the window got no Disc");
@@ -1106,8 +1106,8 @@ fn the_answers_are_extended_for_max_retries_plus_two_bursts() {
     let link = &mut net.nodes[A].node.link;
     let extends = link.config().max_retries + 2;
     abort_and_send_disc(link, t0);
-    let until = link.aborted.as_ref().unwrap().window.unwrap().until;
-    let retries = link.peer_retries_s(&link.aborted.as_ref().unwrap().route);
+    let until = link.after.aborted.as_ref().unwrap().window.unwrap().until;
+    let retries = link.peer_retries_s(&link.after.aborted.as_ref().unwrap().closed.route);
     let answered = |link: &mut Link, t: f64| answered_with_a_disc(link, id, t);
     // Each burst comes 5 s before the window the last one set runs out.
     let mut t = until - 5.0;
