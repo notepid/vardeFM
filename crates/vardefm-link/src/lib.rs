@@ -332,14 +332,6 @@ impl Calls {
     fn carried_by(&self, rx: &RxBurst) -> bool {
         parse_calls(rx).is_some_and(|(src, dst, path)| self.are(&src, &dst, &path))
     }
-
-    /// The calls of a call the other way: called station and caller swapped, the path
-    /// reversed.
-    fn reversed(self) -> Calls {
-        let mut path = self.path;
-        path.reverse();
-        Calls { caller: self.called, called: self.caller, path }
-    }
 }
 
 enum State {

@@ -66,23 +66,6 @@ impl Link {
                 self.state = State::Connected(Box::new(s));
             }
             State::Connected(s) => {
-                // A call from our peer to us under a new id: the peer has left our session
-                // (it aborted it and its one Disc did not reach us, or its host gave up on
-                // it). The session is over; the call is taken as when idle.
-                if h.kind == Kind::ConnectReq && h.session != s.id {
-                    // Everything must match: the caller is our peer, it calls our call sign,
-                    // and over our session's path (listed from the caller, so reversed if we
-                    // called). A call over another path leaves the session alone.
-                    let calls = if s.route.caller { s.calls().reversed() } else { s.calls() };
-                    let rejoin = parse_calls(rx).is_some_and(|(src, dst, digis)| {
-                        calls.are(&src, &dst, &digis) && Route { digis, caller: false }.accepts(&h)
-                    });
-                    if rejoin {
-                        self.close();
-                        self.on_connect_req(now, rx, req);
-                    }
-                    return;
-                }
                 if h.session != s.id || !s.route.accepts(&h) {
                     return;
                 }

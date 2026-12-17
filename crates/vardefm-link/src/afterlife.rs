@@ -282,8 +282,7 @@ impl Afterlife {
         // A new session starting on the aborted id, over any route: a ConnectReq or
         // ConnectAck that is not our old session's (another caller, called station or
         // path; or calls we could not decode). Our Discs would end it, so the answers end
-        // here. The old caller's retries of its call are ours, and change nothing. Our
-        // old peer calling us again uses a new id: that is the redial rule, not this one.
+        // here. The old caller's retries of its call are ours, and change nothing.
         let connect = matches!(h.kind, Kind::ConnectReq | Kind::ConnectAck);
         let new_session = self
             .aborted
