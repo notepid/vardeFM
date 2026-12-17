@@ -774,7 +774,7 @@ fn abort_and_send_disc(link: &mut Link, t0: f64) -> f64 {
 }
 
 /// A burst of `kind` from the peer of a direct session `session`.
-fn from_peer(kind: Kind, session: u8) -> RxBurst {
+pub(crate) fn from_peer(kind: Kind, session: u8) -> RxBurst {
     rx(Header { kind, ..probe(session, false, 0).header }, Vec::new())
 }
 

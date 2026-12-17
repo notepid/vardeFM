@@ -93,12 +93,22 @@ pub(crate) struct AnswerWindow {
     extends_left: u32,
 }
 
-/// An answer of `kind` to the aborted session, due in its slot at `at`. It goes busy
-/// channel or not.
+/// An answer to a closed session, due in its slot: from `at` to one turnaround after
+/// it. It goes busy channel or not. Its header is fixed when it is made, so a session
+/// closed or aborted meanwhile does not change whom it goes to. `wait`: the wait for the
+/// DiscAck, if it is a Disc.
 #[derive(Clone, Copy, Debug)]
-struct AbortAnswer {
+struct Due {
     at: f64,
-    kind: Kind,
+    header: Header,
+    wait: f64,
+}
+
+impl Due {
+    /// An answer of `kind` to the aborted session `a`.
+    fn to_aborted(a: &Aborted, at: f64, kind: Kind) -> Due {
+        Due { at, header: Header { kind, ..a.closed.disc }, wait: a.timing.disc_wait_s }
+    }
 }
 
 /// The ABORT's Disc, due at `at`: `None` while the burst we had on the air at the ABORT
@@ -144,12 +154,12 @@ pub(crate) struct Afterlife {
     /// The last session the host aborted. Kept apart from `closed`, so another session
     /// ending does not end the answers; a later aborted session replaces it.
     pub(crate) aborted: Option<Aborted>,
-    answer: Option<AbortAnswer>,
-    /// A DiscAck to `closed`'s repeated Disc, due in its slot at this time. Kept apart
-    /// from `answer`, so neither session's answer, nor the end of the aborted session's
-    /// answers, drops the other's.
-    closed_answer: Option<f64>,
-    /// Kept apart from `answer`, so an answer to another closed session does not lose it.
+    /// An answer to `aborted`.
+    abort_answer: Option<Due>,
+    /// A DiscAck to `closed`'s repeated Disc. Kept apart from `abort_answer`, so neither
+    /// session's answer, nor the end of the aborted session's answers, drops the other's.
+    closed_answer: Option<Due>,
+    /// Kept apart from `abort_answer`, which it waits for.
     abort_disc: Option<AbortDisc>,
     on_air: Option<OnAir>,
     /// Until then the aborted session's DiscAck may come, and we start no burst of our
@@ -168,7 +178,7 @@ impl Afterlife {
             parting: None,
             closed: None,
             aborted: None,
-            answer: None,
+            abort_answer: None,
             closed_answer: None,
             abort_disc: None,
             on_air: None,
@@ -179,7 +189,10 @@ impl Afterlife {
 
     /// True while a burst of a closed session is still to go or on the air.
     pub(crate) fn pending(&self) -> bool {
-        self.answer.is_some() || self.closed_answer.is_some() || self.abort_disc.is_some() || self.on_air.is_some()
+        self.abort_answer.is_some()
+            || self.closed_answer.is_some()
+            || self.abort_disc.is_some()
+            || self.on_air.is_some()
     }
 
     /// True while a closed session holds back a burst we would start ourselves: a burst
@@ -191,15 +204,7 @@ impl Afterlife {
 
     /// The live session `s` has closed (not by ABORT).
     pub(crate) fn on_close(&mut self, s: &Session) {
-        self.replace_closed(Closed::of(s));
-    }
-
-    fn replace_closed(&mut self, c: Closed) {
-        self.closed = Some(c);
-        // An answer due for the session closed before this one would go out with this
-        // one's header, so it is dropped. Such an answer is made only while idle, so
-        // this needs a session taken and closed within one turnaround.
-        self.closed_answer = None;
+        self.closed = Some(Closed::of(s));
     }
 
     /// Sets up the one Disc and the answers for the aborted session `s`, which the peer
@@ -218,10 +223,12 @@ impl Afterlife {
         // and the session is not answered after it.
         let peer_closed =
             matches!(s.phase, Phase::Respond { kind: Kind::DiscAck, .. } | Phase::Sending { kind: Kind::DiscAck, .. });
-        let answer = |at: f64, kind| Some(AbortAnswer { at, kind });
+        let window = (!peer_closed).then_some(AnswerWindow { until: now + t.horizon_s, extends_left: t.extends });
+        let aborted = Aborted { closed: Closed::of(s), window, timing: t };
+        let answer = |at: f64, kind| Some(Due::to_aborted(&aborted, at, kind));
         let own = |at: Option<f64>| Some(AbortDisc { at, held: None });
         self.wait_until = f64::NEG_INFINITY;
-        (self.answer, self.abort_disc) = match s.phase {
+        (self.abort_answer, self.abort_disc) = match s.phase {
             Phase::Respond { at, kind: Kind::DiscAck, .. } => (answer(at, Kind::DiscAck), None),
             Phase::Respond { at, initiated: false, .. } => (answer(at, Kind::Disc), None),
             // A direct session's Data retry may be waiting out its retry slots,
@@ -243,8 +250,7 @@ impl Afterlife {
             Phase::Wait { deadline, .. } => (None, own(Some(deadline))),
             Phase::Idle => (None, if disc { own(Some(now)) } else { None }),
         };
-        let window = (!peer_closed).then_some(AnswerWindow { until: now + t.horizon_s, extends_left: t.extends });
-        self.aborted = Some(Aborted { closed: Closed::of(s), window, timing: t });
+        self.aborted = Some(aborted);
     }
 
     /// Refuses the caller's retries of an aborted session's call, if it was a call to us.
@@ -304,7 +310,7 @@ impl Afterlife {
                 // The peer is closing: answer its Disc. Our own Disc is no longer needed.
                 Kind::Disc if answered || live.is_none() => {
                     a.window = None;
-                    self.answer = Some(AbortAnswer { at, kind: Kind::DiscAck });
+                    self.abort_answer = Some(Due::to_aborted(a, at, Kind::DiscAck));
                     self.abort_disc = None;
                     return true;
                 }
@@ -315,15 +321,16 @@ impl Afterlife {
                         w.extends_left -= 1;
                         w.until = w.until.max(now + retries);
                     }
-                    self.answer = Some(AbortAnswer { at, kind: Kind::Disc });
+                    self.abort_answer = Some(Due::to_aborted(a, at, Kind::Disc));
                     self.abort_disc = None;
                     return true;
                 }
                 _ => {}
             }
         }
-        if h.kind == Kind::Disc && live.is_none() && self.closed.as_ref().is_some_and(|c| c.owns(rx)) {
-            self.closed_answer = Some(at);
+        if let Some(c) = self.closed.as_ref().filter(|c| h.kind == Kind::Disc && live.is_none() && c.owns(rx)) {
+            // A DiscAck: no wait follows it.
+            self.closed_answer = Some(Due { at, header: Header { kind: Kind::DiscAck, ..c.disc }, wait: 0.0 });
             return true;
         }
         false
@@ -335,7 +342,7 @@ impl Afterlife {
         if let Some(a) = self.aborted.as_mut() {
             a.window = None;
         }
-        self.answer = None;
+        self.abort_answer = None;
         self.abort_disc = None;
         self.wait_until = f64::NEG_INFINITY;
     }
@@ -367,23 +374,21 @@ impl Afterlife {
     }
 
     fn closed_burst(&mut self, now: f64, busy: bool, live_quiet: bool) -> Option<Burst> {
-        // The answers, the earliest first. One that has missed its slot is dropped, and
-        // the next is tried.
-        while let Some(at) = self.next_answer_at() {
-            if now < at {
+        let turnaround = self.turnaround_s;
+        for due in [&mut self.abort_answer, &mut self.closed_answer] {
+            if due.is_some_and(|d| now - d.at > turnaround) {
+                *due = None;
+            }
+        }
+        // The earlier answer first.
+        let closed_first = self.closed_answer.is_some_and(|c| self.abort_answer.is_none_or(|a| c.at < a.at));
+        let first = if closed_first { &mut self.closed_answer } else { &mut self.abort_answer };
+        if let Some(d) = *first {
+            if now < d.at {
                 return None;
             }
-            let sent = if let Some(a) = self.answer.filter(|a| a.at == at) {
-                self.answer = None;
-                self.aborted.as_ref().map(|x| (Header { kind: a.kind, ..x.closed.disc }, x.timing.disc_wait_s))
-            } else {
-                self.closed_answer = None;
-                // A DiscAck: no wait follows it.
-                self.closed.as_ref().map(|c| (Header { kind: Kind::DiscAck, ..c.disc }, 0.0))
-            };
-            if let Some((header, wait)) = sent.filter(|_| self.in_slot(at, now)) {
-                return Some(self.send(header, wait));
-            }
+            *first = None;
+            return Some(self.send(d.header, d.wait));
         }
         let d = self.abort_disc?;
         let a = self.aborted.as_ref()?;
@@ -407,17 +412,6 @@ impl Afterlife {
         }
         self.abort_disc = None;
         Some(self.send(header, wait))
-    }
-
-    /// When the earliest answer to a closed session is due.
-    fn next_answer_at(&self) -> Option<f64> {
-        [self.answer.map(|a| a.at), self.closed_answer].into_iter().flatten().reduce(f64::min)
-    }
-
-    /// True if `now` is within the slot of an answer due at `at`: from then to one
-    /// turnaround after it. Past that the peer no longer listens for it.
-    fn in_slot(&self, at: f64, now: f64) -> bool {
-        now >= at && now - at <= self.turnaround_s
     }
 
     /// Puts a closed session's burst on the air. `disc_wait`: the wait for the DiscAck,
@@ -452,7 +446,7 @@ impl Afterlife {
     /// True if a closed session's answer is due now, and goes at the next `poll`.
     #[cfg(test)]
     pub(crate) fn answer_due(&self, now: f64) -> bool {
-        [self.answer.map(|a| a.at), self.closed_answer].into_iter().flatten().any(|at| self.in_slot(at, now))
+        [self.abort_answer, self.closed_answer].iter().flatten().any(|d| now >= d.at && now - d.at <= self.turnaround_s)
     }
 
     /// True if the burst on the air is a closed session's.
@@ -465,6 +459,7 @@ impl Afterlife {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tests::from_peer;
     use crate::Route;
 
     const TURNAROUND: f64 = 0.3;
@@ -476,11 +471,6 @@ mod tests {
             calls: Calls { caller: "LA1AAA".into(), called: "LA2BBB".into(), path: Vec::new() },
             disc: Header { kind: Kind::Disc, session: id, ..Header::default() },
         }
-    }
-
-    fn from_peer(kind: Kind, session: u8) -> RxBurst {
-        let header = Header { kind, session, ..Header::default() };
-        RxBurst { header, payload: Vec::new(), snr_db: 30.0, end_sample: 0, level: Default::default() }
     }
 
     /// Idle, with `aborted` answered until 100 s and `closed` the last session closed
@@ -497,28 +487,28 @@ mod tests {
         };
         let window = Some(AnswerWindow { until: 100.0, extends_left: 3 });
         af.aborted = Some(Aborted { closed: closed(aborted), window, timing });
-        af.replace_closed(closed(closed_id));
+        af.closed = Some(closed(closed_id));
         af
     }
 
-    fn sent(b: Option<Burst>) -> Option<(Kind, u8)> {
-        b.map(|b| (b.header.kind, b.header.session))
+    /// What `af`, idle on a clear channel, sends at `now`.
+    fn sent(af: &mut Afterlife, now: f64) -> Option<(Kind, u8)> {
+        af.poll(now, false, false, true).map(|b| (b.header.kind, b.header.session))
     }
 
     #[test]
     fn the_parting_disc_waits_for_an_answer_due_and_for_the_disc_ack() {
         let mut af = afterlife(5, 7);
-        af.set_parting(
-            50.0,
-            Some(Burst { header: Header { kind: Kind::Disc, session: 9, ..Header::default() }, payload: Vec::new() }),
-        );
+        let parting =
+            Burst { header: Header { kind: Kind::Disc, session: 9, ..Header::default() }, payload: Vec::new() };
+        af.set_parting(50.0, Some(parting));
         assert!(af.on_rx(0.0, &from_peer(Kind::Data, 5), None));
-        assert_eq!(sent(af.poll(0.1, false, false, true)), None, "the parting Disc took the answer's slot");
-        assert_eq!(sent(af.poll(TURNAROUND, false, false, true)), Some((Kind::Disc, 5)));
+        assert_eq!(sent(&mut af, 0.1), None, "the parting Disc took the answer's slot");
+        assert_eq!(sent(&mut af, TURNAROUND), Some((Kind::Disc, 5)));
         let end = TURNAROUND + 0.4;
         assert!(af.tx_done(end));
-        assert_eq!(sent(af.poll(end + 1.0, false, false, true)), None, "the parting Disc keyed into the DiscAck");
-        assert_eq!(sent(af.poll(end + 1.3, false, false, true)), Some((Kind::Disc, 9)));
+        assert_eq!(sent(&mut af, end + 1.0), None, "the parting Disc keyed into the DiscAck");
+        assert_eq!(sent(&mut af, end + 1.3), Some((Kind::Disc, 9)));
     }
 
     #[test]
@@ -526,29 +516,24 @@ mod tests {
         let mut af = afterlife(5, 7);
         assert!(af.on_rx(0.0, &from_peer(Kind::Disc, 7), None));
         assert!(af.on_rx(0.1, &from_peer(Kind::Data, 5), None));
-        assert_eq!(sent(af.poll(TURNAROUND, false, false, true)), Some((Kind::DiscAck, 7)));
+        assert_eq!(sent(&mut af, TURNAROUND), Some((Kind::DiscAck, 7)));
         assert!(af.tx_done(TURNAROUND + 0.2));
-        assert_eq!(sent(af.poll(TURNAROUND + 0.2, false, false, true)), Some((Kind::Disc, 5)));
-
-        // The end of the aborted session's answers keeps the closed session's.
-        let mut af = afterlife(5, 7);
-        assert!(af.on_rx(0.0, &from_peer(Kind::Disc, 7), None));
-        assert!(af.on_rx(0.1, &from_peer(Kind::DiscAck, 5), None));
-        assert_eq!(sent(af.poll(TURNAROUND, false, false, true)), Some((Kind::DiscAck, 7)));
+        assert_eq!(sent(&mut af, TURNAROUND + 0.2), Some((Kind::Disc, 5)));
     }
 
     #[test]
-    fn a_later_close_drops_only_the_answer_to_the_session_closed_before() {
+    fn the_end_of_the_aborted_sessions_answers_keeps_the_closed_sessions() {
         let mut af = afterlife(5, 7);
         assert!(af.on_rx(0.0, &from_peer(Kind::Disc, 7), None));
-        assert!(af.on_rx(0.0, &from_peer(Kind::Data, 5), None));
-        af.replace_closed(closed(8));
-        assert_eq!(sent(af.poll(TURNAROUND, false, false, true)), Some((Kind::Disc, 5)));
-        assert!(af.tx_done(TURNAROUND + 0.4));
-        assert_eq!(
-            sent(af.poll(TURNAROUND + 0.4, false, false, true)),
-            None,
-            "the dropped answer went with session 8's header"
-        );
+        assert!(af.on_rx(0.1, &from_peer(Kind::DiscAck, 5), None));
+        assert_eq!(sent(&mut af, TURNAROUND), Some((Kind::DiscAck, 7)));
+    }
+
+    #[test]
+    fn an_answer_goes_to_its_own_session_after_a_later_close() {
+        let mut af = afterlife(5, 7);
+        assert!(af.on_rx(0.0, &from_peer(Kind::Disc, 7), None));
+        af.closed = Some(closed(8));
+        assert_eq!(sent(&mut af, TURNAROUND), Some((Kind::DiscAck, 7)));
     }
 }

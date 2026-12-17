@@ -281,26 +281,32 @@ fn a_connect_after_abort_survives_a_peer_that_cannot_hear_us() {
     }
 }
 
+/// A ABORTs its session with B, who is gone, and then takes C's call. Returns once the
+/// channel is quiet, with the aborted session's id.
+fn connected_to_c_after_abort(seed: u32) -> (Net, u8) {
+    let mut net = quiet_session(seed, &[]);
+    let b = net.b();
+    let id = session_id(&net);
+    net.nodes[b].dead = true;
+    let c = add_caller(&mut net, seed, A);
+    net.nodes[A].node.link.set_listen(true);
+    let t0 = net.now;
+    net.nodes[A].node.link.abort(t0);
+    net.nodes[c].node.link.connect(t0 + 5.0, "LA9CCC-1", "LA1AAA", &[]).unwrap();
+    let ok = run_for(&mut net, 60.0, |n| n.nodes[A].node.link.is_connected() && n.nodes[c].node.link.is_connected());
+    assert!(ok, "seed {seed}: C did not connect");
+    let quiet = net.now + 5.0;
+    net.run_until(30.0, |n| n.now >= quiet && n.nodes.iter().all(|x| x.tx.is_none()));
+    (net, id)
+}
+
 /// A takes C's call after ABORT and has data for C. When a burst of the aborted session
 /// arrives, A's own data waits for A's Disc to it and for that Disc's answer wait, so as
 /// not to key up into B's DiscAck. B is gone, so only the wait ends it.
 #[test]
 fn our_new_sessions_data_waits_for_the_aborted_sessions_disc_ack() {
     for seed in 440..445u32 {
-        let mut net = quiet_session(seed, &[]);
-        let b = net.b();
-        let id = session_id(&net);
-        net.nodes[b].dead = true;
-        let c = add_caller(&mut net, seed, A);
-        net.nodes[A].node.link.set_listen(true);
-        let t0 = net.now;
-        net.nodes[A].node.link.abort(t0);
-        net.nodes[c].node.link.connect(t0 + 5.0, "LA9CCC-1", "LA1AAA", &[]).unwrap();
-        let ok =
-            run_for(&mut net, 60.0, |n| n.nodes[A].node.link.is_connected() && n.nodes[c].node.link.is_connected());
-        assert!(ok, "seed {seed}: C did not connect");
-        let quiet = net.now + 5.0;
-        net.run_until(30.0, |n| n.now >= quiet && n.nodes.iter().all(|x| x.tx.is_none()));
+        let (mut net, id) = connected_to_c_after_abort(seed);
         let t = net.now;
         net.nodes[A].node.link.send_data(&data(200, seed));
         net.nodes[A].node.on_burst(t, &probe(id, false, 0));
@@ -323,19 +329,7 @@ fn our_new_sessions_data_waits_for_the_aborted_sessions_disc_ack() {
 #[test]
 fn our_new_sessions_data_gives_way_to_a_busy_channel_while_it_waits_for_the_aborted_session() {
     let seed = 446;
-    let mut net = quiet_session(seed, &[]);
-    let b = net.b();
-    let id = session_id(&net);
-    net.nodes[b].dead = true;
-    let c = add_caller(&mut net, seed, A);
-    net.nodes[A].node.link.set_listen(true);
-    let t0 = net.now;
-    net.nodes[A].node.link.abort(t0);
-    net.nodes[c].node.link.connect(t0 + 5.0, "LA9CCC-1", "LA1AAA", &[]).unwrap();
-    let ok = run_for(&mut net, 60.0, |n| n.nodes[A].node.link.is_connected() && n.nodes[c].node.link.is_connected());
-    assert!(ok, "C did not connect");
-    let quiet = net.now + 5.0;
-    net.run_until(30.0, |n| n.now >= quiet && n.nodes.iter().all(|x| x.tx.is_none()));
+    let (mut net, id) = connected_to_c_after_abort(seed);
     let t = net.now;
     let link = &mut net.nodes[A].node.link;
     link.send_data(&data(200, seed));
