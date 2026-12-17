@@ -7,8 +7,8 @@ mod radio_cmds;
 
 use vardefm_audio::Channel;
 use vardefm_cli::{count_errors, decode_all, make_frame, read_wav, test_bits, write_wav};
-use vardefm_dsp::{Modulation, Ofdm, OfdmParams};
-use vardefm_sim::{transmit, FmChannelConfig};
+use vardefm_dsp::{Detector, Modulation, Ofdm, OfdmParams};
+use vardefm_sim::{transmit, Fading, FmChannelConfig};
 use vardefm_tnc::simpair::{SimPair, SimPairConfig};
 
 #[derive(Parser)]
@@ -29,7 +29,9 @@ struct ModemArgs {
     /// Data symbols per frame
     #[arg(long, default_value_t = 40, value_parser = at_least_one)]
     symbols: usize,
-    /// TX spectral tilt in dB/octave (negative tilts down the high carriers)
+    /// TX spectral tilt in dB/octave (negative tilts down the high carriers). When
+    /// receiving with the matched filter it also shapes what the receiver looks for:
+    /// audio sent with another tilt loses weak frames
     #[arg(long)]
     tilt: Option<f32>,
     /// TX RMS level, 0..1
@@ -40,7 +42,27 @@ struct ModemArgs {
     txdelay: f32,
 }
 
+#[derive(clap::Args, Clone)]
+struct DetectorArg {
+    /// How the receiver finds bursts (sc = Schmidl-Cox, mf = matched filter)
+    #[arg(long, default_value_t = Detector::default(), value_parser = detector_parser())]
+    detector: Detector,
+}
+
+/// Accepts exactly the names in `Detector::ALL`, which `--help` lists.
+fn detector_parser() -> impl clap::builder::TypedValueParser<Value = Detector> {
+    use clap::builder::TypedValueParser;
+    clap::builder::PossibleValuesParser::new(Detector::ALL.map(Detector::name))
+        .map(|s| s.parse::<Detector>().expect("every possible value names a detector"))
+}
+
 impl ModemArgs {
+    /// Like [`ModemArgs::build`], with the receiver finding frames with `det`.
+    fn build_rx(&self, det: &DetectorArg) -> (Ofdm, Modulation) {
+        let (ofdm, m) = self.build();
+        (ofdm.with_detector(det.detector), m)
+    }
+
     fn build(&self) -> (Ofdm, Modulation) {
         let mut p = OfdmParams::by_name(&self.mode).unwrap_or_else(|| die("unknown mode"));
         if let Some(t) = self.tilt {
@@ -60,6 +82,8 @@ enum Cmd {
     Sim {
         #[command(flatten)]
         modem: ModemArgs,
+        #[command(flatten)]
+        det: DetectorArg,
         /// Carrier-to-noise ratio in dB (omit for no noise)
         #[arg(long)]
         cnr: Option<f32>,
@@ -71,11 +95,16 @@ enum Cmd {
         /// Simulated radio key-up time, seconds
         #[arg(long, default_value_t = 0.05)]
         keyup: f32,
+        /// Flat fading: rayleigh:<doppler Hz> or rician:<doppler Hz>:<K dB> (CNR is then the mean)
+        #[arg(long)]
+        fading: Option<Fading>,
     },
     /// BER table over CNR for every modulation
     Sweep {
         #[command(flatten)]
         modem: ModemArgs,
+        #[command(flatten)]
+        det: DetectorArg,
         #[arg(long, default_value_t = 5)]
         frames: usize,
         #[arg(long, default_value_t = 0.0)]
@@ -83,6 +112,9 @@ enum Cmd {
         /// Simulated radio key-up time, seconds
         #[arg(long, default_value_t = 0.05)]
         keyup: f32,
+        /// Flat fading: rayleigh:<doppler Hz> or rician:<doppler Hz>:<K dB> (CNR is then the mean)
+        #[arg(long)]
+        fading: Option<Fading>,
     },
     /// Write test frames to a WAV file (play it into a radio)
     TxWav {
@@ -97,6 +129,8 @@ enum Cmd {
     RxWav {
         #[command(flatten)]
         modem: ModemArgs,
+        #[command(flatten)]
+        det: DetectorArg,
         #[arg(long = "in")]
         input: String,
     },
@@ -105,7 +139,7 @@ enum Cmd {
         /// narrow (mic/speaker) or wide (9600 data port)
         #[arg(long, default_value = "narrow")]
         mode: String,
-        /// Input sound card (any unique part of its name; default: system default)
+        /// Input sound card (any unique part of its name, or its id from `vardefm devices`; default: system default)
         #[arg(long)]
         audio_in: Option<String>,
         /// Output sound card (default: system default)
@@ -147,6 +181,8 @@ enum Cmd {
         /// Print the receive level every 2 s while idle, to set the radio's volume
         #[arg(long)]
         levels: bool,
+        #[command(flatten)]
+        det: DetectorArg,
         /// Act as a digipeater for this call sign (repeat --digi or separate with commas); works with no host connected
         #[arg(long, value_delimiter = ',')]
         digi: Vec<String>,
@@ -156,6 +192,8 @@ enum Cmd {
         hop_margin: f64,
     },
     /// Measure whether this computer decodes fast enough for each mode and speed level
+    ///
+    /// Bursts are timed with --detector; the idle load is shown for every detector.
     Bench {
         /// narrow, wide or both
         #[arg(long, default_value = "both")]
@@ -163,6 +201,8 @@ enum Cmd {
         /// Decoder threads (default: one per CPU core)
         #[arg(long)]
         threads: Option<usize>,
+        #[command(flatten)]
+        det: DetectorArg,
     },
     /// List sound cards, CM108/CM119-type PTT devices and serial ports
     Devices,
@@ -184,9 +224,14 @@ enum Cmd {
         ptt: String,
         #[arg(long, default_value_t = 1000.0)]
         freq: f32,
-        /// Amplitude, 0..1 (1.0 = full scale = the modem's peak level)
+        /// Tone level relative to the modem's peak, 0..1. Leave at 1; lower only for a quieter
+        /// tone on purpose (0.5 = 6 dB below the modem's peaks)
         #[arg(long, default_value_t = 1.0)]
         level: f32,
+        /// Give the same value as `modem --tx-gain`: the tone then peaks where the modem's audio
+        /// peaks. The tone goes out at level x tx-gain
+        #[arg(long, default_value_t = 1.0)]
+        tx_gain: f32,
         #[arg(long, default_value_t = 10.0)]
         seconds: f32,
     },
@@ -198,6 +243,8 @@ enum Cmd {
         in_channel: Channel,
         #[arg(long, default_value = "narrow")]
         mode: String,
+        #[command(flatten)]
+        det: DetectorArg,
     },
     /// Decode VardeFM bursts from a 48 kHz WAV recording
     Decode {
@@ -205,6 +252,8 @@ enum Cmd {
         mode: String,
         #[arg(long = "in")]
         input: String,
+        #[command(flatten)]
+        det: DetectorArg,
     },
     /// Two VardeFM modems (A and B) joined by a simulated FM link, each with its
     /// own VARA-compatible TCP ports. Runs until stopped with Ctrl-C.
@@ -227,6 +276,9 @@ enum Cmd {
         /// Random seed for the channel noise
         #[arg(long, default_value_t = 1)]
         seed: u64,
+        /// Flat fading: rayleigh:<doppler Hz> or rician:<doppler Hz>:<K dB> (CNR is then the mean; each transmission fades independently)
+        #[arg(long)]
+        fading: Option<Fading>,
         /// Simulated seconds per real second (0 = as fast as possible)
         #[arg(long, default_value_t = 1.0)]
         speed: f64,
@@ -243,6 +295,8 @@ enum Cmd {
         /// NNNN_<from>_tx.wav / NNNN_<from>_rx_<to>.wav, the digipeaters being D1 and D2
         #[arg(long)]
         record: Option<String>,
+        #[command(flatten)]
+        det: DetectorArg,
         /// Put a digipeater with this call sign between A and B (repeat for up to 2, in order from A);
         /// each station then hears only its neighbours
         #[arg(long, value_delimiter = ',')]
@@ -300,19 +354,21 @@ fn raw_rate(ofdm: &Ofdm, m: Modulation, nsym: usize) -> f32 {
 fn main() {
     let cli = Cli::parse();
     match cli.cmd {
-        Cmd::Sim { modem, cnr, frames, ppm, keyup } => {
-            let (ofdm, m) = modem.build();
+        Cmd::Sim { modem, det, cnr, frames, ppm, keyup, fading } => {
+            let (ofdm, m) = modem.build_rx(&det);
             let mut cfg = FmChannelConfig::by_name(&modem.mode).unwrap();
             cfg.cnr_db = cnr;
+            cfg.fading = fading;
             cfg.clock_offset_ppm = ppm;
             cfg.keyup_delay_s = keyup;
             let st = run_sim(&ofdm, m, modem.symbols, modem.txdelay, &cfg, frames);
             println!(
-                "mode={} mod={} cnr={} ppm={}  raw={:.0} bit/s",
+                "mode={} mod={} cnr={} ppm={} fading={}  raw={:.0} bit/s",
                 modem.mode,
                 m.name(),
                 cnr.map_or("none".into(), |c| format!("{c} dB")),
                 ppm,
+                fading.map_or("none".into(), |f| f.to_string()),
                 raw_rate(&ofdm, m, modem.symbols)
             );
             println!(
@@ -323,10 +379,17 @@ fn main() {
                 st.snr_sum / st.snr_n.max(1) as f32
             );
         }
-        Cmd::Sweep { modem, frames, ppm, keyup } => {
-            let (ofdm, _) = modem.build();
+        Cmd::Sweep { modem, det, frames, ppm, keyup, fading } => {
+            let (ofdm, _) = modem.build_rx(&det);
             let cnrs = [6.0, 8.0, 10.0, 12.0, 15.0, 20.0, 25.0, 30.0, 40.0];
-            println!("mode={} symbols/frame={} ppm={} frames/point={}", modem.mode, modem.symbols, ppm, frames);
+            println!(
+                "mode={} symbols/frame={} ppm={} fading={} frames/point={}",
+                modem.mode,
+                modem.symbols,
+                ppm,
+                fading.map_or("none".into(), |f| f.to_string()),
+                frames
+            );
             print!("{:>8} {:>8}", "mod", "raw b/s");
             for c in cnrs {
                 print!(" {:>8}", format!("{c}dB"));
@@ -338,6 +401,7 @@ fn main() {
                 for (ci, &c) in cnrs.iter().enumerate() {
                     let mut cfg = FmChannelConfig::by_name(&modem.mode).unwrap();
                     cfg.cnr_db = Some(c);
+                    cfg.fading = fading;
                     cfg.clock_offset_ppm = ppm;
                     cfg.keyup_delay_s = keyup;
                     let st = run_sim(&ofdm, m, modem.symbols, modem.txdelay, &cfg, frames);
@@ -381,6 +445,7 @@ fn main() {
             max_level,
             quiet,
             levels,
+            det,
             digi,
             hop_margin,
         } => {
@@ -400,6 +465,7 @@ fn main() {
                 tx_gain,
                 record: record.map(Into::into),
                 max_level,
+                detector: det.detector,
                 verbose: !quiet,
                 show_levels: levels,
                 digi_calls,
@@ -410,24 +476,25 @@ fn main() {
                 die(&err.to_string());
             }
         }
-        Cmd::Bench { mode, threads } => {
+        Cmd::Bench { mode, threads, det } => {
             let modes: &[&str] = match mode.as_str() {
                 "both" => &["narrow", "wide"],
                 "narrow" => &["narrow"],
                 "wide" => &["wide"],
                 _ => die("--mode must be narrow, wide or both"),
             };
-            bench::bench(modes, threads).unwrap_or_else(|m| die(&m));
+            bench::bench(modes, threads, det.detector).unwrap_or_else(|m| die(&m));
         }
         Cmd::Devices => radio_cmds::devices().unwrap_or_else(|m| die(&m)),
         Cmd::PttTest { ptt, seconds } => radio_cmds::ptt_test(&ptt, seconds).unwrap_or_else(|m| die(&m)),
-        Cmd::Tone { audio_out, out_channel, ptt, freq, level, seconds } => {
-            radio_cmds::tone(audio_out.as_deref(), out_channel, &ptt, freq, level, seconds).unwrap_or_else(|m| die(&m))
+        Cmd::Tone { audio_out, out_channel, ptt, freq, level, tx_gain, seconds } => {
+            radio_cmds::tone(audio_out.as_deref(), out_channel, &ptt, freq, level, tx_gain, seconds)
+                .unwrap_or_else(|m| die(&m))
         }
-        Cmd::Monitor { audio_in, in_channel, mode } => {
-            radio_cmds::monitor(audio_in.as_deref(), in_channel, &mode).unwrap_or_else(|m| die(&m))
+        Cmd::Monitor { audio_in, in_channel, mode, det } => {
+            radio_cmds::monitor(audio_in.as_deref(), in_channel, &mode, det.detector).unwrap_or_else(|m| die(&m))
         }
-        Cmd::Decode { mode, input } => radio_cmds::decode(&input, &mode).unwrap_or_else(|m| die(&m)),
+        Cmd::Decode { mode, input, det } => radio_cmds::decode(&input, &mode, det.detector).unwrap_or_else(|m| die(&m)),
         Cmd::SimPair {
             mode,
             cnr,
@@ -435,6 +502,7 @@ fn main() {
             keyup,
             txdelay,
             seed,
+            fading,
             speed,
             host,
             a_port,
@@ -442,6 +510,7 @@ fn main() {
             record,
             digi,
             hop_margin,
+            det,
         } => {
             if keyup >= txdelay {
                 die("--txdelay must be longer than --keyup");
@@ -450,6 +519,7 @@ fn main() {
             let cfg = SimPairConfig {
                 mode,
                 cnr_db: cnr,
+                fading,
                 ppm,
                 keyup_s: keyup,
                 txdelay_s: txdelay,
@@ -459,18 +529,21 @@ fn main() {
                 a_port,
                 b_port,
                 record: record.map(Into::into),
+                detector: det.detector,
                 verbose: true,
                 digis,
                 hop_margin_s: checked_hop_margin(hop_margin),
             };
             let sp = SimPair::start(cfg.clone()).unwrap_or_else(|e| die(&e.to_string()));
             println!(
-                "sim-pair: {} mode, CNR {}, {} ppm, key-up {} s, speed {}x",
+                "sim-pair: {} mode, CNR {}, fading {}, {} ppm, key-up {} s, speed {}x, detector {}",
                 cfg.mode,
                 cnr.map_or("none".into(), |c| format!("{c} dB")),
+                fading.map_or("none".into(), |f| f.to_string()),
                 ppm,
                 keyup,
-                speed
+                speed,
+                cfg.detector
             );
             for (name, (c, d)) in ["A", "B"].iter().zip(sp.addrs) {
                 println!("  station {name}: command {c}, data {d}");
@@ -485,8 +558,8 @@ fn main() {
             println!("Ctrl-C to stop.");
             sp.wait();
         }
-        Cmd::RxWav { modem, input } => {
-            let (ofdm, m) = modem.build();
+        Cmd::RxWav { modem, det, input } => {
+            let (ofdm, m) = modem.build_rx(&det);
             let (fs, rx) = read_wav(&input).unwrap_or_else(|e| die(&e.to_string()));
             if fs != ofdm.p.fs as u32 {
                 die("WAV must be 48 kHz");
@@ -534,5 +607,55 @@ fn at_least_one(s: &str) -> Result<usize, String> {
         Ok(n) if n >= 1 => Ok(n),
         Ok(_) => Err("must be at least 1".into()),
         Err(e) => Err(e.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory;
+
+    #[test]
+    fn cli_definition_is_valid() {
+        Cli::command().debug_assert();
+    }
+
+    /// The detector `args` (after `vardefm`) choose, for every command that takes one.
+    fn detector_of(args: &[&str]) -> Result<Detector, clap::Error> {
+        let det = match Cli::try_parse_from(["vardefm"].iter().chain(args))?.cmd {
+            Cmd::Sim { det, .. }
+            | Cmd::Sweep { det, .. }
+            | Cmd::RxWav { det, .. }
+            | Cmd::Modem { det, .. }
+            | Cmd::Bench { det, .. }
+            | Cmd::Monitor { det, .. }
+            | Cmd::Decode { det, .. }
+            | Cmd::SimPair { det, .. } => det,
+            _ => panic!("{args:?} takes no --detector"),
+        };
+        Ok(det.detector)
+    }
+
+    #[test]
+    fn detector_flag_defaults_to_schmidl_cox_and_takes_every_name() {
+        let commands: [&[&str]; 8] = [
+            &["sim"],
+            &["sweep"],
+            &["rx-wav", "--in", "x.wav"],
+            &["modem"],
+            &["bench"],
+            &["monitor"],
+            &["decode", "--in", "x.wav"],
+            &["sim-pair"],
+        ];
+        for cmd in commands {
+            assert_eq!(detector_of(cmd).unwrap(), Detector::SchmidlCox, "{cmd:?}");
+            for d in Detector::ALL {
+                let args: Vec<&str> = cmd.iter().copied().chain(["--detector", d.name()]).collect();
+                assert_eq!(detector_of(&args).unwrap(), d, "{args:?}");
+            }
+            let args: Vec<&str> = cmd.iter().copied().chain(["--detector", "xx"]).collect();
+            assert_eq!(detector_of(&args).unwrap_err().kind(), clap::error::ErrorKind::InvalidValue, "{args:?}");
+        }
     }
 }

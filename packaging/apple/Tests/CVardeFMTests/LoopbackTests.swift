@@ -55,6 +55,7 @@ final class LoopbackTests: XCTestCase {
         vfm_config_default(&cfg)
         XCTAssertEqual(cfg.mode, UInt8(VFM_MODE_NARROW))
         XCTAssertLessThanOrEqual(cfg.max_level, 6)
+        XCTAssertEqual(cfg.detector, UInt8(VFM_DETECTOR_SCHMIDL_COX))
     }
 
     func testTwoModemSession() {

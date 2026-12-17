@@ -469,6 +469,23 @@ fn bad_config_is_refused() {
     assert!(engine_from(&edge).is_ok());
 }
 
+#[test]
+fn open_builds_the_configured_detector() {
+    let cfg = EngineConfig { detector: Detector::MatchedFilter, ..EngineConfig::default() };
+    let card = Shared::default();
+    let eng = RadioEngine::open(&cfg, Some(1), Box::new(FakePtt(card.clone())), FakeOut(card), 1).unwrap();
+    assert_eq!(eng.station.modem().ofdm.detector(), Detector::MatchedFilter);
+}
+
+#[test]
+fn modem_with_another_detector_is_refused() {
+    let cfg = EngineConfig { detector: Detector::MatchedFilter, ..EngineConfig::default() };
+    assert_eq!(
+        engine_from(&cfg).err().map(|e| e.to_string()).as_deref(),
+        Some("the modem finds bursts with sc, the config asks for mf")
+    );
+}
+
 /// While keyed, station A advances its clock with [`RadioEngine::advance`] only
 /// (no RX audio). It must still release PTT after the tail.
 #[test]

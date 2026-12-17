@@ -2,7 +2,7 @@ use super::*;
 use crate::receiver::HEADER_DECODES;
 use std::sync::Arc;
 use vardefm_dsp::prng::Prng;
-use vardefm_sim::{transmit, FmChannelConfig};
+use vardefm_sim::{transmit, Fading, FmChannelConfig};
 
 fn modem(mode: &str) -> Arc<Modem> {
     Arc::new(Modem::new(OfdmParams::by_name(mode).unwrap(), 0.1))
@@ -28,13 +28,15 @@ fn burst(level: u8, ncw: usize, seed: u32) -> Burst {
     }
 }
 
-/// Push audio in 10 ms chunks, like a sound card would deliver it.
-fn receive(rx: &mut Receiver, audio: &[f32]) -> Vec<RxBurst> {
+/// Push audio in 10 ms chunks, like a sound card would deliver it, then a second of
+/// silence so that a burst at the very end completes.
+pub(crate) fn receive(rx: &mut Receiver, audio: &[f32]) -> Vec<RxBurst> {
+    let fs = rx.fs();
     let mut out = Vec::new();
-    for chunk in audio.chunks(480) {
+    for chunk in audio.chunks((fs / 100.0) as usize) {
         out.extend(rx.push(chunk));
     }
-    out.extend(rx.push(&vec![0.0; 48_000]));
+    out.extend(rx.push(&vec![0.0; fs as usize]));
     out
 }
 
@@ -97,31 +99,87 @@ fn decodes_through_noisy_radio() {
 #[ignore]
 fn level_table() {
     for mode in ["narrow", "wide"] {
-        let m = modem(mode);
-        println!("{mode}: net rates {:?}", (0..7).map(|l| m.net_rate(l) as u32).collect::<Vec<_>>());
-        for level in 0..LEVELS.len() as u8 {
-            let mut line = format!("{mode} L{level} {:>10}:", LEVELS[level as usize].name);
-            for cnr in [6.0, 8.0, 10.0, 12.0, 14.0, 17.0, 20.0, 24.0, 28.0, 33.0, 40.0] {
-                let (mut ok, mut total, mut snr, mut nf) = (0, 0, 0.0, 0);
-                for t in 0..4 {
-                    let b = burst(level, m.max_ncw(level).min(4), 100 + t);
-                    let cfg = FmChannelConfig {
-                        cnr_db: Some(cnr),
-                        seed: t as u64 + 1,
-                        ..FmChannelConfig::by_name(mode).unwrap()
-                    };
-                    let got = receive(&mut Receiver::new(m.clone()), &transmit(&cfg, &m.modulate(&b)));
-                    total += b.payload.len();
-                    if let Some(g) = got.first() {
-                        ok += g.payload.iter().filter(|p| p.is_some()).count();
-                        snr += g.snr_db;
-                        nf += 1;
-                    }
-                }
-                line += &format!(" {cnr}:{:.0}%/{:.1}", 100.0 * ok as f32 / total as f32, snr / nf.max(1) as f32);
-            }
-            println!("{line}");
+        print_level_table(mode, None, &[6.0, 8.0, 10.0, 12.0, 14.0, 17.0, 20.0, 24.0, 28.0, 33.0, 40.0], 4);
+    }
+}
+
+/// The level table on Rayleigh fading channels (mobile or portable "picket fencing"),
+/// CNR being the mean CNR. Compare with `level_table`.
+/// `cargo test --release -p vardefm-modem fading_table -- --ignored --nocapture`
+/// `VARDEFM_FADING=rician:20:6` runs one fading spec instead of Rayleigh at 5, 20 and 80 Hz.
+#[test]
+#[ignore]
+fn fading_table() {
+    let specs: Vec<Fading> = match std::env::var("VARDEFM_FADING") {
+        Ok(s) => vec![s.parse().unwrap()],
+        Err(_) => [5.0, 20.0, 80.0].map(Fading::rayleigh).to_vec(),
+    };
+    let cnrs = [10.0, 14.0, 17.0, 20.0, 24.0, 28.0, 33.0, 40.0, 50.0, 60.0];
+    for f in specs {
+        for mode in ["narrow", "wide"] {
+            print_level_table(mode, Some(f), &cnrs, 8);
         }
+    }
+}
+
+/// One row per level: success rate / mean SNR per CNR, then the lowest CNR from which
+/// every burst decoded fully, and the highest reported SNR of any burst with a failed
+/// codeword (what `SNR_THRESHOLDS_DB` in vardefm-link must stay above).
+fn print_level_table(mode: &str, fading: Option<Fading>, cnrs: &[f32], trials: u32) {
+    let m = modem(mode);
+    let fname = fading.map_or("static".into(), |f| f.to_string());
+    println!("{mode} {fname}: net rates {:?}", (0..7).map(|l| m.net_rate(l) as u32).collect::<Vec<_>>());
+    let rows: Vec<String> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..LEVELS.len() as u8)
+            .map(|level| {
+                let m = m.clone();
+                scope.spawn(move || {
+                    let mut line = format!("{mode} L{level} {:>10}:", LEVELS[level as usize].name);
+                    let mut full_from = None;
+                    let mut worst_fail = f32::NEG_INFINITY;
+                    for &cnr in cnrs {
+                        let (mut ok, mut total, mut snr, mut nf) = (0, 0, 0.0, 0);
+                        for t in 0..trials {
+                            let b = burst(level, m.max_ncw(level).min(4), 100 + t);
+                            let cfg = FmChannelConfig {
+                                cnr_db: Some(cnr),
+                                fading,
+                                seed: t as u64 + 1,
+                                ..FmChannelConfig::by_name(mode).unwrap()
+                            };
+                            let got = receive(&mut Receiver::new(m.clone()), &transmit(&cfg, &m.modulate(&b)));
+                            total += b.payload.len();
+                            if let Some(g) = got.first() {
+                                let good = g.payload.iter().filter(|p| p.is_some()).count();
+                                ok += good;
+                                snr += g.snr_db;
+                                nf += 1;
+                                if good < g.payload.len() {
+                                    worst_fail = worst_fail.max(g.snr_db);
+                                }
+                            }
+                        }
+                        if ok < total {
+                            full_from = None;
+                        } else if full_from.is_none() {
+                            full_from = Some(cnr);
+                        }
+                        line +=
+                            &format!(" {cnr}:{:.0}%/{:.1}", 100.0 * ok as f32 / total as f32, snr / nf.max(1) as f32);
+                    }
+                    line += &format!(
+                        " | full from {} | worst failed SNR {}",
+                        full_from.map_or("-".into(), |c| format!("{c} dB")),
+                        if worst_fail.is_finite() { format!("{worst_fail:.1} dB") } else { "-".into() }
+                    );
+                    line
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    for line in rows {
+        println!("{line}");
     }
 }
 
@@ -317,6 +375,43 @@ fn burst_level_ignores_a_squelch_pop_after_the_burst() {
         assert!(level.peak_dbfs < -5.0, "pop counted: {level:?}");
         // The whole burst is measured (preamble A included): its peak is the burst's own.
         assert!((level.peak_dbfs - expected.peak_dbfs).abs() < 0.5, "{level:?} vs {expected:?}");
+    }
+}
+
+#[test]
+fn end_sample_is_where_the_burst_ends() {
+    for mode in ["narrow", "wide"] {
+        let m = modem(mode);
+        let mut ack = burst(0, 0, 7);
+        ack.header.kind = Kind::DiscAck;
+        for b in [burst(2, 1, 6), ack] {
+            let start = 9600;
+            let mut audio = vec![0.0; start];
+            audio.extend(m.modulate(&b));
+            let end = audio.len() as u64;
+            let got = receive(&mut Receiver::new(m.clone()), &audio);
+            assert_eq!(got.len(), 1, "{mode}");
+            // The timing estimate may put the symbols up to ncp/2 off.
+            let (at, slack) = (got[0].end_sample, (m.ofdm.p.ncp / 2) as u64);
+            assert!(at.abs_diff(end) <= slack, "{mode}: ends at {at}, sent until {end}");
+        }
+    }
+}
+
+#[test]
+fn a_burst_two_cyclic_prefixes_after_another_is_received() {
+    for mode in ["narrow", "wide"] {
+        for detector in Detector::ALL {
+            let m = modem_without_leader(mode, detector);
+            let (b1, b2) = (burst(2, 1, 11), burst(1, 1, 12));
+            let mut audio = vec![0.0; 10_000];
+            audio.extend(m.modulate(&b1));
+            audio.extend(vec![0.0; 2 * m.ofdm.p.ncp]);
+            audio.extend(m.modulate(&b2));
+            let got = receive(&mut Receiver::new(m.clone()), &audio);
+            let headers: Vec<Header> = got.iter().map(|g| g.header).collect();
+            assert_eq!(headers, [b1.header, b2.header], "{mode} {detector}");
+        }
     }
 }
 
@@ -680,10 +775,21 @@ fn modem_without_leader(mode: &str, detector: Detector) -> Arc<Modem> {
     Arc::new(Modem::new(OfdmParams::by_name(mode).unwrap(), 0.0).with_detector(detector))
 }
 
+/// Preamble A of `b` on its own, as a burst cut off after it would leave it, then
+/// `gap` samples of silence. Preamble A alone matches half the matched filter's
+/// template (about 0.7 normalized), so it opens a search window that ends about one
+/// symbol later, and its header fails.
+fn lone_preamble(m: &Modem, b: &Burst, gap: usize) -> Vec<f32> {
+    assert_eq!(m.leader_symbols(), 0, "the burst must start with preamble A");
+    let mut out = m.modulate(b)[..m.ofdm.p.symbol_len()].to_vec();
+    out.extend(vec![0.0; gap]);
+    out
+}
+
 /// Preambles A and B of `b` on their own, as a burst cut off before its header would
-/// leave them, then `gap` samples of silence. A detector finds a burst there, and its
-/// header fails. (Preamble A alone is not enough: Schmidl-Cox confirms on preamble
-/// B, and finds nothing there in narrow mode.)
+/// leave them, then `gap` samples of silence. Every detector finds a burst there, and
+/// its header fails. (Preamble A alone is not enough for every detector: Schmidl-Cox
+/// confirms on preamble B, and finds nothing there in narrow mode.)
 fn cut_off_burst(m: &Modem, b: &Burst, gap: usize) -> Vec<f32> {
     assert_eq!(m.leader_symbols(), 0, "the burst must start with preamble A");
     let mut out = m.modulate(b)[..2 * m.ofdm.p.symbol_len()].to_vec();
@@ -691,13 +797,39 @@ fn cut_off_burst(m: &Modem, b: &Burst, gap: usize) -> Vec<f32> {
     out
 }
 
+/// A burst whose template starts within a cyclic prefix after the end of the search
+/// window that a lone preamble A opened. The header tried at the window's peak fails,
+/// and the search must go on from where the window ended, not from that header.
+#[test]
+fn a_false_crossing_just_before_a_burst_does_not_hide_it() {
+    for mode in ["narrow", "wide"] {
+        for detector in Detector::ALL {
+            let m = modem_without_leader(mode, detector);
+            let p = &m.ofdm.p;
+            let b = burst(1, 1, 5);
+            let peak = m.ofdm.mf_peak(&lone_preamble(&m, &b, 2 * p.symbol_len()));
+            assert!(peak > vardefm_dsp::ofdm::MF_THRESHOLD, "{mode}: lone preamble A peaks at {peak}");
+            for gap in [1, p.ncp / 2, p.ncp - 1] {
+                let mut audio = vec![0.0; 20_000];
+                audio.extend(lone_preamble(&m, &b, gap));
+                audio.extend(m.modulate(&b));
+                let got = receive(&mut Receiver::new(m.clone()), &audio);
+                assert_eq!(got.len(), 1, "{mode} {detector} gap {gap}");
+                assert_eq!(got[0].header, b.header, "{mode} {detector} gap {gap}");
+                assert!(got[0].payload.iter().all(|p| p.is_some()), "{mode} {detector} gap {gap}");
+            }
+        }
+    }
+}
+
 /// What a receiver finds must not depend on how its audio is chunked. A burst cut off
 /// before its header sits right after the first burst, so the search after that
 /// burst finds a header that fails just before the second burst, and searches on
 /// from there.
 ///
-/// The bursts must match exactly; where they end may move by a few samples, as a
-/// detector may round differently depending on where each search starts.
+/// The bursts must match exactly; where they end may move by a few samples, since
+/// the matched filter's FFT blocks start where each search starts, and two near-equal
+/// correlation peaks can swap with the rounding.
 #[test]
 fn chunking_does_not_change_what_is_received() {
     for mode in ["narrow", "wide"] {

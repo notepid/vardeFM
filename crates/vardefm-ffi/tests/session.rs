@@ -8,7 +8,8 @@ use std::rc::Rc;
 use std::sync::Mutex;
 use vardefm::{
     vfm_advance, vfm_command, vfm_config_default, vfm_free, vfm_new, vfm_rx_audio, vfm_send, vfm_tx_played,
-    vfm_version, VfmCallbacks, VfmModem, VfmRxReport, VfmTxReport, VFM_KIND_CONNECT_REQ, VFM_MODE_WIDE, VFM_RATE,
+    vfm_version, VfmCallbacks, VfmConfig, VfmModem, VfmRxReport, VfmTxReport, VFM_DETECTOR_MATCHED_FILTER,
+    VFM_DETECTOR_SCHMIDL_COX, VFM_KIND_CONNECT_REQ, VFM_MODE_WIDE, VFM_RATE,
 };
 
 const CHUNK: usize = 480;
@@ -59,6 +60,12 @@ struct Host {
 impl Host {
     /// A host and its modem.
     fn open(seed: u32, hook: fn(&Host, Event)) -> Rc<Host> {
+        Self::open_with(seed, hook, |_| {}).expect("vfm_new refused the config")
+    }
+
+    /// A host and its modem, with `edit` applied to the config; `None` if `vfm_new`
+    /// refuses it.
+    fn open_with(seed: u32, hook: fn(&Host, Event), edit: impl FnOnce(&mut VfmConfig)) -> Option<Rc<Host>> {
         let host = Rc::new(Host { side: Mutex::default(), modem: Cell::new(std::ptr::null_mut()), hook });
         let mut cfg = unsafe {
             let mut d = std::mem::zeroed();
@@ -72,6 +79,7 @@ impl Host {
             cfg.mode = VFM_MODE_WIDE;
             cfg.txdelay_s = 0.0;
         }
+        edit(&mut cfg);
         let cbs = VfmCallbacks {
             tx_audio: Some(on_tx_audio),
             tx_flush: Some(on_tx_flush),
@@ -83,9 +91,11 @@ impl Host {
             rx_report: Some(on_rx_report),
         };
         let m = unsafe { vfm_new(&cfg, &cbs, Rc::as_ptr(&host) as *mut c_void) };
-        assert!(!m.is_null());
+        if m.is_null() {
+            return None;
+        }
         host.modem.set(m);
-        host
+        Some(host)
     }
 
     fn side(&self) -> std::sync::MutexGuard<'_, Side> {
@@ -412,6 +422,18 @@ fn command_that_is_not_utf8_is_wrong() {
     unsafe { vfm_command(host.modem.get(), c"MYCALL LA1\xffAA".as_ptr()) };
     assert_eq!(host.side().lines, ["WRONG"]);
     host.free();
+}
+
+/// `vfm_new` takes either detector and refuses any other value.
+#[test]
+fn detector_is_checked() {
+    for (detector, ok) in [(VFM_DETECTOR_SCHMIDL_COX, true), (VFM_DETECTOR_MATCHED_FILTER, true), (2, false)] {
+        let host = Host::open_with(11, no_hook, |c| c.detector = detector);
+        assert_eq!(host.is_some(), ok, "detector {detector}");
+        if let Some(h) = host {
+            h.free();
+        }
+    }
 }
 
 #[test]

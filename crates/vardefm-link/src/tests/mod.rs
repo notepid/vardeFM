@@ -17,6 +17,7 @@ mod events;
 mod routed;
 mod timing;
 mod together;
+mod view;
 
 const DT: f64 = 0.01;
 

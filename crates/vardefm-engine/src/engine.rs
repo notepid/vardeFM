@@ -14,7 +14,7 @@ use crate::station::{HostOut, Station};
 use std::io;
 use std::sync::Arc;
 use vardefm_link::{valid_hop_margin, LinkConfig, TxInfo, MAX_HOP_MARGIN_S};
-use vardefm_modem::{AudioLevel, Header, Modem, OfdmParams, LEVELS};
+use vardefm_modem::{AudioLevel, Detector, Header, Modem, OfdmParams, LEVELS};
 
 /// Sample rate the engine expects for received and transmitted audio (Hz).
 pub const RATE: u32 = 48_000;
@@ -71,8 +71,10 @@ impl Report {
 
 #[derive(Clone, Debug)]
 pub struct EngineConfig {
+    /// `narrow` or `wide`. Only [`RadioEngine::open`] reads it, to build the modem.
     pub mode: String,
-    /// Leader before each burst (radio key-up time plus margin).
+    /// Leader before each burst (radio key-up time plus margin). Only
+    /// [`RadioEngine::open`] reads it, to build the modem.
     pub txdelay_s: f32,
     /// PTT held after the last sample leaves the sink.
     pub txtail_s: f32,
@@ -80,6 +82,8 @@ pub struct EngineConfig {
     pub tx_gain: f32,
     /// Highest speed level to send or request (limits the decoding load on slow computers).
     pub max_level: u8,
+    /// How the receiver finds bursts. Nothing on the air depends on it.
+    pub detector: Detector,
     /// Put a receive level line in `notices` every [`LEVEL_WINDOW_S`] seconds while idle.
     pub show_levels: bool,
     /// Act as a digipeater for these call signs (empty: off).
@@ -123,6 +127,7 @@ impl Default for EngineConfig {
             txtail_s: 0.05,
             tx_gain: 1.0,
             max_level: LEVELS.len() as u8 - 1,
+            detector: Detector::default(),
             show_levels: false,
             digi_calls: Vec::new(),
             hop_margin_s: LinkConfig::default().hop_margin_s,
@@ -200,7 +205,10 @@ impl<S: AudioSink> RadioEngine<S> {
     }
 
     /// An engine set up as `cfg` asks: the link's limits and hop margin, gain, logging
-    /// and the digipeater's call signs. Fails if `cfg` does not pass [`EngineConfig::check`].
+    /// and the digipeater's call signs. Fails if `cfg` does not pass [`EngineConfig::check`],
+    /// or if `modem` finds bursts with another detector than `cfg.detector`. `modem`'s
+    /// mode and leader are taken as they are: `cfg.mode` and `cfg.txdelay_s` are not
+    /// checked against them.
     pub fn from_config(
         cfg: &EngineConfig,
         modem: Arc<Modem>,
@@ -209,6 +217,12 @@ impl<S: AudioSink> RadioEngine<S> {
         seed: u32,
     ) -> io::Result<Self> {
         cfg.check()?;
+        if modem.ofdm.detector() != cfg.detector {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("the modem finds bursts with {}, the config asks for {}", modem.ofdm.detector(), cfg.detector),
+            ));
+        }
         let link = LinkConfig {
             max_level: cfg.max_level,
             start_level: cfg.max_level.min(1),
@@ -222,7 +236,7 @@ impl<S: AudioSink> RadioEngine<S> {
         Ok(engine)
     }
 
-    /// Build a modem for `cfg.mode` and `cfg.txdelay_s`, then [`Self::from_config`].
+    /// Build a modem for `cfg.mode`, `cfg.txdelay_s` and `cfg.detector`, then [`Self::from_config`].
     /// `decode_threads` is the number of threads that decode a burst (`None`: one
     /// per CPU core; 1: decode on the calling thread).
     pub fn open(
@@ -235,7 +249,7 @@ impl<S: AudioSink> RadioEngine<S> {
         // Before the modem: building its codes takes a while.
         cfg.check()?;
         let params = OfdmParams::by_name(&cfg.mode).ok_or_else(|| io::Error::other("mode must be narrow or wide"))?;
-        let mut modem = Modem::new(params, cfg.txdelay_s);
+        let mut modem = Modem::new(params, cfg.txdelay_s).with_detector(cfg.detector);
         if let Some(n) = decode_threads {
             modem.decode_threads = n;
         }

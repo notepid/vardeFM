@@ -28,7 +28,54 @@ changed.
   abort's deadline and then started. See section 3.3 of
   [docs/PROTOCOL.md](docs/PROTOCOL.md). On-air compatible. (#58, #84, #85)
 
+### Added
+- **`vardefm devices` shows each sound card's id, and `--audio-in` / `--audio-out`
+  accept it.** On Linux one card shows up many times under the same name (ALSA's
+  `hw`, `plughw`, `dmix`, `front` and more), so a name could not say which one to
+  open. The id is the audio system's own: the ALSA device name (e.g.
+  `plughw:CARD=Device,DEV=0`), the Windows endpoint id or the macOS device UID.
+- **Matched-filter burst detector**, chosen with `--detector mf` on the receiving
+  commands, `sim-pair` and `bench`, with `EngineConfig::detector` in the engine and
+  `VfmConfig.detector` (`VFM_DETECTOR_*`) in the C API. It cross-correlates the audio
+  with the known preambles. At the CNR where narrow-mode bursts start to decode, it
+  decodes as many bursts as decoding from the known start position does, where
+  Schmidl-Cox loses about one in seven (5 dB CNR, level 1, in `detector_eval`). In
+  wide mode the two are close. Like Schmidl-Cox it searches above the CTCSS tones.
+  Schmidl-Cox stays the default, and nothing on the air changes. (#36, #37, #38, #39,
+  #107, #40)
+- **`tone --tx-gain`.** Give `vardefm tone` the same `--tx-gain` as the modem, and
+  the tone peaks where the modem's audio peaks, so it checks the level the modem will
+  send. `tone --level` stays relative to that peak: leave it at 1. (#101)
+- **Fading in the FM channel simulator.** `FmChannelConfig::fading` applies Rayleigh or
+  Rician flat fading (sum-of-sinusoids, Clarke spectrum, seeded like the noise) to the
+  carrier before the IF filter. `vardefm sim`, `sweep` and `sim-pair` take
+  `--fading rayleigh:<Doppler Hz>` or `--fading rician:<Doppler Hz>:<K dB>`, and the
+  `fading_table` benchmark runs the level table at 5, 20 and 80 Hz Doppler. Simulator
+  only: nothing on the air changes. (#114)
+
+### Changed
+- `vardefm_audio::list_devices` returns `DeviceInfo` (name and id) instead of plain
+  names.
+- `EngineConfig`, `RadioConfig`, `SimPairConfig` and the C `VfmConfig` have a new
+  field, `detector`. Library users who build them field by field must set it; C hosts
+  that fill `VfmConfig` without `vfm_config_default` must set it to a `VFM_DETECTOR_*`
+  value, or `vfm_new` returns null. The struct's size and layout are unchanged, but
+  `detector` sits in what was a padding byte, so rebuild C hosts against the new
+  header: one built against the old header leaves that byte unset.
+  `RadioEngine::from_config` refuses a modem whose detector is not `cfg.detector`.
+  (#40)
+- `docs/RADIO.md` and `packaging/README.md` explain how to set the transmit level
+  exactly with an SDR and a carrier null. The old level advice left wide (3 kHz)
+  stations about 20 % low. The RADIO.md setup steps no longer suggest adjusting
+  `--tx-gain` while sending `tone`, which had no effect. (#98)
+
 ### Fixed
+- **DISCONNECT waits for earlier data correctly after the data port reconnects or
+  fails.** Before DISCONNECT is passed on, the server checks that all data the host
+  sent first has arrived. After the host reconnected the data port, the old
+  connection could mark the port as unused, so the check was skipped and DISCONNECT
+  could overtake data. After a failed write to the data client, the port stayed
+  marked as in use, so every DISCONNECT waited the full 500 ms limit.
 - **Both ends sending at the same moment no longer lose the session.** A station that
   keys up is heard as a busy channel only about half a second later. When both ends of
   a direct session started a burst within that time, both retried after the same wait
@@ -44,6 +91,16 @@ changed.
   older versions at the other end; the full effect needs the called station to have
   it, and with a second session on the channel, every station. See
   [docs/PROTOCOL.md](docs/PROTOCOL.md) section 3.2. (#76, thanks @ar3077 and @mustig)
+- **`tone` checks its arguments before keying the radio.** It refuses a negative or
+  non-finite `--level` or `--tx-gain` or their product, a `--freq` that is not above
+  0 and below 24 kHz, and a `--seconds` shorter than one sample or longer than 600.
+  Before, such values sent silence, NaN samples or an aliased tone, or keyed the
+  radio with no audio. Long tones also no longer pick up phase noise. (#101)
+- **A burst that starts right after another is received.** The receiver placed the end
+  of each burst about one OFDM symbol too late (24 ms in narrow mode) and only searched
+  for the next burst from there, so it missed a burst that started within that time.
+  The end it reports (`RxBurst::end_sample`, the time `vardefm` prints for a burst) is
+  now where the burst ends. (#112)
 
 ## [0.3.3] - 2026-12-06
 

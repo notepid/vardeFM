@@ -51,19 +51,29 @@ your user needs to be in group `gpio` (the default user already is):
    ```
    This lists sound cards, CM108-type PTT devices and serial ports. Sound cards
    are chosen with `--audio-in` / `--audio-out` and any unique part of the name,
-   e.g. `--audio-in "USB Audio"`.
+   e.g. `--audio-in "USB Audio"`. If several entries share a name (on Linux one
+   card shows up as `hw`, `plughw`, `dmix` and more), give the id shown in `[ ]`
+   instead, e.g. `--audio-out "plughw:CARD=Device,DEV=0"`.
 
 2. **Check PTT.** The radio should transmit for 2 seconds.
    ```powershell
    .\vardefm ptt-test --ptt cm108
    ```
 
-3. **Set the transmit level.** Send a full-scale 1 kHz tone into a dummy load or
-   a quiet frequency. Adjust the sound card's output level (Windows sound
-   settings / `alsamixer`), the radio's data/mic gain or `--tx-gain`, until the
-   deviation is about 2.5 kHz (narrow, mic input) or 3 kHz (wide, data port).
-   Without a deviation meter, start low and raise it until a second radio's
-   `monitor` shows a clean, steady level.
+3. **Set the transmit level.** The target is about 2.5 kHz deviation (narrow,
+   mic input) or 3 kHz (wide, data port). With an SDR, set it with a carrier
+   null (exact on the data port, approximate on the mic input), see
+   [Calibrating with a carrier null](#calibrating-with-a-carrier-null) below.
+   Otherwise send a full-scale tone into a dummy load or a quiet frequency and
+   adjust the sound card's output level (Windows sound settings / `alsamixer`),
+   or the radio's data/mic gain until a deviation meter shows the target.
+   The modem's `--tx-gain` multiplies its output on top of this level, so
+   calibrate with `tone` at `--tx-gain 1` (the default). If you run the modem
+   with another `--tx-gain`, give `tone` the same value to check the level the
+   modem will send. Leave `tone --level` at 1: it is relative to the modem's
+   peak, and only lowers the tone on purpose.
+   Without a deviation meter or SDR, start low and raise it until a second
+   radio's `monitor` shows a clean, steady level.
    ```powershell
    .\vardefm tone --audio-out "USB Audio" --ptt cm108 --seconds 10
    ```
@@ -108,7 +118,43 @@ your user needs to be in group `gpio` (the default user already is):
    Use `--mode wide` only with the radio's flat 9600-baud data port, on both
    stations. Stop with Ctrl-C; PTT is released on exit.
 
-## 3. Timing options
+### Calibrating with a carrier null
+
+An FM carrier disappears when the deviation is 2.4048 × the tone frequency (the
+first zero of the Bessel function J₀). An SDR such as an RTL-SDR shows the
+carrier drop out in its waterfall or spectrum view, so the tone frequency sets
+an exact deviation. The sidebands are only 1–1.5 kHz from the carrier, so zoom
+the SDR in until its bins are well under 100 Hz wide:
+
+| Tone | Deviation at the first null |
+|---|---|
+| 1000 Hz (the `tone` default) | 2405 Hz |
+| 1040 Hz | 2501 Hz |
+| 1247.5 Hz | 3000 Hz |
+| 1500 Hz | 3607 Hz |
+
+**Wide, data port.**
+```powershell
+.\vardefm tone --audio-out "USB Audio" --ptt cm108 --freq 1247.5 --seconds 60
+```
+Leave `--level` at 1.0 (full scale, the modem's peak level). Start with the
+gain low and raise the sound card or data-port gain until the carrier disappears
+for the first time. That is 3 kHz deviation at the modem's peak level.
+
+**Narrow, mic input.** `--freq 1040` gives a null at about 2.5 kHz. Treat it as
+approximate:
+- Pre-emphasis makes the deviation depend on the tone frequency, so the null is
+  right only at that one tone.
+- The radio's deviation limiter, at about 2.5 kHz, can clip the tone, so the
+  null blurs or never shows up.
+
+Take the **first** null. Raising the gain further passes through more nulls
+(β ≈ 5.52, 8.65, ..., i.e. 2.3 and 3.6 times the deviation you want).
+Run the modem with `--tx-gain 1` (the default), since `--tx-gain` multiplies
+the level you just set. Afterwards check the level on a connect request as in
+step 3.
+
+## 3. Timing and detector options
 
 | Option | Default | Meaning |
 |---|---|---|
@@ -131,6 +177,15 @@ down if the interface has a trimmer, or ask the other station to raise its
 `--txdelay` above our hang time. `vardefm ptt-test` does nothing with VOX; use
 `vardefm tone` to check that the radio keys.
 A watchdog unkeys the radio if a transmission runs 3 s past its expected length.
+
+### Burst detector
+
+`--detector mf` makes the receiver find bursts with a matched filter instead of the
+default Schmidl-Cox search (`--detector sc`). In narrow mode it finds weak bursts that
+Schmidl-Cox misses; in wide mode the two are close. Like Schmidl-Cox it searches above
+the CTCSS tones, so a radio that passes its tone to the audio does not hide them. It
+changes nothing on the air, so each station chooses for itself.
+`vardefm bench --detector mf` shows what it costs this computer.
 
 ## 4. Slow computers (Raspberry Pi)
 

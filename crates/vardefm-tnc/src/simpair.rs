@@ -18,8 +18,8 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use vardefm_link::LinkConfig;
-use vardefm_modem::{Modem, OfdmParams, LEVELS, MAX_DIGIS};
-use vardefm_sim::{transmit, FmChannelConfig};
+use vardefm_modem::{Detector, Modem, OfdmParams, LEVELS, MAX_DIGIS};
+use vardefm_sim::{transmit, Fading, FmChannelConfig};
 
 /// Audio step: 10 ms.
 const STEP: usize = 480;
@@ -30,6 +30,9 @@ pub struct SimPairConfig {
     pub mode: String,
     /// Carrier-to-noise ratio in dB; None = noiseless.
     pub cnr_db: Option<f32>,
+    /// Flat fading (None = static). Each transmission gets its own independent fading
+    /// process, seeded like its noise.
+    pub fading: Option<Fading>,
     /// Receiver clock error in ppm (both directions).
     pub ppm: f32,
     /// Radio key-up delay in seconds.
@@ -46,6 +49,8 @@ pub struct SimPairConfig {
     pub b_port: u16,
     /// Save every transmission as WAV files in this folder.
     pub record: Option<PathBuf>,
+    /// How both receivers find bursts.
+    pub detector: Detector,
     /// Print one line per transmission and reception.
     pub verbose: bool,
     /// Call signs of digipeaters between A and B, in order from A (at most two).
@@ -59,6 +64,7 @@ impl Default for SimPairConfig {
         Self {
             mode: "narrow".into(),
             cnr_db: Some(20.0),
+            fading: None,
             ppm: 0.0,
             keyup_s: 0.05,
             txdelay_s: 0.1,
@@ -68,6 +74,7 @@ impl Default for SimPairConfig {
             a_port: 8300,
             b_port: 8310,
             record: None,
+            detector: Detector::default(),
             verbose: true,
             digis: Vec::new(),
             hop_margin_s: LinkConfig::default().hop_margin_s,
@@ -91,6 +98,11 @@ pub struct SimPair {
     stats: Arc<Mutex<SimPairStats>>,
     stop: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
+}
+
+/// The modem every station of the pair shares.
+fn shared_modem(cfg: &SimPairConfig, params: OfdmParams) -> Arc<Modem> {
+    Arc::new(Modem::new(params, cfg.txdelay_s).with_detector(cfg.detector))
 }
 
 impl SimPair {
@@ -125,7 +137,7 @@ impl SimPair {
         if let Some(dir) = &cfg.record {
             std::fs::create_dir_all(dir)?;
         }
-        let modem = Arc::new(Modem::new(params, cfg.txdelay_s));
+        let modem = shared_modem(&cfg, params);
         let link = LinkConfig { hop_margin_s: cfg.hop_margin_s, ..LinkConfig::default() };
         let count = cfg.digis.len() + 2;
         let seed = cfg.seed as u32 * 2;
@@ -151,6 +163,7 @@ impl SimPair {
             ports: host_ports,
             channel: FmChannelConfig {
                 cnr_db: cfg.cnr_db,
+                fading: cfg.fading,
                 clock_offset_ppm: cfg.ppm,
                 keyup_delay_s: cfg.keyup_s,
                 lead_silence_s: 0.0,
@@ -394,4 +407,18 @@ fn write_wav(path: &std::path::Path, fs: u32, samples: &[f32]) -> Result<(), hou
         w.write_sample((v.clamp(-1.0, 1.0) * 32767.0) as i16)?;
     }
     w.finalize()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stations_share_a_modem_with_the_configured_detector() {
+        for detector in Detector::ALL {
+            let cfg = SimPairConfig { detector, ..SimPairConfig::default() };
+            let modem = shared_modem(&cfg, OfdmParams::narrow());
+            assert_eq!(modem.ofdm.detector(), detector);
+        }
+    }
 }

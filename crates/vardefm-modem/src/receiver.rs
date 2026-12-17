@@ -85,6 +85,12 @@ impl Receiver {
         Self { modem, buf: Vec::new(), base: 0, search: 0, pending: None, hold_until: None, detector, last: 0.0 }
     }
 
+    /// Sample rate of the audio pushed, Hz.
+    #[cfg(test)]
+    pub(crate) fn fs(&self) -> f32 {
+        self.modem.fs()
+    }
+
     /// Absolute index of the next sample to be pushed.
     pub fn position(&self) -> u64 {
         self.base + self.buf.len() as u64
@@ -140,14 +146,19 @@ impl Receiver {
         b - p.ncp / 2 + (nsym + 1) * p.symbol_len() + p.nfft
     }
 
+    /// Sample index (in `buf`) just past the last of `nsym` symbols after preamble B at
+    /// `b`, as `Frame::end` puts it.
+    fn burst_end(&self, b: usize, nsym: usize) -> usize {
+        let p = &self.modem.ofdm.p;
+        b + p.nfft + nsym * p.symbol_len()
+    }
+
     /// Level of the burst whose preamble B body starts at `b`, from the start of
-    /// preamble A to the end of its last data symbol. `Frame::end` lies about a
-    /// symbol later (the receiver's look-ahead), where a squelch tail could land.
+    /// preamble A to the end of its last data symbol.
     fn burst_level(&self, b: usize, nsym: usize) -> AudioLevel {
         let p = &self.modem.ofdm.p;
-        let l = p.symbol_len();
-        let start = b.saturating_sub(p.ncp + l);
-        let end = (b + p.nfft + nsym * l).min(self.buf.len());
+        let start = b.saturating_sub(p.ncp + p.symbol_len());
+        let end = self.burst_end(b, nsym).min(self.buf.len());
         AudioLevel::of(&self.buf[start.min(end)..end])
     }
 
@@ -186,8 +197,9 @@ impl Receiver {
             Some(b) => {
                 if self.buf.len() < self.needed(b, hdr_syms) {
                     // Come back when the header has arrived. The same search then finds
-                    // the same frame, as it starts at the same place and Schmidl-Cox
-                    // scans no further than its fine timing needs.
+                    // the same frame, as it starts at the same place: Schmidl-Cox scans
+                    // no further than its fine timing needs, and the matched filter
+                    // gives the same frame up to float rounding in its last FFT block.
                     return Some(false);
                 }
                 #[cfg(test)]
@@ -224,8 +236,7 @@ impl Receiver {
                         if ncw > 0 {
                             let ncw = (ncw as usize).min(m.max_ncw(level));
                             let nsym = hdr_syms + ncw * m.symbols_per_codeword(level);
-                            let p = &m.ofdm.p;
-                            let end = self.base + (b + p.nfft + nsym * p.symbol_len()) as u64;
+                            let end = self.base + self.burst_end(b, nsym) as u64;
                             self.hold_until = Some(self.hold_until.map_or(end, |t| t.max(end)));
                         }
                         self.search = f.end.min(self.buf.len());
