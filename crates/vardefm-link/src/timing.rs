@@ -203,16 +203,23 @@ impl Link {
     /// that we heard, if it hears nothing from us:
     ///
     /// `(max_retries + 2) × (max_burst_s + retry_wait(hops, peer's role, max_burst_s) +
-    /// RETRY_BACKOFF_S × retry_spread(hops))`
+    /// RETRY_BACKOFF_S × retry_spread(hops))`, plus on a direct route the most retry
+    /// slots its `max_retries` Data retries can wait ([`Self::direct_retry_wait`]).
     ///
-    /// That is `max_retries` + 1 periods of its longest burst, its wait and its random
-    /// backoff before it declares the link lost, plus one more period as a margin (a busy
-    /// channel can stretch its waits).
+    /// That is `max_retries` + 1 periods of its longest burst, its wait, its random
+    /// backoff and its slots before it declares the link lost, plus one more period as a
+    /// margin (a busy channel can stretch its waits).
     pub(crate) fn peer_retries_s(&self, route: &Route) -> f64 {
         let hops = route.hops();
         let period = self.max_burst_s
             + self.retry_wait(hops, !route.caller, self.max_burst_s)
             + RETRY_BACKOFF_S * Self::retry_spread(hops);
-        (self.cfg.max_retries + 2) as f64 * period
+        let slots: f64 = if hops == 0 {
+            let slot_s = self.retry_slot_s();
+            (1..=self.cfg.max_retries).map(|r| Self::direct_retry_wait(slot_s, !route.caller, r, u32::MAX)).sum()
+        } else {
+            0.0
+        };
+        (self.cfg.max_retries + 2) as f64 * period + slots
     }
 }

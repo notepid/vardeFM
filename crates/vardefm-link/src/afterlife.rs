@@ -217,7 +217,8 @@ impl Afterlife {
         // after it, also after a burst that asks for no answer: the peer, or a
         // digipeater's repeat of our ConnectAck, comes next. If the peer has had a Disc
         // already (DISCONNECT's), none of our own goes, but an answer due still goes as
-        // a Disc: the peer's burst shows it missed DISCONNECT's.
+        // a Disc: the peer's burst shows it missed DISCONNECT's. An answer due keeps our
+        // own Disc as a fallback, in case the answer misses its slot.
         let disc = s.disc_tries == 0;
         // Our DiscAck to the peer's Disc is due or on the air: the peer has closed,
         // and the session is not answered after it.
@@ -227,10 +228,16 @@ impl Afterlife {
         let aborted = Aborted { closed: Closed::of(s), window, timing: t };
         let answer = |at: f64, kind| Some(Due::to_aborted(&aborted, at, kind));
         let own = |at: Option<f64>| Some(AbortDisc { at, held: None });
-        self.wait_until = f64::NEG_INFINITY;
+        // A wait for an earlier aborted session's DiscAck stays: our Disc must not key
+        // up into it.
         (self.abort_answer, self.abort_disc) = match s.phase {
             Phase::Respond { at, kind: Kind::DiscAck, .. } => (answer(at, Kind::DiscAck), None),
-            Phase::Respond { at, initiated: false, .. } => (answer(at, Kind::Disc), None),
+            // A repeated ConnectAck: the caller is still connecting, and would ignore a
+            // Disc. It goes on retrying its ConnectReq, which is refused (`refuse`).
+            Phase::Respond { kind: Kind::ConnectAck, initiated: false, .. } => (None, None),
+            Phase::Respond { at, initiated: false, .. } => {
+                (answer(at, Kind::Disc), if disc { own(Some(at)) } else { None })
+            }
             // A direct session's Data retry may be waiting out its retry slots,
             // which the Disc does not have: it goes after the plain back-off at
             // the latest.
@@ -244,7 +251,7 @@ impl Afterlife {
                 (None, if disc && kind != Kind::DiscAck { own(None) } else { None })
             }
             Phase::Wait { deadline, .. } if !disc => {
-                self.wait_until = deadline;
+                self.wait_until = self.wait_until.max(deadline);
                 (None, None)
             }
             Phase::Wait { deadline, .. } => (None, own(Some(deadline))),
@@ -321,8 +328,8 @@ impl Afterlife {
                         w.extends_left -= 1;
                         w.until = w.until.max(now + retries);
                     }
+                    // Our own Disc, if still to go, stays until the answer goes.
                     self.abort_answer = Some(Due::to_aborted(a, at, Kind::Disc));
-                    self.abort_disc = None;
                     return true;
                 }
                 _ => {}
@@ -388,6 +395,10 @@ impl Afterlife {
                 return None;
             }
             *first = None;
+            if !closed_first {
+                // The answer is the aborted session's Disc (or DiscAck): no other goes.
+                self.abort_disc = None;
+            }
             return Some(self.send(d.header, d.wait));
         }
         let d = self.abort_disc?;
@@ -396,7 +407,7 @@ impl Afterlife {
             self.abort_disc = None;
             return None;
         }
-        if d.at.is_none_or(|at| now < at) {
+        if d.at.is_none_or(|at| now < at) || now < self.wait_until {
             return None;
         }
         let (header, wait) = (a.closed.disc, a.timing.disc_wait_s);
@@ -494,6 +505,23 @@ mod tests {
     /// What `af`, idle on a clear channel, sends at `now`.
     fn sent(af: &mut Afterlife, now: f64) -> Option<(Kind, u8)> {
         af.poll(now, false, false, true).map(|b| (b.header.kind, b.header.session))
+    }
+
+    #[test]
+    fn the_abort_disc_still_goes_if_the_answer_that_replaced_it_misses_its_slot() {
+        let mut af = afterlife(5, 7);
+        af.abort_disc = Some(AbortDisc { at: Some(0.0), held: None });
+        assert!(af.on_rx(0.0, &from_peer(Kind::Data, 5), None));
+        assert_eq!(sent(&mut af, 1.0), Some((Kind::Disc, 5)), "no Disc after the answer missed its slot");
+    }
+
+    #[test]
+    fn the_abort_disc_does_not_go_while_a_disc_ack_may_come() {
+        let mut af = afterlife(5, 7);
+        af.abort_disc = Some(AbortDisc { at: Some(0.0), held: None });
+        af.wait_until = 2.0;
+        assert_eq!(sent(&mut af, 1.0), None, "the Disc keyed into the earlier DiscAck");
+        assert_eq!(sent(&mut af, 2.0), Some((Kind::Disc, 5)));
     }
 
     #[test]

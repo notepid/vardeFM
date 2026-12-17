@@ -629,13 +629,13 @@ fn a_busy_timer_running_before_abort_does_not_drop_its_disc() {
 }
 
 /// The aborted session's answer window (`AnswerWindow::until`) at the ABORT: the peer's
-/// keepalive interval (half as long again for a called peer) plus its retries. Literal
-/// figures for the defaults, narrow mode, direct, so a timing change that moves it shows
-/// here.
+/// keepalive interval (half as long again for a called peer) plus its retries and, direct,
+/// their retry slots. Literal figures for the defaults, narrow mode, direct, so a timing
+/// change that moves it shows here.
 #[test]
 fn the_answer_window_is_the_peers_link_lost_horizon() {
     let link = Link::new(Arc::new(Modem::new(OfdmParams::narrow(), 0.1)), LinkConfig::default(), 1);
-    for (caller, want) in [(true, 104.7), (false, 89.7)] {
+    for (caller, want) in [(true, 148.8), (false, 117.0)] {
         let route = Route { digis: Vec::new(), caller };
         let got = link.peer_horizon_s(&route);
         assert!((got - want).abs() < 0.1, "we called {caller}: {got:.2} s, not {want} s");

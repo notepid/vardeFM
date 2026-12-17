@@ -25,7 +25,9 @@ changed.
   cannot hear us, until it gives up); that wait on a clear channel does not count
   toward the busy timeout. A carrier that lasts the busy timeout now fails that
   `CONNECT` (DISCONNECTED), as for any call; in 0.3.3 the `CONNECT` waited for the
-  abort's deadline and then started. See section 3.3 of
+  abort's deadline and then started. The radio can key after DISCONNECTED for as long
+  as the answers last: by default up to about 150 s after the ABORT direct, longer
+  through digipeaters, also during a later session. See section 3.3 of
   [docs/PROTOCOL.md](docs/PROTOCOL.md). On-air compatible. (#58, #84, #85)
 
 ### Added

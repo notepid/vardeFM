@@ -63,6 +63,30 @@ fn an_aborted_call_is_not_taken_again_after_its_discs() {
     assert!(sent_by(&net, b, Kind::ConnectAck, t0).is_empty(), "B sent a ConnectAck after ABORT");
 }
 
+/// As above, but B ABORTs while its repeated ConnectAck, the answer to A's retry, is due.
+/// A is still connecting and would ignore a Disc, so that slot goes unused: B sends
+/// nothing after the ABORT.
+#[test]
+fn an_abort_while_a_repeated_connect_ack_is_due_sends_nothing() {
+    let cfg = LinkConfig { connect_attempts: 10, ..LinkConfig::default() };
+    let mut net = Net::chain(323, 0.0, &[], cfg);
+    let b = net.b();
+    net.nodes[A].node.link.connect(0.0, "LA1AAA", "LA2BBB-1", &[]).unwrap();
+    net.lose_next = Some((b, A));
+    let repeat_due = |n: &Net| {
+        n.lose_next.is_none()
+            && matches!(&n.nodes[b].node.link.state,
+                State::Connected(s) if s.answered && matches!(s.phase, Phase::Respond { kind: Kind::ConnectAck, .. }))
+    };
+    net.run_until(30.0, repeat_due);
+    assert!(repeat_due(&net), "B's repeated ConnectAck never came due");
+    let t0 = net.now;
+    net.nodes[b].node.link.abort(t0);
+    net.run_until(300.0, |n| n.nodes[A].node.link.is_idle() || n.both_connected());
+    let sent: Vec<_> = net.sent.iter().filter(|&&(from, start, ..)| from == b && start >= t0).collect();
+    assert!(sent.is_empty(), "B sent after its ABORT: {sent:.2?}");
+}
+
 /// B ABORTs A's call before answering it. Within the call window a ConnectReq with the
 /// aborted id is ignored, but a new call from the same caller (a new id) connects; so
 /// does the aborted id once the window is over.
