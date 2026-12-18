@@ -206,7 +206,8 @@ pub struct Frame {
     pub symbol_noise_scale: Vec<f32>,
     /// Average SNR per symbol (Es/N0) in dB.
     pub snr_db: f32,
-    /// Sample index just past the end of the frame.
+    /// Sample index just past the end of the last data symbol, where the timing estimate
+    /// puts it. The last FFT window ends ncp/2 earlier.
     pub end: usize,
 }
 
@@ -869,7 +870,7 @@ impl Ofdm {
             noise_var,
             symbol_noise_scale: scale,
             snr_db: -10.0 * (mean_var * mean_scale.max(1.0)).max(1e-6).log10(),
-            end: (base + (nsym as isize + 1) * l + n as isize) as usize,
+            end: b_start + nsym * self.p.symbol_len() + n,
         })
     }
 

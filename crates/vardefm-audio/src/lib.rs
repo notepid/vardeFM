@@ -224,8 +224,42 @@ pub struct AudioIn {
     pub device_rate: u32,
     /// Frames per sound card period, if the audio system reports it.
     pub period_frames: Option<u32>,
-    /// Chunks dropped because the receiver fell behind.
-    pub overruns: Arc<AtomicU64>,
+    drops: Arc<DropCounter>,
+}
+
+impl AudioIn {
+    /// What the capture callback has dropped so far because the receiver fell behind.
+    pub fn drops(&self) -> Drops {
+        self.drops.get()
+    }
+}
+
+/// Chunks the capture callback dropped, and the samples (at 48 kHz) in them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Drops {
+    pub chunks: u64,
+    /// At least the samples of the chunks counted; it may already include those of a
+    /// chunk being counted at the same moment.
+    pub samples: u64,
+}
+
+#[derive(Default)]
+struct DropCounter {
+    chunks: AtomicU64,
+    samples: AtomicU64,
+}
+
+impl DropCounter {
+    fn add(&self, samples: u64) {
+        // Samples first: a reader that sees the chunk count grow then sees them all.
+        self.samples.fetch_add(samples, Ordering::Relaxed);
+        self.chunks.fetch_add(1, Ordering::Release);
+    }
+
+    fn get(&self) -> Drops {
+        let chunks = self.chunks.load(Ordering::Acquire);
+        Drops { chunks, samples: self.samples.load(Ordering::Relaxed) }
+    }
 }
 
 pub fn open_input(name: Option<&str>, channel: Channel) -> io::Result<AudioIn> {
@@ -238,21 +272,21 @@ pub fn open_input(name: Option<&str>, channel: Channel) -> io::Result<AudioIn> {
         Channel::Right if channels > 1 => 1,
         _ => 0,
     };
-    let (tx, rx) = sync_channel(256);
-    let overruns = Arc::new(AtomicU64::new(0));
+    let (sink, rx) = ChunkSink::new(256);
+    let drops = sink.drops.clone();
     let stream = with_buffer_fallback("input", &cfg, |stream_cfg| {
-        let (tx, o) = (tx.clone(), overruns.clone());
+        let sink = sink.clone();
         match cfg.sample_format() {
-            SampleFormat::F32 => build_in::<f32>(&dev, stream_cfg, channels, ch, device_rate, tx, o),
-            SampleFormat::I16 => build_in::<i16>(&dev, stream_cfg, channels, ch, device_rate, tx, o),
-            SampleFormat::I32 => build_in::<i32>(&dev, stream_cfg, channels, ch, device_rate, tx, o),
-            SampleFormat::U16 => build_in::<u16>(&dev, stream_cfg, channels, ch, device_rate, tx, o),
+            SampleFormat::F32 => build_in::<f32>(&dev, stream_cfg, channels, ch, device_rate, sink),
+            SampleFormat::I16 => build_in::<i16>(&dev, stream_cfg, channels, ch, device_rate, sink),
+            SampleFormat::I32 => build_in::<i32>(&dev, stream_cfg, channels, ch, device_rate, sink),
+            SampleFormat::U16 => build_in::<u16>(&dev, stream_cfg, channels, ch, device_rate, sink),
             f => Err(err(format!("unsupported sample format {f:?}"))),
         }
     })?;
     stream.play().map_err(err)?;
     let period_frames = stream.buffer_size().ok();
-    Ok(AudioIn { _stream: stream, rx, name: dev.to_string(), device_rate, period_frames, overruns })
+    Ok(AudioIn { _stream: stream, rx, name: dev.to_string(), device_rate, period_frames, drops })
 }
 
 /// Build a stream with a 20 ms period ([`buffer_size_for`]); if the device refuses
@@ -276,14 +310,37 @@ fn with_buffer_fallback(
     }
 }
 
+/// The capture callback's end of the chunk channel, counting what it has to drop.
+#[derive(Clone)]
+struct ChunkSink {
+    tx: SyncSender<Vec<f32>>,
+    drops: Arc<DropCounter>,
+}
+
+impl ChunkSink {
+    fn new(room: usize) -> (Self, Receiver<Vec<f32>>) {
+        let (tx, rx) = sync_channel(room);
+        let sink = Self { tx, drops: Arc::default() };
+        (sink, rx)
+    }
+
+    /// Hand over a 48 kHz chunk without waiting; if the reader has fallen behind, drop
+    /// it and count it.
+    fn deliver(&self, chunk: Vec<f32>) {
+        let n = chunk.len() as u64;
+        if self.tx.try_send(chunk).is_err() {
+            self.drops.add(n);
+        }
+    }
+}
+
 fn build_in<T>(
     dev: &cpal::Device,
     cfg: &StreamConfig,
     channels: usize,
     ch: usize,
     rate: u32,
-    tx: SyncSender<Vec<f32>>,
-    overruns: Arc<AtomicU64>,
+    sink: ChunkSink,
 ) -> io::Result<Stream>
 where
     T: SizedSample,
@@ -301,9 +358,7 @@ where
                     None => out.push(x),
                 }
             }
-            if tx.try_send(out).is_err() {
-                overruns.fetch_add(1, Ordering::Relaxed);
-            }
+            sink.deliver(out);
         },
         |e| eprintln!("audio input error: {e}"),
         None,
@@ -441,6 +496,19 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dropped_chunks_count_their_samples() {
+        let (sink, rx) = ChunkSink::new(1);
+        sink.deliver(vec![0.0; 100]);
+        sink.deliver(vec![0.0; 30]);
+        sink.deliver(vec![0.0; 7]);
+        assert_eq!(sink.drops.get(), Drops { chunks: 2, samples: 37 });
+        assert_eq!(rx.try_recv().unwrap().len(), 100);
+        sink.deliver(vec![0.0; 5]);
+        assert_eq!(rx.try_recv().unwrap().len(), 5);
+        assert_eq!(sink.drops.get(), Drops { chunks: 2, samples: 37 });
+    }
 
     #[test]
     fn resampler_keeps_a_tone() {

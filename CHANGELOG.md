@@ -26,6 +26,12 @@ On-air compatible with 0.3.0 to 0.3.3: only retry timing changed.
 - **`tone --tx-gain`.** Give `vardefm tone` the same `--tx-gain` as the modem, and
   the tone peaks where the modem's audio peaks, so it checks the level the modem will
   send. `tone --level` stays relative to that peak: leave it at 1. (#101)
+- **Fading in the FM channel simulator.** `FmChannelConfig::fading` applies Rayleigh or
+  Rician flat fading (sum-of-sinusoids, Clarke spectrum, seeded like the noise) to the
+  carrier before the IF filter. `vardefm sim`, `sweep` and `sim-pair` take
+  `--fading rayleigh:<Doppler Hz>` or `--fading rician:<Doppler Hz>:<K dB>`, and the
+  `fading_table` benchmark runs the level table at 5, 20 and 80 Hz Doppler. Simulator
+  only: nothing on the air changes. (#114)
 
 ### Changed
 - `vardefm_audio::list_devices` returns `DeviceInfo` (name and id) instead of plain
@@ -79,6 +85,11 @@ On-air compatible with 0.3.0 to 0.3.3: only retry timing changed.
   0 and below 24 kHz, and a `--seconds` shorter than one sample or longer than 600.
   Before, such values sent silence, NaN samples or an aliased tone, or keyed the
   radio with no audio. Long tones also no longer pick up phase noise. (#101)
+- **A burst that starts right after another is received.** The receiver placed the end
+  of each burst about one OFDM symbol too late (24 ms in narrow mode) and only searched
+  for the next burst from there, so it missed a burst that started within that time.
+  The end it reports (`RxBurst::end_sample`, the time `vardefm` prints for a burst) is
+  now where the burst ends. (#112)
 
 ## [0.3.3] - 2026-12-06
 

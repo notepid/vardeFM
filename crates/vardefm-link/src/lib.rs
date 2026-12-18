@@ -59,6 +59,11 @@ use vardefm_modem::{Burst, Header, Kind, Modem, FLAG_ROUTED, FLAG_UP, LEVELS};
 /// requested at least 1 dB above every failure seen. Below about 10 dB the SNR
 /// estimate falls fast with CNR (FM threshold), so the low levels' values are small
 /// or negative; level 0's is never used.
+///
+/// Checked against Rayleigh fading at 5, 20 and 80 Hz Doppler (the `fading_table`
+/// benchmark, 8 bursts per point): a fade lowers the reported SNR of the burst it hits,
+/// so every burst with a failed codeword reported less than its level's threshold.
+/// This does not show that the next burst's level is right under slow fading.
 pub const SNR_THRESHOLDS_DB: [f32; 7] = [-2.0, 1.5, 4.5, 7.0, 11.0, 15.0, 18.0];
 const SNR_MARGIN_DB: f32 = 1.0;
 
@@ -209,6 +214,36 @@ pub struct LinkStats {
     pub bytes_delivered: u64,
     pub codewords_received: u64,
     pub codewords_failed: u64,
+}
+
+/// Where the link stands, for monitoring.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LinkState {
+    /// Not listening and not connected.
+    #[default]
+    Idle,
+    /// Not connected, but answers connect requests.
+    Listening,
+    /// Calling a peer.
+    Connecting,
+    /// Connected to a peer.
+    Connected,
+    /// Connected, but closing: sending what is queued, then the disconnect. After an
+    /// abort, the host has been told the link is down while the disconnect still goes out.
+    Disconnecting,
+}
+
+/// A snapshot of the link for monitoring (see [`Link::view`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LinkView {
+    pub state: LinkState,
+    /// The peer's call sign: the station called while connecting, then the remote end.
+    pub peer: Option<String>,
+    /// Level of our transmissions (the one the peer asked for), while a session exists.
+    pub level: Option<u8>,
+    /// Bytes from the host the peer's cumulative ack has not yet covered, as in BUFFER:
+    /// bytes acked out of order still count.
+    pub tx_queued: u64,
 }
 
 /// The digipeaters of a session, in order from the calling station.
@@ -490,15 +525,41 @@ impl Link {
         matches!(self.state, State::Idle)
     }
 
+    /// Where the link stands, its peer, level and queue. A CONNECT waiting for an
+    /// aborted session's Disc exchange to end does not show: the view is that of the
+    /// aborted session until then.
+    pub fn view(&self) -> LinkView {
+        match &self.state {
+            State::Idle => LinkView {
+                state: if self.listen { LinkState::Listening } else { LinkState::Idle },
+                ..LinkView::default()
+            },
+            State::Connecting { target, .. } => {
+                LinkView { state: LinkState::Connecting, peer: Some(target.clone()), ..LinkView::default() }
+            }
+            State::Connected(s) if s.closing.is_none() => self.session_view(LinkState::Connected, s),
+            State::Connected(s) | State::Aborting(s) => self.session_view(LinkState::Disconnecting, s),
+        }
+    }
+
+    fn session_view(&self, state: LinkState, s: &Session) -> LinkView {
+        LinkView { state, peer: Some(s.remote.clone()), level: Some(s.peer_level), tx_queued: self.tx_queued() as u64 }
+    }
+
+    /// What BUFFER reports: host bytes the peer's cumulative ack has not covered.
+    fn tx_queued(&self) -> usize {
+        match &self.state {
+            State::Connected(s) => s.tx_buf.len(),
+            _ => 0,
+        }
+    }
+
     pub fn last_tx(&self) -> &TxInfo {
         &self.last_tx
     }
 
     pub fn take_events(&mut self) -> Vec<LinkEvent> {
-        let buf = match &self.state {
-            State::Connected(s) => s.tx_buf.len(),
-            _ => 0,
-        };
+        let buf = self.tx_queued();
         // Take the flag first: behind `||` it would stay set when the length changed,
         // and the next call would send a second report with nothing new.
         let forced = std::mem::take(&mut self.force_buffer);

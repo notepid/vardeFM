@@ -17,6 +17,8 @@ exceptions = [
     # the program is unaffected. Linking it unmodified is fine.
     { crate = "serialport", allow = ["MPL-2.0"] },
     { crate = "unicode-ident", allow = ["Unicode-3.0"] }, # its Unicode data tables
+    # Permissive, like MIT. Reached only through jsonschema, a dev dependency of vardefm-api.
+    { crate = "foldhash", allow = ["Zlib"] },
 ]
 
 [advisories]
