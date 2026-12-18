@@ -255,12 +255,16 @@ impl Dead {
         if live == Some(h.session) {
             return false;
         }
-        let Some(i) = self.entries.iter().rposition(|e| e.id == h.session && e.route.accepts(&h)) else {
+        // A ConnectReq belongs to the entry whose calls it carries, not to a newer entry of
+        // another caller on the id: that would hide the refusal.
+        let ours = |e: &Entry| {
+            e.id == h.session && e.route.accepts(&h) && (h.kind != Kind::ConnectReq || e.calls.carried_by(rx))
+        };
+        let Some(i) = self.entries.iter().rposition(ours) else {
             return false;
         };
         let e = &mut self.entries[i];
         let kind = match (h.kind, e.answers) {
-            (Kind::ConnectReq, _) if !e.calls.carried_by(rx) => return false,
             (Kind::ConnectReq, _) if now < e.refuse_until => return true,
             // A new call from the entry's caller.
             (Kind::ConnectReq, _) => {
@@ -288,7 +292,10 @@ impl Dead {
                 Kind::Disc
             }
         };
-        e.due = Some((now + self.turnaround_s, kind));
+        // The entry lasts until the answer's slot has passed.
+        let at = now + self.turnaround_s;
+        e.until = e.until.max(at + self.turnaround_s);
+        e.due = Some((at, kind));
         true
     }
 
@@ -444,5 +451,13 @@ mod tests {
         assert!(dead.holds(9.0), "the evicted entry's wait was dropped");
         assert!(!dead.holds(10.0));
         assert!(!dead.on_rx(9.0, &from_peer(Kind::Data, 1), None), "the oldest entry was kept");
+    }
+
+    #[test]
+    fn a_burst_just_before_expiry_is_still_answered() {
+        let mut dead = table(&[5]);
+        let t = 100.0 - 0.1;
+        assert!(dead.on_rx(t, &from_peer(Kind::Disc, 5), None));
+        assert_eq!(sent(&mut dead, t + TURNAROUND), Some((Kind::DiscAck, 5)));
     }
 }

@@ -62,9 +62,9 @@ impl Link {
     /// Hard stop. The host is told DISCONNECTED at once, and the link is free for a new
     /// call, incoming or outgoing. A session's one `Disc` still goes out, so the peer does
     /// not wait for a timeout: in our answer slot after the peer's next burst, or on a
-    /// clear channel, giving way to a busy channel and to our new session's bursts. Any
-    /// later burst of the session gets an answer in its slot (see `Dead`), as for every
-    /// session that has ended.
+    /// clear channel, giving way to a busy channel and to a new session's answers and
+    /// waits. A new session's own bursts wait for it. Any later burst of the session gets
+    /// an answer in its slot (see `Dead`), as for every session that has ended.
     pub fn abort(&mut self, now: f64) {
         if !matches!(self.state, State::Idle) {
             self.close(now, End::Abort);

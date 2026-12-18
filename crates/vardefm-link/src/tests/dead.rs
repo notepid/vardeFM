@@ -238,3 +238,22 @@ fn another_callers_call_on_a_refused_id_connects() {
     link.on_burst(2.0, &connect_burst(Kind::ConnectReq, 7, ("LA3CCC", "LA2BBB"), &[], false, 0));
     assert!(matches!(link.state, State::Connected(_)), "the other caller's call was refused");
 }
+
+/// A newer entry of another caller on the same id does not hide an aborted call's
+/// refusal: B aborts A's call, then takes and aborts C's call on the same id; A's retry
+/// within its call window is still refused.
+#[test]
+fn another_callers_ended_session_on_the_id_does_not_hide_a_refusal() {
+    let mut link = bare_link("LA2BBB", 876);
+    let turnaround = link.config().turnaround_s;
+    let a = connect_burst(Kind::ConnectReq, 7, ("LA1AAA", "LA2BBB"), &[], false, 0);
+    link.on_burst(0.0, &a);
+    link.abort(0.1);
+    link.on_burst(1.0, &connect_burst(Kind::ConnectReq, 7, ("LA3CCC", "LA2BBB"), &[], false, 0));
+    let b = link.poll(1.0 + turnaround, false).expect("C's call was not answered");
+    assert_eq!(b.header.kind, Kind::ConnectAck);
+    link.tx_done(1.0 + turnaround + link.connect_s());
+    link.abort(2.0);
+    link.on_burst(4.0, &a);
+    assert!(matches!(link.state, State::Idle), "A's retry was taken as a new call");
+}

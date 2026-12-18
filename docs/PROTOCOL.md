@@ -372,11 +372,12 @@ and checked by the `fer_gate` test. That file is the reference; roughly, the poi
      ABORT has ended and any wait for the peer's answer has run out (1.2 s direct,
      longer through digipeaters). An answer `Disc` (rule 2) takes its place. It gives
      way to a busy channel, and is dropped once a busy channel has held it back for
-     the busy timeout. No `Disc` of its own goes if the peer has had a DISCONNECT's
-     `Disc` already, nor if a called station's `ConnectAck` has not gone out (the
-     caller has never heard it). Nor does one go if the called station's answer to a
-     retry of the caller's `ConnectReq` is due: the caller is still connecting, and
-     ignores a `Disc`.
+     the busy timeout. After an ABORT, no `Disc` of its own goes if the peer has had a
+     DISCONNECT's `Disc` already, nor if a called station's `ConnectAck` has not gone
+     out (the caller has never heard it). Nor does one go if the called station's
+     answer to a retry of the caller's `ConnectReq` is due: the caller is still
+     connecting, and ignores a `Disc`. After the busy timeout one always goes: the
+     carrier may have kept a DISCONNECT's `Disc`s from the peer.
   2. **Late bursts are answered,** in the station's answer slot, busy channel or not.
      A `Disc` gets a `DiscAck`. A `ConnectAck` naming the session's call signs gets a
      `Disc`: the called station answered a connect attempt we have given up (#86).
@@ -457,7 +458,8 @@ how this implementation chooses within the rules above.
 - **After a lost link** the station sends no `Disc` of its own: the peer has not
   answered `max_retries` + 1 bursts, and an active peer gets an answer `Disc` anyway.
 - **Up to 4 ended sessions** are remembered at once. A fifth evicts the oldest, with
-  any answer or `Disc` still due to it. Its answer wait (rule 4) still runs.
+  any answer or `Disc` still due to it, and the refusal of rule 5. Its answer wait
+  (rule 4) still runs.
 
 No encryption is used, and there is no compression yet.
 
