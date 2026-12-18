@@ -387,8 +387,9 @@ and checked by the `fer_gate` test. That file is the reference; roughly, the poi
   3. **The answers stop** at the first of: the peer's `DiscAck`; our `DiscAck` to the
      peer's `Disc`, after which only a repeat of that `Disc` is answered; a
      `ConnectReq` or `ConnectAck` on the session id that is not the session's own (a
-     new session has started there); a new call from the session's caller; the peer's
-     link-lost horizon, after which the peer has given up.
+     new session has started there; the refusal of rule 5 and the wait of rule 4 stay);
+     a new call from the session's caller; the peer's link-lost horizon, after which the
+     peer has given up.
   4. **No keying into the answer.** After any `Disc` the station sends, it starts no
      burst of its own (a `ConnectReq`, data, a keepalive, a retry or another `Disc` of
      its own) during that `Disc`'s answer wait over its session's route. The peer's
@@ -430,7 +431,9 @@ how this implementation chooses within the rules above.
   are not checked by name. A session the station never heard start, on the same id,
   hop count and direction, is therefore taken for the ended one while the answers
   last: the first of its bursts that the station decodes gets a `Disc`, which ends it.
-  A connect burst on the id whose call signs cannot be read also stops the answers.
+  A connect burst on the id whose call signs cannot be read also stops the answers,
+  though it may have been the session's own: its peer then learns of the end only at
+  its link-lost timeout. The refusal of an aborted call stays.
   The station picks none of its ended sessions' ids for a new call of its own for
   10 minutes or more (section 3.1), well past any horizon.
 - **The horizon** is how long a peer that missed our `Disc` can stay in the session:

@@ -628,7 +628,7 @@ fn a_busy_timer_running_before_abort_does_not_drop_its_disc() {
     assert_eq!(disconnects(&net, A), 1);
 }
 
-/// The aborted session's answer window (`AnswerWindow::until`) at the ABORT: the peer's
+/// How long an aborted session is answered (`Link::peer_horizon_s`): the peer's
 /// keepalive interval (half as long again for a called peer) plus its retries and, direct,
 /// their retry slots. Literal figures for the defaults, narrow mode, direct, so a timing
 /// change that moves it shows here.

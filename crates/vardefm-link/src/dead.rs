@@ -32,7 +32,8 @@ enum Answers {
     All,
     /// Only a repeat of the peer's Disc, with a DiscAck: the peer has closed.
     Disc,
-    /// Nothing: a call aborted before our ConnectAck went out. Only its refusal counts.
+    /// Nothing: a call aborted before our ConnectAck went out, or an entry whose id a
+    /// connect burst of another session has used. Only its refusal and its wait count.
     Nothing,
 }
 
@@ -174,12 +175,16 @@ impl Dead {
             e.until = s.call_until;
             return;
         }
+        // The peer has closed: its Disc, which our DiscAck answers (due, on the air or
+        // sent), or its DiscAck to DISCONNECT's Disc, was its last burst, but for a Disc
+        // that crossed ours. A later burst on the id is another session's.
+        let disc_ack =
+            matches!(s.phase, Phase::Respond { kind: Kind::DiscAck, .. } | Phase::Sending { kind: Kind::DiscAck, .. });
+        if disc_ack || matches!(end, End::PeerClosed | End::Disconnect) {
+            e.answers = Answers::Disc;
+        }
         let (mut due, mut on_air) = (None, None);
         match (end, s.phase) {
-            // The peer has closed: its Disc, or its DiscAck to DISCONNECT's Disc, was its
-            // last burst, but for a Disc that crossed ours. A later burst on the id is
-            // another session's.
-            (End::PeerClosed | End::Disconnect, _) => e.answers = Answers::Disc,
             (End::Dropped, _) => e.own = Some(Own { at: now, held: Some(now) }),
             (End::Abort, phase) => {
                 // The session's next burst goes as the Disc, at its own time. If the peer
@@ -187,7 +192,6 @@ impl Dead {
                 // still goes as a Disc: the peer's burst shows it missed DISCONNECT's.
                 let at = match phase {
                     Phase::Respond { at, kind: Kind::DiscAck, .. } => {
-                        e.answers = Answers::Disc;
                         due = Some((at, Kind::DiscAck));
                         None
                     }
@@ -218,7 +222,7 @@ impl Dead {
                     e.own = at.map(|at| Own { at, held: None });
                 }
             }
-            (End::Lost, _) => {}
+            (End::PeerClosed | End::Disconnect | End::Lost, _) => {}
         }
         if let Some((at, kind)) = due {
             self.answers.push(Due { at, key, header: Header { kind, ..disc } });
@@ -254,10 +258,16 @@ impl Dead {
         self.entries.retain(|e| now <= e.until);
         let h = rx.header;
         // A connect burst on an entry's id that is not its session's (other calls or path,
-        // or calls we could not read), over any route: a new session has started on the
-        // id, and our Disc would end it.
+        // or calls we could not read), over any route: a new session may have started on
+        // the id, and our Disc would end it. The entry answers nothing more, but keeps its
+        // refusal and its wait.
         if matches!(h.kind, Kind::ConnectReq | Kind::ConnectAck) {
-            self.entries.retain(|e| e.id != h.session || e.calls.carried_by(rx));
+            for e in self.entries.iter_mut().filter(|e| e.id == h.session && !e.calls.carried_by(rx)) {
+                e.answers = Answers::Nothing;
+                e.own = None;
+                let key = e.key;
+                self.answers.retain(|d| d.key != key);
+            }
         }
         if live == Some(h.session) {
             return false;
@@ -267,6 +277,7 @@ impl Dead {
         };
         let e = &mut self.entries[i];
         let kind = match (h.kind, e.answers) {
+            (Kind::ConnectReq, _) if !e.calls.carried_by(rx) => return false,
             (Kind::ConnectReq, _) if now < e.refuse_until => return true,
             // A new call from the entry's caller.
             (Kind::ConnectReq, _) => {

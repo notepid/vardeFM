@@ -331,10 +331,9 @@ impl Net {
     }
 
     /// Whether station `i` started the burst it just keyed up itself: from the burst
-    /// first, then from its link's state after `poll`. A closed session's burst is an
-    /// answer if one was due when `poll` ran (`answer_due`), else the ABORT's own Disc.
-    /// Any other burst sent while the link is not `Sending` must be a parting `Disc`
-    /// from an idle link. Anything else panics.
+    /// first, then from its link's state after `poll`. An ended session's burst is an
+    /// answer if one was due when `poll` ran (`answer_due`), else its own Disc. Any
+    /// other burst sent while the link is not `Sending` panics.
     fn initiated(&self, i: usize, header: &Header, repeat: bool, answer_due: bool) -> bool {
         if repeat {
             return false;
@@ -351,10 +350,7 @@ impl Net {
                 return initiated;
             }
         }
-        match (header.kind, state) {
-            (Kind::Disc, State::Idle) => true,
-            (kind, _) => panic!("{} sent a {kind:?} while not sending", self.nodes[i].name),
-        }
+        panic!("{} sent a {:?} while not sending", self.nodes[i].name, header.kind)
     }
 
     fn tick(&mut self) {

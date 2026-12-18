@@ -147,3 +147,91 @@ fn a_later_end_does_not_shorten_an_earlier_discs_wait() {
         next.0
     );
 }
+
+/// A link with `mycall`, listening, on a narrow direct channel.
+fn bare_link(mycall: &str, seed: u32) -> Link {
+    let mut link = Link::new(Arc::new(Modem::new(OfdmParams::narrow(), 0.1)), LinkConfig::default(), seed);
+    link.set_mycalls(vec![mycall.into()]);
+    link.set_listen(true);
+    link
+}
+
+/// A connect attempt ended by DISCONNECT, or by the busy timeout, after its ConnectReq
+/// went out answers a late ConnectAck with a Disc (#86), as one ended by ABORT does.
+#[test]
+fn a_connect_attempt_ended_by_disconnect_or_the_busy_timeout_answers_a_late_connect_ack() {
+    for busy in [false, true] {
+        let mut link = bare_link("LA1AAA", 872);
+        link.connect(0.0, "LA1AAA", "LA2BBB", &[]).unwrap();
+        let b = link.poll(0.0, false).expect("no ConnectReq");
+        let id = b.header.session;
+        let end = link.modem.burst_seconds(b.header.level, b.header.ncw as usize) as f64;
+        link.tx_done(end);
+        let mut t = end;
+        if busy {
+            while !matches!(link.state, State::Idle) {
+                t += 0.1;
+                assert!(t < 600.0, "the busy timeout never ended the attempt");
+                assert!(link.poll(t, true).is_none());
+            }
+        } else {
+            link.disconnect(t);
+        }
+        assert!(matches!(link.state, State::Idle), "busy {busy}: still connecting");
+        let t = t + 1.0;
+        link.on_burst(t, &connect_burst(Kind::ConnectAck, id, ("LA1AAA", "LA2BBB"), &[], false, 0));
+        let got = link.poll(t + link.config().turnaround_s, false).map(|b| (b.header.kind, b.header.session));
+        assert_eq!(got, Some((Kind::Disc, id)), "busy {busy}");
+    }
+}
+
+/// A connect burst on an aborted call's id whose call signs cannot be read stops the
+/// answers but not the refusal: the caller's next readable retry is still refused.
+#[test]
+fn an_unreadable_retry_does_not_end_the_refusal_of_an_aborted_call() {
+    let mut link = bare_link("LA2BBB", 873);
+    let call = connect_burst(Kind::ConnectReq, 7, ("LA1AAA", "LA2BBB"), &[], false, 0);
+    link.on_burst(0.0, &call);
+    link.abort(0.1);
+    let mut unreadable = call.clone();
+    unreadable.payload = vec![None];
+    link.on_burst(2.0, &unreadable);
+    link.on_burst(4.0, &call);
+    let turnaround = link.config().turnaround_s;
+    assert!(link.poll(4.0 + turnaround, false).is_none(), "the retry was answered");
+    assert!(matches!(link.state, State::Idle), "the retry was taken as a new call");
+}
+
+/// An ABORT while our DiscAck to the peer's Disc is on the air leaves an entry that
+/// answers only a repeat of that Disc: the peer has closed, so a later data burst on the
+/// id is another session's, and gets nothing.
+#[test]
+fn an_abort_while_our_disc_ack_is_on_the_air_answers_only_the_peers_disc() {
+    let mut link = bare_link("LA2BBB", 874);
+    let turnaround = link.config().turnaround_s;
+    link.on_burst(0.0, &connect_burst(Kind::ConnectReq, 5, ("LA1AAA", "LA2BBB"), &[], false, 0));
+    let b = link.poll(turnaround, false).expect("no ConnectAck");
+    assert_eq!(b.header.kind, Kind::ConnectAck);
+    let mut t = turnaround + link.modem.burst_seconds(b.header.level, b.header.ncw as usize) as f64;
+    link.tx_done(t);
+    let mut disc = probe(5, false, 0);
+    disc.header.kind = Kind::Disc;
+    t += 0.5;
+    link.on_burst(t, &disc);
+    let b = link.poll(t + turnaround, false).expect("no DiscAck");
+    assert_eq!(b.header.kind, Kind::DiscAck);
+    link.abort(t + turnaround + 0.05);
+    link.tx_done(t + turnaround + link.disc_s());
+    assert!(!answered_with_a_disc(&mut link, 5, t + 5.0), "a later data burst got a Disc");
+}
+
+/// The refusal of an aborted call holds only for its caller: another caller's call on the
+/// same id connects.
+#[test]
+fn another_callers_call_on_a_refused_id_connects() {
+    let mut link = bare_link("LA2BBB", 875);
+    link.on_burst(0.0, &connect_burst(Kind::ConnectReq, 7, ("LA1AAA", "LA2BBB"), &[], false, 0));
+    link.abort(0.1);
+    link.on_burst(2.0, &connect_burst(Kind::ConnectReq, 7, ("LA3CCC", "LA2BBB"), &[], false, 0));
+    assert!(matches!(link.state, State::Connected(_)), "the other caller's call was refused");
+}
