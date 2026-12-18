@@ -476,3 +476,14 @@ fn start_refuses_bad_digipeater_settings() {
     }
     assert!(refused(cfg(&["LA3DDD", "LA4EEE"], 10.0)).is_none());
 }
+
+#[test]
+fn start_refuses_a_doppler_at_or_above_fs_over_2() {
+    let fading = Some("rayleigh:30000".parse::<Fading>().unwrap());
+    let err =
+        SimPair::start(SimPairConfig { a_port: 0, b_port: 0, verbose: false, fading, ..SimPairConfig::default() })
+            .err()
+            .expect("started with a 30 kHz Doppler");
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    assert!(err.to_string().contains("fs/2"), "{err}");
+}

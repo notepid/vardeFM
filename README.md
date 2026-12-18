@@ -103,7 +103,7 @@ vardefm sim-pair --cnr 18 --ppm -40 --record wavs
 |---|---|
 | `--mode narrow\|wide` | mic/speaker audio or 9600 data port |
 | `--cnr <dB>` | carrier-to-noise ratio (omit for no noise) |
-| `--fading <spec>` | flat fading of a mobile or portable path: `rayleigh:<Doppler Hz>` or `rician:<Doppler Hz>:<K dB>`; `--cnr` is then the mean CNR. Each transmission fades independently, which is only realistic above a few Hz of Doppler (fades much shorter than a burst); the squelch stays open through fades |
+| `--fading <spec>` | flat fading of a mobile or portable path: `rayleigh:<Doppler Hz>` or `rician:<Doppler Hz>:<K dB>`, Doppler below 24 kHz (fs/2); `--cnr` is then the mean CNR. Each transmission fades independently, which is only realistic above a few Hz of Doppler (fades much shorter than a burst); the squelch stays open through fades |
 | `--ppm <n>` | sound-card clock error |
 | `--keyup <s>`, `--txdelay <s>` | radio key-up time and the modem's leader (must be longer) |
 | `--a-port`, `--b-port` | command ports (data = +1); defaults 8300 and 8310 |

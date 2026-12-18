@@ -94,6 +94,9 @@ impl fmt::Display for Fading {
 }
 
 /// `rayleigh:<doppler Hz>` or `rician:<doppler Hz>:<K dB>`.
+///
+/// The Doppler must also be below fs/2, which the spec does not know:
+/// [`FmChannelConfig::check`] refuses one at or above it.
 impl FromStr for Fading {
     type Err = String;
 
@@ -202,20 +205,52 @@ impl FmChannelConfig {
             _ => None,
         }
     }
+
+    /// Refuse a configuration that [`transmit`] would panic on. A caller that takes
+    /// any of these values from a user calls this first.
+    pub fn check(&self) -> Result<(), String> {
+        let fs = self.fs;
+        for (name, us) in [("tx_emphasis_us", self.tx_emphasis_us), ("rx_emphasis_us", self.rx_emphasis_us)] {
+            if !us.is_none_or(|us| us.is_finite() && us > 0.0) {
+                return Err(format!("{name} {us:?}: must be a positive time constant"));
+            }
+        }
+        if let Some(f) = &self.fading {
+            if !(f.doppler_hz.is_finite() && f.doppler_hz >= 0.0 && f.doppler_hz < fs / 2.0) {
+                return Err(format!(
+                    "fading Doppler {} Hz: must be from 0 to below fs/2 ({} Hz)",
+                    f.doppler_hz,
+                    fs / 2.0
+                ));
+            }
+            if !f.k_factor.is_finite() {
+                return Err(format!("fading K-factor {}: must be finite", f.k_factor));
+            }
+        }
+        if let Some(t) = &self.ctcss {
+            // A NaN here would make the FM phase NaN for the rest of the carrier.
+            if !(t.hz.is_finite() && t.hz > 0.0 && t.hz < fs / 2.0) {
+                return Err(format!("CTCSS {} Hz: must be between 0 and fs/2", t.hz));
+            }
+            if !(t.deviation_hz.is_finite() && t.deviation_hz >= 0.0) {
+                return Err(format!("CTCSS deviation {} Hz: must be 0 or more", t.deviation_hz));
+            }
+            if !t.phase.is_finite() {
+                return Err(format!("CTCSS phase {}: must be finite", t.phase));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Pass one transmission (audio at `cfg.fs`, full scale = peak deviation) through the channel.
+///
+/// Panics if [`FmChannelConfig::check`] refuses `cfg`.
 pub fn transmit(cfg: &FmChannelConfig, audio: &[f32]) -> Vec<f32> {
+    if let Err(e) = cfg.check() {
+        panic!("{e}");
+    }
     let fs = cfg.fs;
-    for (name, us) in [("tx_emphasis_us", cfg.tx_emphasis_us), ("rx_emphasis_us", cfg.rx_emphasis_us)] {
-        assert!(us.is_none_or(|us| us.is_finite() && us > 0.0), "{name} {us:?}: must be a positive time constant");
-    }
-    if let Some(t) = &cfg.ctcss {
-        // A NaN here would make the FM phase NaN for the rest of the carrier.
-        assert!(t.hz.is_finite() && t.hz > 0.0 && t.hz < fs / 2.0, "CTCSS {} Hz: must be between 0 and fs/2", t.hz);
-        assert!(t.deviation_hz.is_finite() && t.deviation_hz >= 0.0, "CTCSS deviation {} Hz", t.deviation_hz);
-        assert!(t.phase.is_finite(), "CTCSS phase {}", t.phase);
-    }
     let lead = (cfg.lead_silence_s * fs) as usize;
     let trail = (cfg.trail_silence_s * fs) as usize;
     let keyup = (cfg.keyup_delay_s * fs) as usize;
@@ -461,6 +496,36 @@ mod tests {
     #[should_panic(expected = "fs/2")]
     fn aliased_doppler_is_refused() {
         Fading::rayleigh(30_000.0).gains(48_000.0, 10, 1);
+    }
+
+    #[test]
+    fn check_refuses_a_doppler_at_or_above_fs_over_2() {
+        let with = |d: f32| FmChannelConfig { fading: Some(Fading::rayleigh(d)), ..FmChannelConfig::narrow() };
+        assert_eq!(with(23_999.0).check(), Ok(()));
+        let parsed = "rayleigh:30000".parse::<Fading>().unwrap();
+        for cfg in
+            [with(24_000.0), with(f32::INFINITY), FmChannelConfig { fading: Some(parsed), ..FmChannelConfig::narrow() }]
+        {
+            assert!(cfg.check().is_err_and(|e| e.contains("fs/2")), "{:?}", cfg.fading);
+        }
+    }
+
+    #[test]
+    fn check_refuses_what_transmit_panics_on() {
+        let narrow = FmChannelConfig::narrow;
+        let tone = |hz, deviation_hz, phase| Some(Ctcss { hz, deviation_hz, phase });
+        for bad in [
+            FmChannelConfig { tx_emphasis_us: Some(0.0), ..narrow() },
+            FmChannelConfig { rx_emphasis_us: Some(f32::NAN), ..narrow() },
+            FmChannelConfig { fading: Some(Fading { doppler_hz: 5.0, k_factor: f32::NAN }), ..narrow() },
+            FmChannelConfig { ctcss: tone(24_000.0, 300.0, 0.0), ..narrow() },
+            FmChannelConfig { ctcss: tone(100.0, -1.0, 0.0), ..narrow() },
+            FmChannelConfig { ctcss: tone(100.0, 300.0, f32::NAN), ..narrow() },
+        ] {
+            assert!(bad.check().is_err(), "{bad:?}");
+            assert!(std::panic::catch_unwind(|| transmit(&bad, &[0.0; 100])).is_err(), "{bad:?}");
+        }
+        assert_eq!(FmChannelConfig { ctcss: tone(100.0, 300.0, 0.0), ..narrow() }.check(), Ok(()));
     }
 
     #[test]
