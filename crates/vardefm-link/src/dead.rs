@@ -1,0 +1,400 @@
+//! Sessions that have ended (PROTOCOL 3.3). Every way a session ends leaves an entry in
+//! one small table, and one rule answers a later burst of any entry, in our answer slot.
+//! The link asks the table at three points: a burst heard (`on_rx`), a chance to send
+//! (`poll`), and the end of our burst (`tx_done`). It also holds back the bursts we
+//! start ourselves (`holds`).
+
+use super::{Calls, Phase, Route, Session, OFFSET_MOD, RETRY_BACKOFF_S};
+use vardefm_modem::{Burst, Header, Kind, RxBurst};
+
+/// Most entries kept. A new entry evicts the oldest.
+const MAX_ENTRIES: usize = 4;
+
+/// How a session ended.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum End {
+    /// The host's ABORT.
+    Abort,
+    /// The host's DISCONNECT: done (the peer's DiscAck), or while connecting.
+    Disconnect,
+    /// The peer's Disc, answered by our DiscAck.
+    PeerClosed,
+    /// A busy channel held our bursts back for the busy timeout.
+    Dropped,
+    /// Retries used up: the link is lost, or a connect attempt is out of tries.
+    Lost,
+}
+
+/// What an entry still answers.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Answers {
+    /// Every burst, by the answer rule.
+    All,
+    /// Only a repeat of the peer's Disc, with a DiscAck: the peer has closed.
+    Disc,
+    /// Nothing: a call aborted before our ConnectAck went out. Only its refusal counts.
+    Nothing,
+}
+
+/// An entry's times, fixed when it is made: the configuration and the route do not
+/// change after it (see `Link::lifetime`).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Lifetime {
+    /// The peer's link-lost horizon from the end (`Link::peer_horizon_s`).
+    pub(crate) horizon_s: f64,
+    /// How far each answered burst moves the expiry out (`Link::peer_retries_s`).
+    pub(crate) retries_s: f64,
+    /// How many answered bursts may move it out. A peer that cannot hear us gives up
+    /// after `max_retries` + 1 unanswered bursts; one more is a margin. Without a limit,
+    /// a station we cannot tell from the peer would keep the entry for as long as it sends.
+    pub(crate) extends: u32,
+    /// Wait for the DiscAck after our Disc.
+    pub(crate) disc_wait_s: f64,
+    /// How long a busy channel may hold back our own Disc.
+    pub(crate) busy_limit_s: f64,
+}
+
+/// Our own Disc for an entry, due from `at`. `held`: since when a busy channel has held
+/// it back; a clear channel resets it.
+#[derive(Clone, Copy, Debug)]
+struct Own {
+    at: f64,
+    held: Option<f64>,
+}
+
+struct Entry {
+    /// Tells entries apart in `answers` and `on_air`, whatever was evicted meanwhile.
+    key: u32,
+    id: u8,
+    route: Route,
+    calls: Calls,
+    /// Our Disc for the session. It acks only what had reached the host at the end, with
+    /// an empty bitmap, so the peer does not take data we threw away as delivered.
+    disc: Header,
+    answers: Answers,
+    life: Lifetime,
+    until: f64,
+    extends_left: u32,
+    /// Until then a ConnectReq with the entry's calls is a retry of a call we aborted.
+    refuse_until: f64,
+    /// Until then we start no burst of our own: the answer wait after the session's last
+    /// burst or after our Disc to it, over its route, set when that burst ends. A later
+    /// end does not shorten it. The peer's DiscAck ends it with the entry.
+    wait_until: f64,
+    own: Option<Own>,
+}
+
+/// An answer, due in its slot: from `at` to one turnaround after it, busy channel or
+/// not. Its header is fixed when it is made.
+#[derive(Clone, Copy, Debug)]
+struct Due {
+    at: f64,
+    key: u32,
+    header: Header,
+}
+
+/// A burst of an entry on the air, and the wait that follows it.
+#[derive(Clone, Copy, Debug)]
+struct OnAir {
+    key: u32,
+    wait: f64,
+}
+
+pub(crate) struct Dead {
+    turnaround_s: f64,
+    /// Oldest first.
+    entries: Vec<Entry>,
+    answers: Vec<Due>,
+    on_air: Option<OnAir>,
+    next_key: u32,
+}
+
+impl Dead {
+    pub(crate) fn new(turnaround_s: f64) -> Self {
+        Dead { turnaround_s, entries: Vec::new(), answers: Vec::new(), on_air: None, next_key: 0 }
+    }
+
+    fn add(&mut self, id: u8, route: Route, calls: Calls, disc: Header, life: Lifetime, now: f64) -> &mut Entry {
+        if self.entries.len() == MAX_ENTRIES {
+            self.entries.remove(0);
+        }
+        self.next_key = self.next_key.wrapping_add(1);
+        self.entries.push(Entry {
+            key: self.next_key,
+            id,
+            route,
+            calls,
+            disc,
+            answers: Answers::All,
+            life,
+            until: now + life.horizon_s,
+            extends_left: life.extends,
+            refuse_until: f64::NEG_INFINITY,
+            wait_until: f64::NEG_INFINITY,
+            own: None,
+        });
+        self.entries.last_mut().unwrap()
+    }
+
+    /// The session `s` has ended. `after_tx_s`: the wait after its burst on the air, if
+    /// any (`Link::after_tx_s`).
+    pub(crate) fn on_end(&mut self, now: f64, s: &Session, end: End, life: Lifetime, after_tx_s: f64) {
+        let disc = Header {
+            kind: Kind::Disc,
+            session: s.id,
+            req_level: s.req_level,
+            burst_id: (s.burst_id + 1) % 8,
+            ack_burst: s.ack_burst,
+            ack_offset: (s.rx_next % OFFSET_MOD) as u32,
+            flags: s.route.out_flags(),
+            ..Header::default()
+        };
+        let e = self.add(s.id, s.route.clone(), s.calls(), disc, life, now);
+        let key = e.key;
+        // Only a called station refuses anything: a caller's own aborted call is never
+        // retried at it.
+        if end == End::Abort && !s.route.caller {
+            e.refuse_until = s.call_until;
+            e.until = e.until.max(s.call_until);
+        }
+        // An ABORT before our ConnectAck went out: the caller has never heard us.
+        if !s.answered {
+            e.answers = Answers::Nothing;
+            e.until = s.call_until;
+            return;
+        }
+        let (mut due, mut on_air) = (None, None);
+        match (end, s.phase) {
+            (End::PeerClosed, _) => e.answers = Answers::Disc,
+            (End::Dropped, _) => e.own = Some(Own { at: now, held: Some(now) }),
+            (End::Abort, phase) => {
+                // The session's next burst goes as the Disc, at its own time. If the peer
+                // has had a DISCONNECT's Disc, none of our own goes, but an answer due
+                // still goes as a Disc: the peer's burst shows it missed DISCONNECT's.
+                let at = match phase {
+                    Phase::Respond { at, kind: Kind::DiscAck, .. } => {
+                        e.answers = Answers::Disc;
+                        due = Some((at, Kind::DiscAck));
+                        None
+                    }
+                    // A repeated ConnectAck: the caller is still connecting, and would
+                    // ignore a Disc. Its retries are refused.
+                    Phase::Respond { kind: Kind::ConnectAck, initiated: false, .. } => None,
+                    // Our own Disc stays as a fallback, in case the answer misses its slot.
+                    Phase::Respond { at, initiated: false, .. } => {
+                        due = Some((at, Kind::Disc));
+                        Some(at)
+                    }
+                    // A direct session's Data retry may be waiting out its retry slots,
+                    // which the Disc does not have.
+                    Phase::Respond { at, .. } if s.route.hops() == 0 => Some(at.min(now + RETRY_BACKOFF_S)),
+                    Phase::Respond { at, .. } => Some(at),
+                    Phase::Sending { kind, .. } => {
+                        on_air = Some(OnAir { key, wait: after_tx_s });
+                        (kind != Kind::DiscAck).then_some(now)
+                    }
+                    Phase::Wait { deadline, .. } => {
+                        e.wait_until = deadline;
+                        Some(now)
+                    }
+                    Phase::Idle => Some(now),
+                };
+                if s.disc_tries == 0 {
+                    e.own = at.map(|at| Own { at, held: None });
+                }
+            }
+            (End::Disconnect | End::Lost, _) => {}
+        }
+        if let Some((at, kind)) = due {
+            self.answers.push(Due { at, key, header: Header { kind, ..disc } });
+        }
+        self.on_air = on_air.or(self.on_air);
+    }
+
+    /// A connect attempt whose ConnectReqs went out has ended (#86): a late ConnectAck gets
+    /// a Disc. `on_air`: the wait after the ConnectReq on the air, if one is.
+    pub(crate) fn on_connect_end(&mut self, now: f64, id: u8, calls: Calls, life: Lifetime, on_air: Option<f64>) {
+        let route = Route { digis: calls.path.clone(), caller: true };
+        let disc = Header { kind: Kind::Disc, session: id, flags: route.out_flags(), ..Header::default() };
+        let key = self.add(id, route, calls, disc, life, now).key;
+        if let Some(wait) = on_air {
+            self.on_air = Some(OnAir { key, wait });
+        }
+    }
+
+    /// Handles a burst of an entry, if `rx` is one, and returns true. A burst of our live
+    /// session `live` on the same id is the live session's.
+    pub(crate) fn on_rx(&mut self, now: f64, rx: &RxBurst, live: Option<u8>) -> bool {
+        self.entries.retain(|e| now <= e.until);
+        let h = rx.header;
+        // A connect burst on an entry's id that is not its session's (other calls or path,
+        // or calls we could not read), over any route: a new session has started on the
+        // id, and our Disc would end it.
+        if matches!(h.kind, Kind::ConnectReq | Kind::ConnectAck) {
+            self.entries.retain(|e| e.id != h.session || e.calls.carried_by(rx));
+        }
+        if live == Some(h.session) {
+            return false;
+        }
+        let Some(i) = self.entries.iter().rposition(|e| e.id == h.session && e.route.accepts(&h)) else {
+            return false;
+        };
+        let e = &mut self.entries[i];
+        let kind = match (h.kind, e.answers) {
+            (Kind::ConnectReq, _) if now < e.refuse_until => return true,
+            // A new call from the entry's caller.
+            (Kind::ConnectReq, _) => {
+                self.entries.remove(i);
+                return false;
+            }
+            (_, Answers::Nothing) => return false,
+            // The peer has closed.
+            (Kind::DiscAck, _) => {
+                self.entries.remove(i);
+                return true;
+            }
+            (Kind::Disc, _) => {
+                e.answers = Answers::Disc;
+                e.own = None;
+                Kind::DiscAck
+            }
+            (_, Answers::Disc) => return false,
+            // The peer is still in the session, and stays for its retries at most.
+            _ => {
+                if e.extends_left > 0 {
+                    e.extends_left -= 1;
+                    e.until = e.until.max(now + e.life.retries_s);
+                }
+                Kind::Disc
+            }
+        };
+        let (key, header) = (e.key, Header { kind, ..e.disc });
+        self.answers.retain(|d| d.key != key);
+        self.answers.push(Due { at: now + self.turnaround_s, key, header });
+        true
+    }
+
+    /// True while an entry holds back a burst we would start ourselves: an answer or our
+    /// own Disc is still to go, or an entry's wait runs.
+    pub(crate) fn holds(&self, now: f64) -> bool {
+        !self.answers.is_empty() || self.entries.iter().any(|e| e.own.is_some() || now < e.wait_until)
+    }
+
+    /// A burst to send now for an entry. `live_quiet`: our live session, if any, has
+    /// nothing on hand that our own Disc would get in the way of.
+    ///
+    /// An answer goes in its slot, busy channel or not, and is dropped once its slot has
+    /// passed. Our own Disc goes once the channel is clear, no entry waits and no answer
+    /// is due; an answer Disc to its entry takes its place. It is dropped once a busy
+    /// channel has held it back for `busy_limit_s`, or with its entry.
+    pub(crate) fn poll(&mut self, now: f64, busy: bool, live_quiet: bool) -> Option<Burst> {
+        self.entries.retain(|e| now <= e.until);
+        let (turnaround, entries) = (self.turnaround_s, &self.entries);
+        self.answers.retain(|d| now - d.at <= turnaround && entries.iter().any(|e| e.key == d.key));
+        let first = (0..self.answers.len()).min_by(|&i, &j| self.answers[i].at.total_cmp(&self.answers[j].at));
+        if let Some(i) = first.filter(|&i| self.answers[i].at <= now) {
+            let d = self.answers.remove(i);
+            let e = self.entries.iter_mut().find(|e| e.key == d.key)?;
+            let wait = if d.header.kind == Kind::Disc { e.life.disc_wait_s } else { 0.0 };
+            if d.header.kind == Kind::Disc {
+                e.own = None;
+            }
+            return Some(self.send(d.key, d.header, wait));
+        }
+        let waits = !self.answers.is_empty() || self.entries.iter().any(|e| now < e.wait_until);
+        let mut out = None;
+        for e in &mut self.entries {
+            let Some(own) = e.own.as_mut().filter(|o| now >= o.at) else { continue };
+            if !busy {
+                own.held = None;
+                if !waits && live_quiet && out.is_none() {
+                    e.own = None;
+                    out = Some((e.key, e.disc, e.life.disc_wait_s));
+                }
+            } else if now - *own.held.get_or_insert(now) > e.life.busy_limit_s {
+                e.own = None;
+            }
+        }
+        out.map(|(key, header, wait)| self.send(key, header, wait))
+    }
+
+    fn send(&mut self, key: u32, header: Header, wait: f64) -> Burst {
+        self.on_air = Some(OnAir { key, wait });
+        Burst { header, payload: Vec::new() }
+    }
+
+    /// Our burst has ended. Returns true if it was an entry's: the live session's timers
+    /// are not its.
+    pub(crate) fn tx_done(&mut self, now: f64) -> bool {
+        let Some(a) = self.on_air.take() else { return false };
+        if let Some(e) = self.entries.iter_mut().find(|e| e.key == a.key) {
+            e.wait_until = e.wait_until.max(now + a.wait);
+        }
+        true
+    }
+
+    /// True while a burst of an entry is still to go or on the air.
+    pub(crate) fn pending(&self) -> bool {
+        !self.answers.is_empty() || self.on_air.is_some() || self.entries.iter().any(|e| e.own.is_some())
+    }
+
+    /// True if an answer is due now, and goes at the next `poll`.
+    #[cfg(test)]
+    pub(crate) fn answer_due(&self, now: f64) -> bool {
+        self.answers.iter().any(|d| now >= d.at && now - d.at <= self.turnaround_s)
+    }
+
+    /// True if the burst on the air is an entry's.
+    #[cfg(test)]
+    pub(crate) fn on_air(&self) -> bool {
+        self.on_air.is_some()
+    }
+
+    /// The expiry of the newest entry for session `id`, if it answers every burst.
+    #[cfg(test)]
+    pub(crate) fn until(&self, id: u8) -> Option<f64> {
+        self.entries.iter().rev().find(|e| e.id == id && e.answers == Answers::All).map(|e| e.until)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::from_peer;
+
+    const TURNAROUND: f64 = 0.3;
+
+    /// A table with an entry for each of `ids`, connect attempts of ours that ended at 0 s.
+    fn table(ids: &[u8]) -> Dead {
+        let mut dead = Dead::new(TURNAROUND);
+        let life = Lifetime { horizon_s: 100.0, retries_s: 50.0, extends: 3, disc_wait_s: 1.2, busy_limit_s: 60.0 };
+        for &id in ids {
+            let calls = Calls { caller: "LA1AAA".into(), called: "LA2BBB".into(), path: Vec::new() };
+            dead.on_connect_end(0.0, id, calls, life, None);
+        }
+        dead
+    }
+
+    /// What `dead` sends at `now` on a clear channel, put on the air until `now` + 0.2 s.
+    fn sent(dead: &mut Dead, now: f64) -> Option<(Kind, u8)> {
+        let b = dead.poll(now, false, true)?;
+        dead.tx_done(now + 0.2);
+        Some((b.header.kind, b.header.session))
+    }
+
+    #[test]
+    fn answers_to_two_entries_do_not_drop_each_other() {
+        let mut dead = table(&[5, 7]);
+        assert!(dead.on_rx(1.0, &from_peer(Kind::Disc, 7), None));
+        assert!(dead.on_rx(1.1, &from_peer(Kind::Data, 5), None));
+        assert_eq!(sent(&mut dead, 1.0 + TURNAROUND), Some((Kind::DiscAck, 7)));
+        assert_eq!(sent(&mut dead, 1.1 + TURNAROUND + 0.2), Some((Kind::Disc, 5)));
+    }
+
+    #[test]
+    fn a_new_entry_evicts_the_oldest() {
+        let mut dead = table(&[1, 2, 3, 4, 5]);
+        assert!(!dead.on_rx(1.0, &from_peer(Kind::Data, 1), None), "the oldest entry was kept");
+        assert!(dead.on_rx(1.0, &from_peer(Kind::Data, 2), None));
+    }
+}

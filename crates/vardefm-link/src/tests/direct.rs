@@ -173,8 +173,8 @@ fn longer_resend_of_a_stored_segment_is_kept() {
 
 #[test]
 fn closed_session_answers_only_its_peers_disc() {
-    // The caller did not hear our DiscAck and sends its Disc again. We answer with the
-    // session's own flags, and only a Disc that came the session's way.
+    // The caller did not hear our DiscAck and sends its Disc again. We answer in our
+    // slot with the session's own flags, and only a Disc that came the session's way.
     for (digis, peer, own_flags) in [(&[][..], (false, 0), 0), (&["LA3DDD"][..], (false, 2), FLAG_ROUTED | FLAG_UP)] {
         let mut net = Net::chain(42, 0.0, digis, LinkConfig::default());
         let b = net.b();
@@ -186,16 +186,18 @@ fn closed_session_answers_only_its_peers_disc() {
         net.run_until(120.0, |n| n.both_idle());
         let now = net.now + 1.0;
         let link = &mut net.nodes[b].node.link;
+        let slot = now + link.config().turnaround_s;
         let disc = |(up, route): (bool, u8)| RxBurst {
             header: Header { kind: Kind::Disc, ..probe(id, up, route).header },
             ..probe(id, up, route)
         };
         for other in all_but(peer) {
             link.on_burst(now, &disc(other));
-            assert!(link.poll(now, false).is_none(), "via {digis:?}: answered {other:?}");
+            assert!(link.poll(slot, false).is_none(), "via {digis:?}: answered {other:?}");
         }
         link.on_burst(now, &disc(peer));
-        let ack = link.poll(now, false).expect("answers its peer's Disc");
+        assert!(link.poll(now, false).is_none(), "via {digis:?}: answered before the slot");
+        let ack = link.poll(slot, false).expect("answers its peer's Disc");
         assert_eq!(
             (ack.header.kind, ack.header.session, ack.header.flags),
             (Kind::DiscAck, id, own_flags),
