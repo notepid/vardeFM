@@ -258,8 +258,8 @@ mod tests {
     const BURST_AT: usize = 20 * CHUNK;
 
     /// `busy()` follows the BUSY lines, and a decoded burst's `end_sample` is on the
-    /// `rx_position()` clock: after the burst's start, and no later than what has been
-    /// heard when it is returned.
+    /// `rx_position()` clock: after the burst's start, and at most ncp/2 past what has
+    /// been heard when it is returned (a burst is returned once its last FFT window is in).
     #[test]
     fn busy_follows_the_busy_lines() {
         let mut st = station();
@@ -269,7 +269,7 @@ mod tests {
             for b in st.rx_audio(step as f64 * 0.01, chunk) {
                 decoded += 1;
                 assert!(
-                    b.end_sample <= st.rx_position(),
+                    b.end_sample <= st.rx_position() + (OfdmParams::narrow().ncp / 2) as u64,
                     "step {step}: ends at {} after {}",
                     b.end_sample,
                     st.rx_position()

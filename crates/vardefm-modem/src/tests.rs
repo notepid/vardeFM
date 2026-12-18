@@ -412,8 +412,18 @@ fn a_burst_is_received_as_soon_as_its_audio_is_in() {
             let tail = audio.len() - m.ofdm.p.symbol_len();
             let mut rx = Receiver::new(m.clone());
             let mut got: Vec<RxBurst> = audio[..tail].chunks(480).flat_map(|c| rx.push(c)).collect();
-            got.extend(audio[tail..].chunks(1).flat_map(|c| rx.push(c)));
+            let mut heard = None;
+            for c in audio[tail..].chunks(1) {
+                let new = rx.push(c);
+                if !new.is_empty() && heard.is_none() {
+                    heard = Some(rx.position());
+                }
+                got.extend(new);
+            }
             assert_eq!(got.len(), 1, "{mode} {:?}: not received by the end of its audio", b.header.kind);
+            // `end_sample` may lie ahead of what has been heard, by no more than ncp/2.
+            let (at, heard) = (got[0].end_sample, heard.unwrap());
+            assert!(at <= heard + (m.ofdm.p.ncp / 2) as u64, "{mode}: ends at {at}, returned at {heard}");
         }
     }
 }
