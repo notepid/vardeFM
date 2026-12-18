@@ -222,10 +222,18 @@ impl PlayoutClock {
     }
 }
 
+/// Upper limit on the output delay believed from the audio system. Real delays are far
+/// below it (PipeWire about 50 ms at most, Bluetooth a few hundred ms). It keeps a bogus
+/// report from holding `consumed()` back, which would keep PTT on.
+const MAX_DELAY_MS: u64 = 1000;
+
 /// The output delay of a callback in device frames: from `callback` to `playback`,
-/// or 0 if the audio system gives a playback time that is not later.
+/// or 0 if the audio system gives a playback time that is not later. At most
+/// [`MAX_DELAY_MS`].
 fn delay_frames(callback: cpal::StreamInstant, playback: cpal::StreamInstant, rate: u32) -> u64 {
-    playback.checked_duration_since(callback).map_or(0, |d| (d.as_secs_f64() * rate as f64).round() as u64)
+    let frames =
+        playback.checked_duration_since(callback).map_or(0, |d| (d.as_secs_f64() * rate as f64).round() as u64);
+    frames.min(rate as u64 * MAX_DELAY_MS / 1000)
 }
 
 /// Capture: 48 kHz mono chunks arrive on `rx`.
@@ -407,7 +415,8 @@ impl AudioOut {
     /// as PipeWire, or WASAPI's own latency) has passed since it was handed over, so PTT
     /// timing measured from here covers it. It is updated once per period, so it lags
     /// the real playout by up to one period (20 ms). If an audio system reports no
-    /// delay, samples count as played one period after they were handed over.
+    /// delay, samples count as played one period after they were handed over; a
+    /// reported delay over 1 s is taken as 1 s.
     pub fn consumed(&self) -> u64 {
         self.consumed.load(Ordering::Acquire)
     }
@@ -572,6 +581,14 @@ mod tests {
         assert_eq!(delay_frames(t(1_000_000_000), t(1_020_000_000), 48_000), 960);
         assert_eq!(delay_frames(t(1_000_000_000), t(1_000_000_000), 48_000), 0);
         assert_eq!(delay_frames(t(1_000_000_000), t(990_000_000), 48_000), 0);
+    }
+
+    #[test]
+    fn delay_frames_is_capped_at_one_second() {
+        let t = |ns| cpal::StreamInstant::from_nanos(ns);
+        assert_eq!(delay_frames(t(1_000_000_000), t(6_000_000_000), 48_000), 48_000);
+        assert_eq!(delay_frames(t(1_000_000_000), t(2_000_000_000), 44_100), 44_100);
+        assert_eq!(delay_frames(t(1_000_000_000), t(1_300_000_000), 48_000), 14_400);
     }
 
     #[test]
