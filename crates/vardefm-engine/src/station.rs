@@ -228,8 +228,13 @@ mod tests {
 
     const CHUNK: usize = 480;
 
+    /// Parameters of both the station under test and the station it hears.
+    fn params() -> OfdmParams {
+        OfdmParams::narrow()
+    }
+
     fn station() -> Station {
-        Station::new("A", Arc::new(Modem::new(OfdmParams::narrow(), 0.15)), LinkConfig::default(), 1)
+        Station::new("A", Arc::new(Modem::new(params(), 0.15)), LinkConfig::default(), 1)
     }
 
     fn lines(st: &mut Station) -> Vec<String> {
@@ -245,7 +250,7 @@ mod tests {
     /// Silence, then a burst from another station starting at `BURST_AT`, then
     /// silence; whole chunks.
     fn air() -> Vec<f32> {
-        let other = Modem::new(OfdmParams::narrow(), 0.15);
+        let other = Modem::new(params(), 0.15);
         let level = 2;
         let header = Header { kind: Kind::Data, session: 0x33, level, ncw: 1, ..Header::default() };
         let burst = other.modulate(&Burst { header, payload: vec![vec![0x5a; Modem::payload_bytes(level)]] });
@@ -269,7 +274,7 @@ mod tests {
             for b in st.rx_audio(step as f64 * 0.01, chunk) {
                 decoded += 1;
                 assert!(
-                    b.end_sample <= st.rx_position() + (OfdmParams::narrow().ncp / 2) as u64,
+                    b.end_sample <= st.rx_position() + (params().ncp / 2) as u64,
                     "step {step}: ends at {} after {}",
                     b.end_sample,
                     st.rx_position()

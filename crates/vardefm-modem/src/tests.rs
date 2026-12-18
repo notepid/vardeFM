@@ -405,25 +405,33 @@ fn a_burst_is_received_as_soon_as_its_audio_is_in() {
         let mut ack = burst(0, 0, 7);
         ack.header.kind = Kind::DiscAck;
         for b in [burst(2, 1, 6), ack] {
+            let kind = b.header.kind;
+            // Too quiet for the busy detector (-50 dBFS), so only the receiver's hold
+            // keeps it busy after the burst is returned.
+            let scale = 10f32.powf(-50.0 / 20.0) / m.tx_rms(b.header.level);
             let mut audio = vec![0.0; 9600];
-            audio.extend(m.modulate(&b));
+            audio.extend(m.modulate(&b).iter().map(|x| x * scale));
             // The last symbol one sample at a time: a receiver that waits too long
             // misses the end of the audio, one that demodulates too soon drops the burst.
             let tail = audio.len() - m.ofdm.p.symbol_len();
             let mut rx = Receiver::new(m.clone());
             let mut got: Vec<RxBurst> = audio[..tail].chunks(480).flat_map(|c| rx.push(c)).collect();
-            let mut heard = None;
+            let (mut heard, mut clear) = (None, Vec::new());
             for c in audio[tail..].chunks(1) {
                 let new = rx.push(c);
                 if !new.is_empty() && heard.is_none() {
                     heard = Some(rx.position());
                 }
                 got.extend(new);
+                if heard.is_some() && !rx.busy() {
+                    clear.push(rx.position());
+                }
             }
-            assert_eq!(got.len(), 1, "{mode} {:?}: not received by the end of its audio", b.header.kind);
-            // `end_sample` may lie ahead of what has been heard, by no more than ncp/2.
+            assert_eq!(got.len(), 1, "{mode} {kind:?}: not received by the end of its audio");
+            // Returned once the last FFT window is in, ncp/2 before the burst's end.
             let (at, heard) = (got[0].end_sample, heard.unwrap());
-            assert!(at <= heard + (m.ofdm.p.ncp / 2) as u64, "{mode}: ends at {at}, returned at {heard}");
+            assert_eq!(at, heard + (m.ofdm.p.ncp / 2) as u64, "{mode} {kind:?}: ends at {at}, returned at {heard}");
+            assert!(clear.iter().all(|&t| t >= at), "{mode} {kind:?}: clear at {clear:?}, ends at {at}");
         }
     }
 }
