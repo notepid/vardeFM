@@ -5,7 +5,7 @@ use super::*;
 /// The called station's session id, once B has taken A's call.
 fn called_id(net: &Net) -> u8 {
     match &net.nodes[net.b()].node.link.state {
-        State::Connected(s) | State::Aborting(s) => s.id,
+        State::Connected(s) => s.id,
         _ => panic!("B has no session"),
     }
 }
@@ -37,8 +37,8 @@ fn an_aborted_call_is_not_taken_again_while_listening() {
 }
 
 /// As above, but B's ConnectAck went out and was lost, so the caller, still connecting,
-/// retries: B answers those retries with its Discs (which a station still connecting
-/// ignores), and after them still does not take the call again.
+/// retries. B sends its ABORT's one Disc (which a station still connecting ignores),
+/// does not answer the retries, and does not take the call again.
 #[test]
 fn an_aborted_call_is_not_taken_again_after_its_discs() {
     let cfg = LinkConfig { connect_attempts: 10, ..LinkConfig::default() };
@@ -54,13 +54,37 @@ fn an_aborted_call_is_not_taken_again_after_its_discs() {
     net.nodes[b].node.link.abort(t0);
     net.run_until(300.0, |n| n.nodes[A].node.link.is_idle() || n.both_connected());
     let discs = sent_by(&net, b, Kind::Disc, t0);
-    assert!(!discs.is_empty() && discs.len() <= 4, "B's Discs at {discs:.2?}");
+    assert_eq!(discs.len(), 1, "B's Discs at {discs:.2?}");
     let again: Vec<_> = net.nodes[b].events[ev0..]
         .iter()
         .filter(|e| matches!(e, LinkEvent::Connected { .. } | LinkEvent::Pending))
         .collect();
     assert!(again.is_empty(), "B took the aborted call again: {again:?}");
     assert!(sent_by(&net, b, Kind::ConnectAck, t0).is_empty(), "B sent a ConnectAck after ABORT");
+}
+
+/// As above, but B ABORTs while its repeated ConnectAck, the answer to A's retry, is due.
+/// A is still connecting and would ignore a Disc, so that slot goes unused: B sends
+/// nothing after the ABORT.
+#[test]
+fn an_abort_while_a_repeated_connect_ack_is_due_sends_nothing() {
+    let cfg = LinkConfig { connect_attempts: 10, ..LinkConfig::default() };
+    let mut net = Net::chain(323, 0.0, &[], cfg);
+    let b = net.b();
+    net.nodes[A].node.link.connect(0.0, "LA1AAA", "LA2BBB-1", &[]).unwrap();
+    net.lose_next = Some((b, A));
+    let repeat_due = |n: &Net| {
+        n.lose_next.is_none()
+            && matches!(&n.nodes[b].node.link.state,
+                State::Connected(s) if s.answered && matches!(s.phase, Phase::Respond { kind: Kind::ConnectAck, .. }))
+    };
+    net.run_until(30.0, repeat_due);
+    assert!(repeat_due(&net), "B's repeated ConnectAck never came due");
+    let t0 = net.now;
+    net.nodes[b].node.link.abort(t0);
+    net.run_until(300.0, |n| n.nodes[A].node.link.is_idle() || n.both_connected());
+    let sent: Vec<_> = net.sent.iter().filter(|&&(from, start, ..)| from == b && start >= t0).collect();
+    assert!(sent.is_empty(), "B sent after its ABORT: {sent:.2?}");
 }
 
 /// B ABORTs A's call before answering it. Within the call window a ConnectReq with the

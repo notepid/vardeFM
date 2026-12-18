@@ -2,9 +2,9 @@
 
 use super::session::{expand, merge};
 use super::wire::{has_void, parse_calls, without_voids};
-use super::{level_by_snr, norm_call, Link, LinkEvent, Phase, Route, Session, State, SEGMENT_HEADER};
+use super::{level_by_snr, norm_call, End, Link, LinkEvent, Phase, Route, Session, State, SEGMENT_HEADER};
 use std::collections::{BTreeMap, VecDeque};
-use vardefm_modem::{Burst, Header, Kind, RxBurst, FLAG_POLL};
+use vardefm_modem::{Kind, RxBurst, FLAG_POLL};
 
 impl Link {
     fn level_for(&self, rx: &RxBurst) -> u8 {
@@ -29,26 +29,19 @@ impl Link {
         self.stats.codewords_failed += rx.payload.iter().filter(|p| p.is_none()).count() as u64;
         let req = self.level_for(rx);
         let turnaround = self.cfg.turnaround_s;
+        let live = match &self.state {
+            State::Idle => None,
+            State::Connecting { session, .. } => Some(*session),
+            State::Connected(s) => Some(s.id),
+        };
+        if self.dead.on_rx(now, rx, live) {
+            return;
+        }
 
         match &mut self.state {
             State::Idle => {
                 if h.kind == Kind::ConnectReq {
                     self.on_connect_req(now, rx, req);
-                } else if h.kind == Kind::Disc {
-                    // Peer did not hear our DiscAck: answer again.
-                    if let Some(c) = &self.closed {
-                        if c.id == h.session && c.route.accepts(&h) {
-                            self.oneshot = Some(Burst {
-                                header: Header {
-                                    kind: Kind::DiscAck,
-                                    session: h.session,
-                                    flags: c.route.out_flags(),
-                                    ..Header::default()
-                                },
-                                payload: Vec::new(),
-                            });
-                        }
-                    }
                 }
             }
             State::Connecting { session, mycall, target, digis, .. } => {
@@ -72,7 +65,7 @@ impl Link {
                 s.phase = Phase::Wait { deadline: now + wait, retry: false };
                 self.state = State::Connected(Box::new(s));
             }
-            State::Connected(s) | State::Aborting(s) => {
+            State::Connected(s) => {
                 if h.session != s.id || !s.route.accepts(&h) {
                     return;
                 }
@@ -81,10 +74,7 @@ impl Link {
                         // Our ConnectAck was lost; send it again. Only to our caller: a
                         // request naming other stations or another path is another
                         // caller's that happens to use our session id.
-                        let ours = parse_calls(rx).is_some_and(|(src, dst, digis)| {
-                            src == s.remote && dst == norm_call(&s.local) && digis == s.route.digis
-                        });
-                        if !ours {
+                        if !s.calls().carried_by(rx) {
                             return;
                         }
                         s.last_heard = now;
@@ -107,17 +97,6 @@ impl Link {
             return;
         }
         let Some(local) = self.mycalls.iter().find(|c| norm_call(c) == dst).cloned() else { return };
-        // The caller of a call we aborted, still retrying within its call window.
-        let aborted = self.refused.as_ref().is_some_and(|r| {
-            r.call.id == rx.header.session
-                && r.call.remote == src
-                && norm_call(&r.call.local) == dst
-                && r.call.route == route
-                && now < r.until
-        });
-        if aborted {
-            return;
-        }
         self.events.push(LinkEvent::Pending);
         self.events.push(LinkEvent::Connected { source: src.clone(), destination: local.clone() });
         // The caller has not heard us yet, so its requested level is just a default.
@@ -170,16 +149,14 @@ impl Link {
             last_heard: now,
             ack_until: f64::NEG_INFINITY,
             call_until: f64::NEG_INFINITY,
-            abort_until: f64::INFINITY,
         }
     }
 
     fn on_session_burst(&mut self, now: f64, rx: &RxBurst, req: u8) {
         let h = rx.header;
         let turnaround = self.cfg.turnaround_s;
-        let aborting = matches!(self.state, State::Aborting(_));
         self.held_since = None;
-        let (State::Connected(s) | State::Aborting(s)) = &mut self.state else { return };
+        let State::Connected(s) = &mut self.state else { return };
         s.last_heard = now;
         s.ack_until = f64::NEG_INFINITY;
         s.retries = 0;
@@ -204,43 +181,39 @@ impl Link {
         }
         s.delivered.retain(|&(_, end)| end > s.tx_base);
 
-        // Data from the peer. After ABORT it is neither kept nor acked: the Disc acks only
-        // what was acked before, so the peer does not take data we threw away as
-        // delivered.
+        // Data from the peer.
         let mut delivered = Vec::new();
-        if !aborting {
-            let mut bitmap = 0u32;
-            for (i, cw) in rx.payload.iter().enumerate() {
-                let Some(cw) = cw else { continue };
-                bitmap |= 1 << i;
-                let off = u32::from_be_bytes([0, cw[0], cw[1], cw[2]]);
-                let len = (cw[3] as usize).min(cw.len() - SEGMENT_HEADER);
-                let start = expand(off, s.rx_next);
-                let data = &cw[SEGMENT_HEADER..SEGMENT_HEADER + len];
-                if start + len as u64 > s.rx_next && len > 0 {
-                    // A resend at another level can start at the same offset and hold more
-                    // bytes. We acknowledge it, so the sender will not send those bytes
-                    // again: keep the longer copy.
-                    let kept = s.rx_ooo.entry(start).or_default();
-                    if data.len() > kept.len() {
-                        *kept = data.to_vec();
-                    }
+        let mut bitmap = 0u32;
+        for (i, cw) in rx.payload.iter().enumerate() {
+            let Some(cw) = cw else { continue };
+            bitmap |= 1 << i;
+            let off = u32::from_be_bytes([0, cw[0], cw[1], cw[2]]);
+            let len = (cw[3] as usize).min(cw.len() - SEGMENT_HEADER);
+            let start = expand(off, s.rx_next);
+            let data = &cw[SEGMENT_HEADER..SEGMENT_HEADER + len];
+            if start + len as u64 > s.rx_next && len > 0 {
+                // A resend at another level can start at the same offset and hold more
+                // bytes. We acknowledge it, so the sender will not send those bytes
+                // again: keep the longer copy.
+                let kept = s.rx_ooo.entry(start).or_default();
+                if data.len() > kept.len() {
+                    *kept = data.to_vec();
                 }
             }
-            while let Some((&start, _)) = s.rx_ooo.iter().next() {
-                if start > s.rx_next {
-                    break;
-                }
-                let data = s.rx_ooo.remove(&start).unwrap();
-                let end = start + data.len() as u64;
-                if end > s.rx_next {
-                    delivered.extend_from_slice(&data[(s.rx_next - start) as usize..]);
-                    s.rx_next = end;
-                }
-            }
-            s.ack_burst = h.burst_id;
-            s.ack_bitmap = bitmap;
         }
+        while let Some((&start, _)) = s.rx_ooo.iter().next() {
+            if start > s.rx_next {
+                break;
+            }
+            let data = s.rx_ooo.remove(&start).unwrap();
+            let end = start + data.len() as u64;
+            if end > s.rx_next {
+                delivered.extend_from_slice(&data[(s.rx_next - start) as usize..]);
+                s.rx_next = end;
+            }
+        }
+        s.ack_burst = h.burst_id;
+        s.ack_bitmap = bitmap;
 
         match h.kind {
             Kind::Disc => {
@@ -252,13 +225,9 @@ impl Link {
                     if !delivered.is_empty() {
                         self.events.push(LinkEvent::Data(delivered));
                     }
-                    self.close(now);
+                    self.close(now, End::Closed);
                     return;
                 }
-            }
-            // Aborted: answer whatever the peer sent with the Disc, in our slot.
-            _ if aborting => {
-                s.phase = Phase::Respond { at: now + turnaround, kind: Kind::Disc, initiated: false };
             }
             _ => {
                 let has_data = s.has_data();

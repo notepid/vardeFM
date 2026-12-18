@@ -309,6 +309,7 @@ journalctl -u vardefm -f        # watch the log
 | The connection starts but runs slowly | The signal is weak or distorted. Check both audio levels, and keep the transmit level moderate. |
 | The modem fails to start with "address already in use" or "only one usage of each socket address" | Another modem (VARA or VardeFM) already uses port 8300. Stop it or use `--port`. |
 | Both stations hear each other but nothing connects | Both must run VardeFM, in the same `--mode`. |
+| The radio keys briefly after a session ended, or with no program connected | Normal: VardeFM answers a late burst of an ended session, so the other station learns the session is over. This lasts up to about 2.5 minutes after the end, longer through digipeaters. |
 
 More detail is in `docs/RADIO.md`.
 
