@@ -27,12 +27,18 @@ sooner.
 - **`tone --tx-gain`.** Give `vardefm tone` the same `--tx-gain` as the modem, and
   the tone peaks where the modem's audio peaks, so it checks the level the modem will
   send. `tone --level` stays relative to that peak: leave it at 1. (#101)
-- **Fading in the FM channel simulator.** `FmChannelConfig::fading` applies Rayleigh or
-  Rician flat fading (sum-of-sinusoids, Clarke spectrum, seeded like the noise) to the
-  carrier before the IF filter. `vardefm sim`, `sweep` and `sim-pair` take
-  `--fading rayleigh:<Doppler Hz>` or `--fading rician:<Doppler Hz>:<K dB>`, and the
-  `fading_table` benchmark runs the level table at 5, 20 and 80 Hz Doppler. Simulator
-  only: nothing on the air changes. (#114)
+- **Fading and multipath in the FM channel simulator.** `FmChannelConfig::fading`
+  applies flat Rayleigh or Rician fading, or multipath, to the carrier before the IF
+  filter. `Fading` is a tapped delay line of `Tap`s that fade independently
+  (sum-of-sinusoids, Clarke spectrum, seeded like the noise, Doppler up to 100 Hz).
+  `vardefm sim`, `sweep` and `sim-pair` take `--fading` with `rayleigh:<Doppler Hz>`,
+  `rician:<Doppler Hz>:<K dB>`, the COST 207 profiles `tu6`, `bu6`, `ra4` and `ht6` as
+  `<name>:<Doppler Hz>`, or custom taps as
+  `taps:<Doppler Hz>:<delay us>/<power dB>[/<K dB>[/<phase deg>]],...`. A delayed ray
+  nearly as strong as the direct one and near antiphase leaves an error floor that
+  more CNR does not remove (#113). The `fading_table` benchmark runs the level table at
+  5, 20 and 80 Hz Doppler, or on `VARDEFM_FADING`, with `TRIALS` bursts per point.
+  Simulator only: nothing on the air changes. (#114, #116)
 
 ### Changed
 - `vardefm_audio::list_devices` returns `DeviceInfo` (name and id) instead of plain

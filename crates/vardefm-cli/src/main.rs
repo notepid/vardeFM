@@ -95,7 +95,7 @@ enum Cmd {
         /// Simulated radio key-up time, seconds
         #[arg(long, default_value_t = 0.05)]
         keyup: f32,
-        /// Flat fading: rayleigh:<doppler Hz> or rician:<doppler Hz>:<K dB> (CNR is then the mean)
+        /// Fading: rayleigh:<Hz>, rician:<Hz>:<K dB>, multipath tu6|bu6|ra4|ht6:<Hz> or taps:<Hz>:<delay us>/<power dB>[/<K dB>[/<phase deg>]],... (Doppler at most 100 Hz; CNR is then that of the summed tap powers)
         #[arg(long)]
         fading: Option<Fading>,
     },
@@ -112,7 +112,7 @@ enum Cmd {
         /// Simulated radio key-up time, seconds
         #[arg(long, default_value_t = 0.05)]
         keyup: f32,
-        /// Flat fading: rayleigh:<doppler Hz> or rician:<doppler Hz>:<K dB> (CNR is then the mean)
+        /// Fading: rayleigh:<Hz>, rician:<Hz>:<K dB>, multipath tu6|bu6|ra4|ht6:<Hz> or taps:<Hz>:<delay us>/<power dB>[/<K dB>[/<phase deg>]],... (Doppler at most 100 Hz; CNR is then that of the summed tap powers)
         #[arg(long)]
         fading: Option<Fading>,
     },
@@ -276,7 +276,7 @@ enum Cmd {
         /// Random seed for the channel noise
         #[arg(long, default_value_t = 1)]
         seed: u64,
-        /// Flat fading: rayleigh:<doppler Hz> or rician:<doppler Hz>:<K dB> (CNR is then the mean; each transmission fades independently)
+        /// Fading: rayleigh:<Hz>, rician:<Hz>:<K dB>, multipath tu6|bu6|ra4|ht6:<Hz> or taps:<Hz>:<delay us>/<power dB>[/<K dB>[/<phase deg>]],... (Doppler at most 100 Hz; CNR is then that of the summed tap powers; each transmission fades independently)
         #[arg(long)]
         fading: Option<Fading>,
         /// Simulated seconds per real second (0 = as fast as possible)
@@ -358,7 +358,7 @@ fn main() {
             let (ofdm, m) = modem.build_rx(&det);
             let mut cfg = FmChannelConfig::by_name(&modem.mode).unwrap();
             cfg.cnr_db = cnr;
-            cfg.fading = fading;
+            cfg.fading = fading.clone();
             cfg.clock_offset_ppm = ppm;
             cfg.keyup_delay_s = keyup;
             let st = run_sim(&ofdm, m, modem.symbols, modem.txdelay, &cfg, frames);
@@ -368,7 +368,7 @@ fn main() {
                 m.name(),
                 cnr.map_or("none".into(), |c| format!("{c} dB")),
                 ppm,
-                fading.map_or("none".into(), |f| f.to_string()),
+                fading.as_ref().map_or("none".into(), |f| f.to_string()),
                 raw_rate(&ofdm, m, modem.symbols)
             );
             println!(
@@ -387,7 +387,7 @@ fn main() {
                 modem.mode,
                 modem.symbols,
                 ppm,
-                fading.map_or("none".into(), |f| f.to_string()),
+                fading.as_ref().map_or("none".into(), |f| f.to_string()),
                 frames
             );
             print!("{:>8} {:>8}", "mod", "raw b/s");
@@ -401,7 +401,7 @@ fn main() {
                 for (ci, &c) in cnrs.iter().enumerate() {
                     let mut cfg = FmChannelConfig::by_name(&modem.mode).unwrap();
                     cfg.cnr_db = Some(c);
-                    cfg.fading = fading;
+                    cfg.fading = fading.clone();
                     cfg.clock_offset_ppm = ppm;
                     cfg.keyup_delay_s = keyup;
                     let st = run_sim(&ofdm, m, modem.symbols, modem.txdelay, &cfg, frames);
@@ -519,7 +519,7 @@ fn main() {
             let cfg = SimPairConfig {
                 mode,
                 cnr_db: cnr,
-                fading,
+                fading: fading.clone(),
                 ppm,
                 keyup_s: keyup,
                 txdelay_s: txdelay,
@@ -539,7 +539,7 @@ fn main() {
                 "sim-pair: {} mode, CNR {}, fading {}, {} ppm, key-up {} s, speed {}x, detector {}",
                 cfg.mode,
                 cnr.map_or("none".into(), |c| format!("{c} dB")),
-                fading.map_or("none".into(), |f| f.to_string()),
+                fading.as_ref().map_or("none".into(), |f| f.to_string()),
                 ppm,
                 keyup,
                 speed,

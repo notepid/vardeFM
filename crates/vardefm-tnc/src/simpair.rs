@@ -30,7 +30,7 @@ pub struct SimPairConfig {
     pub mode: String,
     /// Carrier-to-noise ratio in dB; None = noiseless.
     pub cnr_db: Option<f32>,
-    /// Flat fading (None = static). Each transmission gets its own independent fading
+    /// Fading, flat or multipath (None = static). Each transmission gets its own independent fading
     /// process, seeded like its noise.
     pub fading: Option<Fading>,
     /// Receiver clock error in ppm (both directions).
@@ -127,6 +127,9 @@ impl SimPair {
         if !vardefm_link::valid_hop_margin(cfg.hop_margin_s) {
             return invalid("hop margin must be from 0 to 10 seconds");
         }
+        if let Some(Err(e)) = cfg.fading.as_ref().map(Fading::validate) {
+            return invalid(&e);
+        }
         let channel = FmChannelConfig::by_name(&cfg.mode).unwrap();
         let data_port = |p: u16| if p == 0 { 0 } else { p + 1 };
         let ports = [
@@ -163,7 +166,7 @@ impl SimPair {
             ports: host_ports,
             channel: FmChannelConfig {
                 cnr_db: cfg.cnr_db,
-                fading: cfg.fading,
+                fading: cfg.fading.clone(),
                 clock_offset_ppm: cfg.ppm,
                 keyup_delay_s: cfg.keyup_s,
                 lead_silence_s: 0.0,
@@ -420,5 +423,12 @@ mod tests {
             let modem = shared_modem(&cfg, OfdmParams::narrow());
             assert_eq!(modem.ofdm.detector(), detector);
         }
+    }
+
+    #[test]
+    fn invalid_fading_is_refused_at_start() {
+        let cfg = SimPairConfig { fading: Some(Fading::rayleigh(150.0)), ..SimPairConfig::default() };
+        let err = SimPair::start(cfg).err().expect("start must fail");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
     }
 }
