@@ -68,9 +68,9 @@ impl Report {
                 level.peak_dbfs
             ),
             Self::Miss { time_s, miss } => format!(
-                "{time_s:8.2}s miss {:<10} at {} SNR {} dB  peak {:5.1} dBFS",
+                "{time_s:8.2}s miss {:<10} at {:.3} s SNR {} dB  peak {:5.1} dBFS",
                 miss.stage.name(),
-                miss.start_sample,
+                miss.start_sample as f64 / RATE as f64,
                 miss.snr_db.map_or("    -".into(), |s| format!("{s:5.1}")),
                 miss.level.peak_dbfs
             ),

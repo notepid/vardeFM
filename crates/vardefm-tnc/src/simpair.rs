@@ -304,11 +304,12 @@ impl Engine {
                         RxEvent::Burst(b) => b,
                         RxEvent::Miss(m) => {
                             self.log(format!(
-                                "{now:8.2}s {} miss {:<10} at {} SNR {} dB",
+                                "{now:8.2}s {} miss {:<10} at {:.3} s SNR {} dB  peak {:5.1} dBFS",
                                 self.stations[i].name,
                                 m.stage.name(),
-                                m.start_sample,
+                                m.start_sample as f64 / self.fs(),
                                 m.snr_db.map_or("    -".into(), |s| format!("{s:5.1}")),
+                                m.level.peak_dbfs,
                             ));
                             continue;
                         }

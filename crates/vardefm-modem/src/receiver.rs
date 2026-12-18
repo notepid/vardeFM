@@ -258,6 +258,9 @@ impl Receiver {
             // train the channel estimate for the payload.
             let known = m.header_carriers(&h);
             let Some(frame) = m.ofdm.demodulate_known(&self.buf, b, nsym, &known) else {
+                // The header demodulated from the same start and `needed` is in, so this
+                // cannot fail; a release build still reports it rather than lose it silently.
+                debug_assert!(false, "payload of a decoded header failed to demodulate");
                 out.push(self.miss(MissStage::Demodulate, b, None));
                 self.search = resume;
                 return Some(true);
