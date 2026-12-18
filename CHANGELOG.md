@@ -6,7 +6,8 @@ run the same minor version.
 
 ## [Unreleased]
 
-On-air compatible with 0.3.0 to 0.3.3: only retry timing changed.
+On-air compatible with 0.3.0 to 0.3.3: only timing changed: retries, and replies start
+sooner.
 
 ### Added
 - **`vardefm devices` shows each sound card's id, and `--audio-in` / `--audio-out`
@@ -48,6 +49,11 @@ On-air compatible with 0.3.0 to 0.3.3: only retry timing changed.
   exactly with an SDR and a carrier null. The old level advice left wide (3 kHz)
   stations about 20 % low. The RADIO.md setup steps no longer suggest adjusting
   `--tx-gain` while sending `tone`, which had no effect. (#98)
+- **Bursts are decoded one OFDM symbol sooner.** The receiver waited for one symbol
+  more audio than it used, 24 ms in narrow mode and 12 ms in wide, before decoding a
+  burst. The turnaround counts from decoding, so replies now start that much sooner
+  after the other station's burst. The burst format is unchanged, and older versions
+  work at the other end. (#117)
 
 ### Fixed
 - **DISCONNECT waits for earlier data correctly after the data port reconnects or
