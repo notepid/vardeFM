@@ -107,16 +107,27 @@ pub(crate) struct Dead {
     answers: Vec<Due>,
     on_air: Option<OnAir>,
     next_key: u32,
+    /// The longest wait of an evicted entry, or of one gone while its burst was on the
+    /// air: eviction does not shorten a wait (rule 4).
+    gone_wait: f64,
 }
 
 impl Dead {
     pub(crate) fn new(turnaround_s: f64) -> Self {
-        Dead { turnaround_s, entries: Vec::new(), answers: Vec::new(), on_air: None, next_key: 0 }
+        Dead {
+            turnaround_s,
+            entries: Vec::new(),
+            answers: Vec::new(),
+            on_air: None,
+            next_key: 0,
+            gone_wait: f64::NEG_INFINITY,
+        }
     }
 
     fn add(&mut self, id: u8, route: Route, calls: Calls, disc: Header, life: Lifetime, now: f64) -> &mut Entry {
         if self.entries.len() == MAX_ENTRIES {
-            self.entries.remove(0);
+            let e = self.entries.remove(0);
+            self.gone_wait = self.gone_wait.max(e.wait_until);
         }
         self.next_key = self.next_key.wrapping_add(1);
         self.entries.push(Entry {
@@ -165,7 +176,10 @@ impl Dead {
         }
         let (mut due, mut on_air) = (None, None);
         match (end, s.phase) {
-            (End::PeerClosed, _) => e.answers = Answers::Disc,
+            // The peer has closed: its Disc, or its DiscAck to DISCONNECT's Disc, was its
+            // last burst, but for a Disc that crossed ours. A later burst on the id is
+            // another session's.
+            (End::PeerClosed | End::Disconnect, _) => e.answers = Answers::Disc,
             (End::Dropped, _) => e.own = Some(Own { at: now, held: Some(now) }),
             (End::Abort, phase) => {
                 // The session's next burst goes as the Disc, at its own time. If the peer
@@ -178,7 +192,8 @@ impl Dead {
                         None
                     }
                     // A repeated ConnectAck: the caller is still connecting, and would
-                    // ignore a Disc. Its retries are refused.
+                    // ignore a Disc. Its ConnectReq retries are refused (we are the
+                    // called station).
                     Phase::Respond { kind: Kind::ConnectAck, initiated: false, .. } => None,
                     // Our own Disc stays as a fallback, in case the answer misses its slot.
                     Phase::Respond { at, initiated: false, .. } => {
@@ -203,7 +218,7 @@ impl Dead {
                     e.own = at.map(|at| Own { at, held: None });
                 }
             }
-            (End::Disconnect | End::Lost, _) => {}
+            (End::Lost, _) => {}
         }
         if let Some((at, kind)) = due {
             self.answers.push(Due { at, key, header: Header { kind, ..disc } });
@@ -212,11 +227,22 @@ impl Dead {
     }
 
     /// A connect attempt whose ConnectReqs went out has ended (#86): a late ConnectAck gets
-    /// a Disc. `on_air`: the wait after the ConnectReq on the air, if one is.
-    pub(crate) fn on_connect_end(&mut self, now: f64, id: u8, calls: Calls, life: Lifetime, on_air: Option<f64>) {
+    /// a Disc. `on_air`: the wait after the ConnectReq on the air, if one is. Otherwise
+    /// `wait_until`: when the next ConnectReq was due, as the last one's wait runs until then.
+    pub(crate) fn on_connect_end(
+        &mut self,
+        now: f64,
+        id: u8,
+        calls: Calls,
+        life: Lifetime,
+        on_air: Option<f64>,
+        wait_until: f64,
+    ) {
         let route = Route { digis: calls.path.clone(), caller: true };
         let disc = Header { kind: Kind::Disc, session: id, flags: route.out_flags(), ..Header::default() };
-        let key = self.add(id, route, calls, disc, life, now).key;
+        let e = self.add(id, route, calls, disc, life, now);
+        e.wait_until = wait_until;
+        let key = e.key;
         if let Some(wait) = on_air {
             self.on_air = Some(OnAir { key, wait });
         }
@@ -277,7 +303,11 @@ impl Dead {
     /// True while an entry holds back a burst we would start ourselves: an answer or our
     /// own Disc is still to go, or an entry's wait runs.
     pub(crate) fn holds(&self, now: f64) -> bool {
-        !self.answers.is_empty() || self.entries.iter().any(|e| e.own.is_some() || now < e.wait_until)
+        !self.answers.is_empty() || self.waits(now) || self.entries.iter().any(|e| e.own.is_some())
+    }
+
+    fn waits(&self, now: f64) -> bool {
+        now < self.gone_wait || self.entries.iter().any(|e| now < e.wait_until)
     }
 
     /// A burst to send now for an entry. `live_quiet`: our live session, if any, has
@@ -301,7 +331,7 @@ impl Dead {
             }
             return Some(self.send(d.key, d.header, wait));
         }
-        let waits = !self.answers.is_empty() || self.entries.iter().any(|e| now < e.wait_until);
+        let waits = !self.answers.is_empty() || self.waits(now);
         let mut out = None;
         for e in &mut self.entries {
             let Some(own) = e.own.as_mut().filter(|o| now >= o.at) else { continue };
@@ -327,8 +357,9 @@ impl Dead {
     /// are not its.
     pub(crate) fn tx_done(&mut self, now: f64) -> bool {
         let Some(a) = self.on_air.take() else { return false };
-        if let Some(e) = self.entries.iter_mut().find(|e| e.key == a.key) {
-            e.wait_until = e.wait_until.max(now + a.wait);
+        match self.entries.iter_mut().find(|e| e.key == a.key) {
+            Some(e) => e.wait_until = e.wait_until.max(now + a.wait),
+            None => self.gone_wait = self.gone_wait.max(now + a.wait),
         }
         true
     }
@@ -370,7 +401,7 @@ mod tests {
         let life = Lifetime { horizon_s: 100.0, retries_s: 50.0, extends: 3, disc_wait_s: 1.2, busy_limit_s: 60.0 };
         for &id in ids {
             let calls = Calls { caller: "LA1AAA".into(), called: "LA2BBB".into(), path: Vec::new() };
-            dead.on_connect_end(0.0, id, calls, life, None);
+            dead.on_connect_end(0.0, id, calls, life, None, f64::NEG_INFINITY);
         }
         dead
     }
@@ -396,5 +427,18 @@ mod tests {
         let mut dead = table(&[1, 2, 3, 4, 5]);
         assert!(!dead.on_rx(1.0, &from_peer(Kind::Data, 1), None), "the oldest entry was kept");
         assert!(dead.on_rx(1.0, &from_peer(Kind::Data, 2), None));
+    }
+
+    #[test]
+    fn eviction_does_not_shorten_a_wait() {
+        let mut dead = table(&[1]);
+        dead.entries[0].wait_until = 10.0;
+        let mut more = table(&[2, 3, 4, 5]);
+        for e in more.entries.drain(..) {
+            dead.add(e.id, e.route, e.calls, e.disc, e.life, 0.0);
+        }
+        assert!(dead.holds(9.0), "the evicted entry's wait was dropped");
+        assert!(!dead.holds(10.0));
+        assert!(!dead.on_rx(9.0, &from_peer(Kind::Data, 1), None), "the oldest entry was kept");
     }
 }

@@ -27,15 +27,17 @@ session ends changed.
   the busy timeout), a later burst of the session is answered in its slot: a `Disc`
   with a `DiscAck`, anything else with a `Disc`. So a peer that missed the end learns
   at its next burst, instead of at its own link-lost timeout. That lasts until the
-  peer's `DiscAck` or `Disc`, until a new session is heard starting on the id, or until
-  the peer would have declared the link lost. In 0.3.3 only the last closed session's
-  repeated `Disc` was answered, and only while idle. The radio can key after
-  DISCONNECTED for as long as the answers last: by default up to about 150 s direct,
-  longer through digipeaters, also during a later session. See section 3.3 of
-  [docs/PROTOCOL.md](docs/PROTOCOL.md). On-air compatible.
-- **A connect attempt that ABORT or DISCONNECT ends** answers a late `ConnectAck` with a
-  `Disc`, so a called station that answered is not left connected until its link-lost
-  timeout. (#86)
+  peer's `DiscAck`, or its `Disc` (after which only a repeat of that `Disc` is
+  answered), until a new session is heard starting on the id, or until the peer would
+  have declared the link lost. In 0.3.3 only the last closed session's repeated `Disc`
+  was answered, and only while idle. A call aborted before our `ConnectAck` went out
+  gets no answers, and a DISCONNECT the peer answered only answers a `Disc` that
+  crossed ours. The radio can key after DISCONNECTED for as long as the answers last:
+  by default up to about 150 s direct, longer through digipeaters, also during a later
+  session. See section 3.3 of [docs/PROTOCOL.md](docs/PROTOCOL.md). On-air compatible.
+- **A connect attempt that ABORT, DISCONNECT or the busy timeout ends** answers a late
+  `ConnectAck` with a `Disc`, so a called station that answered is not left connected
+  until its link-lost timeout. (#86)
 
 ### Added
 - **`vardefm devices` shows each sound card's id, and `--audio-in` / `--audio-out`

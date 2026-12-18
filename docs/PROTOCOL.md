@@ -364,9 +364,9 @@ and checked by the `fer_gate` test. That file is the reference; roughly, the poi
   the host before the ABORT, and its bitmap is empty.
 - **Ended sessions.** A station remembers each session that ended, however it ended:
   ABORT, DISCONNECT, the peer's `Disc`, a lost link, or the busy timeout. It also
-  remembers a connect attempt that ABORT or DISCONNECT ended after a `ConnectReq` went
-  out, but not one that ran out of tries. Whatever the station is doing meanwhile, it
-  follows these rules for each:
+  remembers a connect attempt that ABORT, DISCONNECT or the busy timeout ended after a
+  `ConnectReq` went out, but not one that ran out of tries. Whatever the station is
+  doing meanwhile, it follows these rules for each:
   1. **One `Disc` of its own,** after an ABORT or the busy timeout only. It goes once
      the channel is clear and rule 4 allows it: after our own burst on the air at the
      ABORT has ended and any wait for the peer's answer has run out (1.2 s direct,
@@ -380,7 +380,10 @@ and checked by the `fer_gate` test. That file is the reference; roughly, the poi
   2. **Late bursts are answered,** in the station's answer slot, busy channel or not.
      A `Disc` gets a `DiscAck`. A `ConnectAck` naming the session's call signs gets a
      `Disc`: the called station answered a connect attempt we have given up (#86).
-     Anything else but a `DiscAck` or `ConnectReq` gets a `Disc` too.
+     Anything else but a `DiscAck` or `ConnectReq` gets a `Disc` too. Except: a call
+     aborted before our `ConnectAck` went out answers nothing, and is only refused
+     (rule 5); after a DISCONNECT the peer answered, only a `Disc` of the peer that
+     crossed ours is answered, as the peer has closed.
   3. **The answers stop** at the first of: the peer's `DiscAck`; our `DiscAck` to the
      peer's `Disc`, after which only a repeat of that `Disc` is answered; a
      `ConnectReq` or `ConnectAck` on the session id that is not the session's own (a
@@ -391,8 +394,9 @@ and checked by the `fer_gate` test. That file is the reference; roughly, the poi
      its own) during that `Disc`'s answer wait over its session's route. The peer's
      `DiscAck` ends the wait. Nor does it while an answer is due, while a `Disc` of its
      own is still to go, or, after an ABORT, until the burst on the air at the ABORT has
-     ended and its answer wait has run out. Each ended session keeps its own wait, so a
-     later end does not shorten it. Answers, to an ended session or the live session's
+     ended and its answer wait has run out. The same holds for the last `ConnectReq` of
+     an ended connect attempt. Each ended session keeps its own wait, so a later end
+     does not shorten it. Answers, to an ended session or the live session's
      peer, still go in their slot.
   5. **An aborted call stays refused.** A called station ignores the caller's retries
      of the aborted call (same caller, call sign, route and session id, within the
@@ -450,7 +454,7 @@ how this implementation chooses within the rules above.
 - **After a lost link** the station sends no `Disc` of its own: the peer has not
   answered `max_retries` + 1 bursts, and an active peer gets an answer `Disc` anyway.
 - **Up to 4 ended sessions** are remembered at once. A fifth evicts the oldest, with
-  any answer or `Disc` still due to it.
+  any answer or `Disc` still due to it. Its answer wait (rule 4) still runs.
 
 No encryption is used, and there is no compression yet.
 

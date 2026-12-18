@@ -34,10 +34,11 @@ fn an_abort_while_connecting_closes_a_peer_that_answered() {
     }
 }
 
-/// A session that ended by a link loss, or by a DISCONNECT the peer answered, still
-/// answers a late data burst of its peer with a Disc.
+/// A session that ended by a link loss still answers a late data burst of its peer with a
+/// Disc. One that ended by a DISCONNECT the peer answered does not: the peer's DiscAck was
+/// its last burst, so a later one on the id is another session's.
 #[test]
-fn a_late_data_burst_after_a_link_loss_or_disconnect_gets_a_disc() {
+fn a_late_data_burst_gets_a_disc_after_a_link_loss_but_not_after_disconnect() {
     for (seed, lost) in [(862, true), (863, false)] {
         let mut net = quiet_session(seed, &[]);
         let b = net.b();
@@ -52,8 +53,34 @@ fn a_late_data_burst_after_a_link_loss_or_disconnect_gets_a_disc() {
         net.run_until(300.0, |n| disconnects(n, A) == 1 && n.nodes.iter().all(|x| x.tx.is_none()));
         assert_eq!(sent_by(&net, b, Kind::DiscAck, t0).len(), usize::from(!lost), "link lost {lost}");
         let t = net.now + 1.0;
-        assert!(answered_with_a_disc(&mut net.nodes[A].node.link, id, t), "link lost {lost}: no Disc");
+        assert_eq!(answered_with_a_disc(&mut net.nodes[A].node.link, id, t), lost, "link lost {lost}");
     }
+}
+
+/// An ABORT between two ConnectReqs keeps the last one's answer wait: a CONNECT right after
+/// it sends its first ConnectReq only once a late ConnectAck could no longer be on the air.
+#[test]
+fn a_connect_after_an_abort_between_connect_reqs_waits_for_the_last_ones_answer() {
+    let modem = Arc::new(Modem::new(OfdmParams::narrow(), 0.1));
+    let mut link = Link::new(modem, LinkConfig::default(), 871);
+    link.set_mycalls(vec!["LA1AAA".into()]);
+    link.connect(0.0, "LA1AAA", "LA2BBB", &[]).unwrap();
+    let b = link.poll(0.0, false).expect("no ConnectReq");
+    assert_eq!(b.header.kind, Kind::ConnectReq);
+    let end = link.modem.burst_seconds(b.header.level, b.header.ncw as usize) as f64;
+    link.tx_done(end);
+    let wait_ends = end + link.connect_wait_s(0);
+    link.abort(end + 0.1);
+    link.connect(end + 0.1, "LA1AAA", "LA9QQQ", &[]).unwrap();
+    let mut t = end + 0.1;
+    let next = loop {
+        t += 0.01;
+        assert!(t < 30.0, "nothing went");
+        if link.poll(t, false).is_some() {
+            break t;
+        }
+    };
+    assert!(next >= wait_ends, "the new ConnectReq went at {next:.2}, the last one's wait ends at {wait_ends:.2}");
 }
 
 /// Rule 4 is kept per entry: a later end does not shorten an earlier Disc's wait for its

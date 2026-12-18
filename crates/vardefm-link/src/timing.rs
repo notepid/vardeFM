@@ -189,10 +189,10 @@ impl Link {
     }
 
     /// How long the peer of a session through `route` may still be in it after the
-    /// session ends on our side, if it missed our Disc: until it declares the link lost. A quiet peer
-    /// first waits out its keepalive interval (see [`keepalive_factor`]), then sends
-    /// [`Self::peer_retries_s`] worth of unanswered bursts. Assumes the peer uses our
-    /// settings.
+    /// session ends on our side, if it missed our Disc: until it declares the link lost.
+    /// A quiet peer first waits out its keepalive interval (see [`keepalive_factor`]),
+    /// then sends [`Self::peer_retries_s`] worth of unanswered bursts. Assumes the peer
+    /// uses our settings.
     pub(crate) fn peer_horizon_s(&self, route: &Route) -> f64 {
         let keepalive = self.keepalive_s(route.hops()) * keepalive_factor(!route.caller);
         keepalive + self.peer_retries_s(route)
