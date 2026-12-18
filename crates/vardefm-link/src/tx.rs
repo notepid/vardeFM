@@ -42,12 +42,16 @@ impl Link {
             _ => true,
         };
         if let Some(b) = self.dead.poll(now, busy, live_quiet) {
-            self.note_one_off(b.header.kind);
+            self.last_tx = TxInfo { kind: b.header.kind, ..TxInfo::default() };
+            self.stats.bursts_sent += 1;
             return Some(b);
         }
         let cfg = self.cfg.clone();
         let backoff = self.rand_s(RETRY_BACKOFF_S);
-        let may_start = self.may_start(now, busy);
+        // An ended session holds back what we would start ourselves (`Dead::holds`): a
+        // ConnectReq, or the live session's own burst. Its own Disc has its own gate
+        // (`Dead::poll`).
+        let held = self.dead.holds(now);
         let slot_s = self.retry_slot_s();
         let (keepalive, busy_timeout) = match &self.state {
             State::Connected(s) => (self.keepalive_s(s.route.hops()), self.busy_timeout_s(s.route.hops())),
@@ -56,7 +60,7 @@ impl Link {
         };
         // A clear channel on which only an ended session holds our burst back is not a
         // busy channel: that wait ends by itself.
-        if !self.wants_to_send(now, keepalive) || !busy && !may_start {
+        if !self.wants_to_send(now, keepalive) || !busy && held {
             self.held_since = None;
         } else if busy {
             self.held_since.get_or_insert(now);
@@ -90,7 +94,7 @@ impl Link {
                     *next_tx = next_tx.max(now + BUSY_RECHECK_S);
                     return None;
                 }
-                if now < *next_tx || !may_start {
+                if now < *next_tx || held {
                     return None;
                 }
                 if *attempts >= cfg.connect_attempts {
@@ -212,7 +216,7 @@ impl Link {
                     return None;
                 }
                 // Answers to our peer go in their slot.
-                if initiated && !may_start {
+                if initiated && held {
                     return None;
                 }
                 let retry = s.retries;
@@ -260,7 +264,7 @@ impl Link {
             State::Connected(s) => {
                 if let Phase::Sending { kind, retry, .. } = s.phase {
                     match kind {
-                        Kind::DiscAck => self.close(now, End::PeerClosed),
+                        Kind::DiscAck => self.close(now, End::Closed),
                         Kind::ConnectAck => {
                             // We may speak first. Through digipeaters, only once they have
                             // repeated the ConnectAck: our burst would collide with a repeat.
@@ -276,19 +280,5 @@ impl Link {
             }
             State::Idle => {}
         }
-    }
-
-    /// We may start a burst of our own: a ConnectReq or the live session's own burst.
-    /// Not on a busy channel, nor while an ended session holds it back (`Dead::holds`),
-    /// such as a Disc's wait for its DiscAck. An ended session's own Disc has its own
-    /// gate (`Dead::poll`).
-    fn may_start(&self, now: f64, busy: bool) -> bool {
-        !busy && !self.dead.holds(now)
-    }
-
-    /// Notes a burst that goes outside the live session (an ended session's) as sent.
-    fn note_one_off(&mut self, kind: Kind) {
-        self.last_tx = TxInfo { kind, ..TxInfo::default() };
-        self.stats.bursts_sent += 1;
     }
 }

@@ -359,14 +359,9 @@ struct Calls {
 }
 
 impl Calls {
-    /// True if these are the calls parsed from a ConnectReq or ConnectAck.
-    fn are(&self, src: &str, dst: &str, path: &[String]) -> bool {
-        self.caller == src && self.called == dst && self.path == path
-    }
-
     /// True if `rx` is a ConnectReq or ConnectAck carrying these calls.
     fn carried_by(&self, rx: &RxBurst) -> bool {
-        parse_calls(rx).is_some_and(|(src, dst, path)| self.are(&src, &dst, &path))
+        parse_calls(rx).is_some_and(|(src, dst, path)| self.caller == src && self.called == dst && self.path == path)
     }
 }
 

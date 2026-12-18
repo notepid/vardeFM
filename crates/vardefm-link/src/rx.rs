@@ -225,7 +225,7 @@ impl Link {
                     if !delivered.is_empty() {
                         self.events.push(LinkEvent::Data(delivered));
                     }
-                    self.close(now, End::Disconnect);
+                    self.close(now, End::Closed);
                     return;
                 }
             }

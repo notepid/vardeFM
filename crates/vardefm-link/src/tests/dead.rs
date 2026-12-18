@@ -65,7 +65,7 @@ fn a_connect_after_an_abort_between_connect_reqs_waits_for_the_last_ones_answer(
     link.connect(0.0, "LA1AAA", "LA2BBB", &[]).unwrap();
     let b = link.poll(0.0, false).expect("no ConnectReq");
     assert_eq!(b.header.kind, Kind::ConnectReq);
-    let end = link.modem.burst_seconds(b.header.level, b.header.ncw as usize) as f64;
+    let end = link.connect_s();
     link.tx_done(end);
     let wait_ends = end + link.connect_wait_s(0);
     link.abort(end + 0.1);
@@ -160,7 +160,7 @@ fn a_connect_attempt_ended_by_disconnect_or_the_busy_timeout_answers_a_late_conn
         link.connect(0.0, "LA1AAA", "LA2BBB", &[]).unwrap();
         let b = link.poll(0.0, false).expect("no ConnectReq");
         let id = b.header.session;
-        let end = link.modem.burst_seconds(b.header.level, b.header.ncw as usize) as f64;
+        let end = link.connect_s();
         link.tx_done(end);
         let mut t = end;
         if busy {
@@ -208,7 +208,7 @@ fn after_the_peers_disc_only_a_repeat_of_it_is_answered() {
         link.on_burst(0.0, &connect_burst(Kind::ConnectReq, 5, ("LA1AAA", "LA2BBB"), &[], false, 0));
         let b = link.poll(turnaround, false).expect("no ConnectAck");
         assert_eq!(b.header.kind, Kind::ConnectAck);
-        let mut t = turnaround + link.modem.burst_seconds(b.header.level, b.header.ncw as usize) as f64;
+        let mut t = turnaround + link.connect_s();
         link.tx_done(t);
         let mut disc = probe(5, false, 0);
         disc.header.kind = Kind::Disc;

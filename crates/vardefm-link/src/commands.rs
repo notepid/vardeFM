@@ -52,7 +52,7 @@ impl Link {
     pub fn disconnect(&mut self, now: f64) {
         match &mut self.state {
             State::Idle => {}
-            State::Connecting { .. } => self.close(now, End::Disconnect),
+            State::Connecting { .. } => self.close(now, End::Closed),
             State::Connected(s) => {
                 s.closing.get_or_insert(now);
             }

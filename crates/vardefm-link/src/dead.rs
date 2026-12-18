@@ -15,10 +15,9 @@ const MAX_ENTRIES: usize = 4;
 pub(crate) enum End {
     /// The host's ABORT.
     Abort,
-    /// The host's DISCONNECT: done (the peer's DiscAck), or while connecting.
-    Disconnect,
-    /// The peer's Disc, answered by our DiscAck.
-    PeerClosed,
+    /// The Disc exchange is done (our Disc and the peer's DiscAck, or the peer's Disc and
+    /// our DiscAck), or the host's DISCONNECT ended a connect attempt.
+    Closed,
     /// A busy channel held our bursts back for the busy timeout.
     Dropped,
     /// Retries used up: the link is lost, or a connect attempt is out of tries.
@@ -64,7 +63,7 @@ struct Own {
 }
 
 struct Entry {
-    /// Tells entries apart in `answers` and `on_air`, whatever was evicted meanwhile.
+    /// Tells entries apart in `on_air`, whatever was evicted meanwhile.
     key: u32,
     id: u8,
     route: Route,
@@ -82,16 +81,10 @@ struct Entry {
     /// burst or after our Disc to it, over its route, set when that burst ends. A later
     /// end does not shorten it. The peer's DiscAck ends it with the entry.
     wait_until: f64,
+    /// An answer of this kind, due in its slot: from the time given to one turnaround
+    /// after it, busy channel or not.
+    due: Option<(f64, Kind)>,
     own: Option<Own>,
-}
-
-/// An answer, due in its slot: from `at` to one turnaround after it, busy channel or
-/// not. Its header is fixed when it is made.
-#[derive(Clone, Copy, Debug)]
-struct Due {
-    at: f64,
-    key: u32,
-    header: Header,
 }
 
 /// A burst of an entry on the air, and the wait that follows it.
@@ -105,7 +98,6 @@ pub(crate) struct Dead {
     turnaround_s: f64,
     /// Oldest first.
     entries: Vec<Entry>,
-    answers: Vec<Due>,
     on_air: Option<OnAir>,
     next_key: u32,
     /// The longest wait of an evicted entry, or of one gone while its burst was on the
@@ -115,14 +107,7 @@ pub(crate) struct Dead {
 
 impl Dead {
     pub(crate) fn new(turnaround_s: f64) -> Self {
-        Dead {
-            turnaround_s,
-            entries: Vec::new(),
-            answers: Vec::new(),
-            on_air: None,
-            next_key: 0,
-            gone_wait: f64::NEG_INFINITY,
-        }
+        Dead { turnaround_s, entries: Vec::new(), on_air: None, next_key: 0, gone_wait: f64::NEG_INFINITY }
     }
 
     fn add(&mut self, id: u8, route: Route, calls: Calls, disc: Header, life: Lifetime, now: f64) -> &mut Entry {
@@ -143,6 +128,7 @@ impl Dead {
             extends_left: life.extends,
             refuse_until: f64::NEG_INFINITY,
             wait_until: f64::NEG_INFINITY,
+            due: None,
             own: None,
         });
         self.entries.last_mut().unwrap()
@@ -175,16 +161,15 @@ impl Dead {
             e.until = s.call_until;
             return;
         }
-        // The peer has closed: its Disc, which our DiscAck answers (due, or on the air,
-        // as at `End::PeerClosed`), or its DiscAck to DISCONNECT's Disc, was its last
-        // burst, but for a Disc that crossed ours. A later burst on the id is another
-        // session's.
+        // The peer has closed: its Disc, which our DiscAck answers (due, or on the air),
+        // or its DiscAck to our Disc, was its last burst, but for a Disc that crossed
+        // ours. A later burst on the id is another session's.
         let disc_ack =
             matches!(s.phase, Phase::Respond { kind: Kind::DiscAck, .. } | Phase::Sending { kind: Kind::DiscAck, .. });
-        if disc_ack || end == End::Disconnect {
+        if disc_ack || end == End::Closed {
             e.answers = Answers::Disc;
         }
-        let (mut due, mut on_air) = (None, None);
+        let mut on_air = None;
         match (end, s.phase) {
             (End::Dropped, _) => e.own = Some(Own { at: now, held: Some(now) }),
             (End::Abort, phase) => {
@@ -193,8 +178,8 @@ impl Dead {
                 // still goes as a Disc: the peer's burst shows it missed DISCONNECT's.
                 let at = match phase {
                     Phase::Respond { at, kind: Kind::DiscAck, .. } => {
-                        due = Some((at, Kind::DiscAck));
-                        None
+                        e.due = Some((at, Kind::DiscAck));
+                        Some(at)
                     }
                     // A repeated ConnectAck: the caller is still connecting, and would
                     // ignore a Disc. Its ConnectReq retries are refused (we are the
@@ -202,16 +187,16 @@ impl Dead {
                     Phase::Respond { kind: Kind::ConnectAck, initiated: false, .. } => None,
                     // Our own Disc stays as a fallback, in case the answer misses its slot.
                     Phase::Respond { at, initiated: false, .. } => {
-                        due = Some((at, Kind::Disc));
+                        e.due = Some((at, Kind::Disc));
                         Some(at)
                     }
                     // A direct session's Data retry may be waiting out its retry slots,
                     // which the Disc does not have.
                     Phase::Respond { at, .. } if s.route.hops() == 0 => Some(at.min(now + RETRY_BACKOFF_S)),
                     Phase::Respond { at, .. } => Some(at),
-                    Phase::Sending { kind, .. } => {
+                    Phase::Sending { .. } => {
                         on_air = Some(OnAir { key, wait: after_tx_s });
-                        (kind != Kind::DiscAck).then_some(now)
+                        Some(now)
                     }
                     Phase::Wait { deadline, .. } => {
                         e.wait_until = deadline;
@@ -219,14 +204,12 @@ impl Dead {
                     }
                     Phase::Idle => Some(now),
                 };
-                if s.disc_tries == 0 {
+                // None once the peer has closed, nor after DISCONNECT's Disc.
+                if e.answers == Answers::All && s.disc_tries == 0 {
                     e.own = at.map(|at| Own { at, held: None });
                 }
             }
-            (End::PeerClosed | End::Disconnect | End::Lost, _) => {}
-        }
-        if let Some((at, kind)) = due {
-            self.answers.push(Due { at, key, header: Header { kind, ..disc } });
+            (End::Closed | End::Lost, _) => {}
         }
         self.on_air = on_air.or(self.on_air);
     }
@@ -265,9 +248,8 @@ impl Dead {
         if matches!(h.kind, Kind::ConnectReq | Kind::ConnectAck) {
             for e in self.entries.iter_mut().filter(|e| e.id == h.session && !e.calls.carried_by(rx)) {
                 e.answers = Answers::Nothing;
+                e.due = None;
                 e.own = None;
-                let key = e.key;
-                self.answers.retain(|d| d.key != key);
             }
         }
         if live == Some(h.session) {
@@ -306,16 +288,19 @@ impl Dead {
                 Kind::Disc
             }
         };
-        let (key, header) = (e.key, Header { kind, ..e.disc });
-        self.answers.retain(|d| d.key != key);
-        self.answers.push(Due { at: now + self.turnaround_s, key, header });
+        e.due = Some((now + self.turnaround_s, kind));
         true
     }
 
     /// True while an entry holds back a burst we would start ourselves: an answer or our
     /// own Disc is still to go, or an entry's wait runs.
     pub(crate) fn holds(&self, now: f64) -> bool {
-        !self.answers.is_empty() || self.waits(now) || self.entries.iter().any(|e| e.own.is_some())
+        self.to_go() || self.waits(now)
+    }
+
+    /// True while an answer or our own Disc is still to go.
+    fn to_go(&self) -> bool {
+        self.entries.iter().any(|e| e.due.is_some() || e.own.is_some())
     }
 
     fn waits(&self, now: f64) -> bool {
@@ -333,19 +318,24 @@ impl Dead {
         // A second burst would take `on_air` from the first, and its wait with it.
         debug_assert!(self.on_air.is_none(), "polled while an ended session's burst is on the air");
         self.entries.retain(|e| now <= e.until);
-        let (turnaround, entries) = (self.turnaround_s, &self.entries);
-        self.answers.retain(|d| now - d.at <= turnaround && entries.iter().any(|e| e.key == d.key));
-        let first = (0..self.answers.len()).min_by(|&i, &j| self.answers[i].at.total_cmp(&self.answers[j].at));
-        if let Some(i) = first.filter(|&i| self.answers[i].at <= now) {
-            let d = self.answers.remove(i);
-            let e = self.entries.iter_mut().find(|e| e.key == d.key)?;
-            let wait = if d.header.kind == Kind::Disc { e.life.disc_wait_s } else { 0.0 };
-            if d.header.kind == Kind::Disc {
-                e.own = None;
-            }
-            return Some(self.send(d.key, d.header, wait));
+        let turnaround = self.turnaround_s;
+        for e in &mut self.entries {
+            e.due = e.due.filter(|&(at, _)| now - at <= turnaround);
         }
-        let waits = !self.answers.is_empty() || self.waits(now);
+        let first = (self.entries.iter_mut().filter(|e| e.due.is_some_and(|(at, _)| at <= now)))
+            .min_by(|a, b| a.due.unwrap().0.total_cmp(&b.due.unwrap().0));
+        if let Some(e) = first {
+            let (_, kind) = e.due.take().unwrap();
+            let wait = if kind == Kind::Disc {
+                e.own = None;
+                e.life.disc_wait_s
+            } else {
+                0.0
+            };
+            let (key, header) = (e.key, Header { kind, ..e.disc });
+            return Some(self.send(key, header, wait));
+        }
+        let waits = self.entries.iter().any(|e| e.due.is_some()) || self.waits(now);
         let mut out = None;
         for e in &mut self.entries {
             let Some(own) = e.own.as_mut().filter(|o| now >= o.at) else { continue };
@@ -380,13 +370,13 @@ impl Dead {
 
     /// True while a burst of an entry is still to go or on the air.
     pub(crate) fn pending(&self) -> bool {
-        !self.answers.is_empty() || self.on_air.is_some() || self.entries.iter().any(|e| e.own.is_some())
+        self.to_go() || self.on_air.is_some()
     }
 
     /// True if an answer is due now, and goes at the next `poll`.
     #[cfg(test)]
     pub(crate) fn answer_due(&self, now: f64) -> bool {
-        self.answers.iter().any(|d| now >= d.at && now - d.at <= self.turnaround_s)
+        self.entries.iter().any(|e| e.due.is_some_and(|(at, _)| now >= at && now - at <= self.turnaround_s))
     }
 
     /// True if the burst on the air is an entry's.
