@@ -31,8 +31,9 @@ On-air compatible with 0.3.0 to 0.3.3: only retry timing changed.
   carrier before the IF filter. `vardefm sim`, `sweep` and `sim-pair` take
   `--fading rayleigh:<Doppler Hz>` or `--fading rician:<Doppler Hz>:<K dB>`, and the
   `fading_table` benchmark runs the level table at 5, 20 and 80 Hz Doppler.
-  `FmChannelConfig::check` returns an error for a Doppler at or above fs/2 and for
-  the other values `transmit` panics on; the CLI and `SimPair::start` refuse such a
+  `FmChannelConfig::check` returns an error for a Doppler at or above fs/2, for the
+  other values `transmit` panics on, for a CNR that is not finite and for a clock
+  offset of 100000 ppm or more, which ran out of memory; the CLI and `SimPair::start` refuse such a
   channel with that error instead of panicking on the first burst. Simulator only:
   nothing on the air changes. (#114, #126)
 

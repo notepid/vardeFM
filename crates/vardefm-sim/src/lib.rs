@@ -206,10 +206,19 @@ impl FmChannelConfig {
         }
     }
 
-    /// Refuse a configuration that [`transmit`] would panic on. A caller that takes
-    /// any of these values from a user calls this first.
+    /// Refuse a configuration that [`transmit`] would panic on, run out of memory on,
+    /// or turn into NaN or empty output. A caller that takes any of these values from
+    /// a user calls this first.
     pub fn check(&self) -> Result<(), String> {
         let fs = self.fs;
+        if self.cnr_db.is_some_and(|c| !c.is_finite()) {
+            return Err(format!("CNR {:?} dB: must be finite", self.cnr_db));
+        }
+        // 1e5 ppm is a 10 % clock error, far beyond any sound card; the resampler sizes
+        // its output from this value, so a huge one exhausts memory.
+        if !(self.clock_offset_ppm.is_finite() && self.clock_offset_ppm.abs() < 1e5) {
+            return Err(format!("clock offset {} ppm: must be below 100000 ppm either way", self.clock_offset_ppm));
+        }
         for (name, us) in [("tx_emphasis_us", self.tx_emphasis_us), ("rx_emphasis_us", self.rx_emphasis_us)] {
             if !us.is_none_or(|us| us.is_finite() && us > 0.0) {
                 return Err(format!("{name} {us:?}: must be a positive time constant"));
@@ -511,10 +520,14 @@ mod tests {
     }
 
     #[test]
-    fn check_refuses_what_transmit_panics_on() {
+    fn check_refuses_bad_values() {
         let narrow = FmChannelConfig::narrow;
         let tone = |hz, deviation_hz, phase| Some(Ctcss { hz, deviation_hz, phase });
         for bad in [
+            FmChannelConfig { cnr_db: Some(f32::NAN), ..narrow() },
+            FmChannelConfig { clock_offset_ppm: 1e12, ..narrow() },
+            FmChannelConfig { clock_offset_ppm: -1e5, ..narrow() },
+            FmChannelConfig { clock_offset_ppm: f32::NAN, ..narrow() },
             FmChannelConfig { tx_emphasis_us: Some(0.0), ..narrow() },
             FmChannelConfig { rx_emphasis_us: Some(f32::NAN), ..narrow() },
             FmChannelConfig { fading: Some(Fading { doppler_hz: 5.0, k_factor: f32::NAN }), ..narrow() },
@@ -523,9 +536,14 @@ mod tests {
             FmChannelConfig { ctcss: tone(100.0, 300.0, f32::NAN), ..narrow() },
         ] {
             assert!(bad.check().is_err(), "{bad:?}");
-            assert!(std::panic::catch_unwind(|| transmit(&bad, &[0.0; 100])).is_err(), "{bad:?}");
         }
-        assert_eq!(FmChannelConfig { ctcss: tone(100.0, 300.0, 0.0), ..narrow() }.check(), Ok(()));
+        let good = FmChannelConfig {
+            cnr_db: Some(-10.0),
+            clock_offset_ppm: -500.0,
+            ctcss: tone(100.0, 300.0, 0.0),
+            ..narrow()
+        };
+        assert_eq!(good.check(), Ok(()));
     }
 
     #[test]
