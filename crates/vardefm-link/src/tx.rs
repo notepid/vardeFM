@@ -278,9 +278,10 @@ impl Link {
         }
     }
 
-    /// We may start a burst of our own: a ConnectReq, the live session's own burst, or
-    /// an ended session's own Disc. Not on a busy channel, nor while an ended session
-    /// holds it back (`Dead::holds`), such as a Disc's wait for its DiscAck.
+    /// We may start a burst of our own: a ConnectReq or the live session's own burst.
+    /// Not on a busy channel, nor while an ended session holds it back (`Dead::holds`),
+    /// such as a Disc's wait for its DiscAck. An ended session's own Disc has its own
+    /// gate (`Dead::poll`).
     fn may_start(&self, now: f64, busy: bool) -> bool {
         !busy && !self.dead.holds(now)
     }

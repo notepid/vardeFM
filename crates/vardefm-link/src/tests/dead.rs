@@ -61,9 +61,7 @@ fn a_late_data_burst_gets_a_disc_after_a_link_loss_but_not_after_disconnect() {
 /// it sends its first ConnectReq only once a late ConnectAck could no longer be on the air.
 #[test]
 fn a_connect_after_an_abort_between_connect_reqs_waits_for_the_last_ones_answer() {
-    let modem = Arc::new(Modem::new(OfdmParams::narrow(), 0.1));
-    let mut link = Link::new(modem, LinkConfig::default(), 871);
-    link.set_mycalls(vec!["LA1AAA".into()]);
+    let mut link = bare_link("LA1AAA", 871);
     link.connect(0.0, "LA1AAA", "LA2BBB", &[]).unwrap();
     let b = link.poll(0.0, false).expect("no ConnectReq");
     assert_eq!(b.header.kind, Kind::ConnectReq);
@@ -90,10 +88,7 @@ fn a_connect_after_an_abort_between_connect_reqs_waits_for_the_last_ones_answer(
 /// A CONNECT follows. Nothing of A's own goes before the first wait ends.
 #[test]
 fn a_later_end_does_not_shorten_an_earlier_discs_wait() {
-    let modem = Arc::new(Modem::new(OfdmParams::narrow(), 0.1));
-    let mut link = Link::new(modem, LinkConfig::default(), 870);
-    link.set_mycalls(vec!["LA1AAA".into()]);
-    link.set_listen(true);
+    let mut link = bare_link("LA1AAA", 870);
     let turnaround = link.config().turnaround_s;
     // Polls at `t` on a clear channel; puts what goes on the air, and returns its kind,
     // session and end.
@@ -202,27 +197,35 @@ fn an_unreadable_retry_does_not_end_the_refusal_of_an_aborted_call() {
     assert!(matches!(link.state, State::Idle), "the retry was taken as a new call");
 }
 
-/// An ABORT while our DiscAck to the peer's Disc is on the air leaves an entry that
-/// answers only a repeat of that Disc: the peer has closed, so a later data burst on the
-/// id is another session's, and gets nothing.
+/// After the peer's Disc, once our DiscAck has gone out, or after an ABORT while it is
+/// on the air, the entry answers only a repeat of that Disc: the peer has closed, so a
+/// later data burst on the id is another session's, and gets nothing.
 #[test]
-fn an_abort_while_our_disc_ack_is_on_the_air_answers_only_the_peers_disc() {
-    let mut link = bare_link("LA2BBB", 874);
-    let turnaround = link.config().turnaround_s;
-    link.on_burst(0.0, &connect_burst(Kind::ConnectReq, 5, ("LA1AAA", "LA2BBB"), &[], false, 0));
-    let b = link.poll(turnaround, false).expect("no ConnectAck");
-    assert_eq!(b.header.kind, Kind::ConnectAck);
-    let mut t = turnaround + link.modem.burst_seconds(b.header.level, b.header.ncw as usize) as f64;
-    link.tx_done(t);
-    let mut disc = probe(5, false, 0);
-    disc.header.kind = Kind::Disc;
-    t += 0.5;
-    link.on_burst(t, &disc);
-    let b = link.poll(t + turnaround, false).expect("no DiscAck");
-    assert_eq!(b.header.kind, Kind::DiscAck);
-    link.abort(t + turnaround + 0.05);
-    link.tx_done(t + turnaround + link.disc_s());
-    assert!(!answered_with_a_disc(&mut link, 5, t + 5.0), "a later data burst got a Disc");
+fn after_the_peers_disc_only_a_repeat_of_it_is_answered() {
+    for abort in [false, true] {
+        let mut link = bare_link("LA2BBB", 874);
+        let turnaround = link.config().turnaround_s;
+        link.on_burst(0.0, &connect_burst(Kind::ConnectReq, 5, ("LA1AAA", "LA2BBB"), &[], false, 0));
+        let b = link.poll(turnaround, false).expect("no ConnectAck");
+        assert_eq!(b.header.kind, Kind::ConnectAck);
+        let mut t = turnaround + link.modem.burst_seconds(b.header.level, b.header.ncw as usize) as f64;
+        link.tx_done(t);
+        let mut disc = probe(5, false, 0);
+        disc.header.kind = Kind::Disc;
+        t += 0.5;
+        link.on_burst(t, &disc);
+        let b = link.poll(t + turnaround, false).expect("no DiscAck");
+        assert_eq!(b.header.kind, Kind::DiscAck);
+        if abort {
+            link.abort(t + turnaround + 0.05);
+        }
+        link.tx_done(t + turnaround + link.disc_s());
+        assert!(matches!(link.state, State::Idle), "abort {abort}: not closed");
+        assert!(!answered_with_a_disc(&mut link, 5, t + 5.0), "abort {abort}: a later data burst got a Disc");
+        link.on_burst(t + 10.0, &disc);
+        let got = link.poll(t + 10.0 + turnaround, false).map(|b| (b.header.kind, b.header.session));
+        assert_eq!(got, Some((Kind::DiscAck, 5)), "abort {abort}: the repeated Disc");
+    }
 }
 
 /// The refusal of an aborted call holds only for its caller: another caller's call on the

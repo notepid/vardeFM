@@ -175,12 +175,13 @@ impl Dead {
             e.until = s.call_until;
             return;
         }
-        // The peer has closed: its Disc, which our DiscAck answers (due, on the air or
-        // sent), or its DiscAck to DISCONNECT's Disc, was its last burst, but for a Disc
-        // that crossed ours. A later burst on the id is another session's.
+        // The peer has closed: its Disc, which our DiscAck answers (due, or on the air,
+        // as at `End::PeerClosed`), or its DiscAck to DISCONNECT's Disc, was its last
+        // burst, but for a Disc that crossed ours. A later burst on the id is another
+        // session's.
         let disc_ack =
             matches!(s.phase, Phase::Respond { kind: Kind::DiscAck, .. } | Phase::Sending { kind: Kind::DiscAck, .. });
-        if disc_ack || matches!(end, End::PeerClosed | End::Disconnect) {
+        if disc_ack || end == End::Disconnect {
             e.answers = Answers::Disc;
         }
         let (mut due, mut on_air) = (None, None);
@@ -329,6 +330,8 @@ impl Dead {
     /// is due; an answer Disc to its entry takes its place. It is dropped once a busy
     /// channel has held it back for `busy_limit_s`, or with its entry.
     pub(crate) fn poll(&mut self, now: f64, busy: bool, live_quiet: bool) -> Option<Burst> {
+        // A second burst would take `on_air` from the first, and its wait with it.
+        debug_assert!(self.on_air.is_none(), "polled while an ended session's burst is on the air");
         self.entries.retain(|e| now <= e.until);
         let (turnaround, entries) = (self.turnaround_s, &self.entries);
         self.answers.retain(|d| now - d.at <= turnaround && entries.iter().any(|e| e.key == d.key));
