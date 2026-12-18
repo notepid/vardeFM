@@ -318,4 +318,105 @@ mod tests {
         assert_eq!((st.rx_position(), st.busy()), (pos, busy));
         assert_eq!(st.link_view().state, vardefm_link::LinkState::Connecting);
     }
+
+    /// Two stations connect, send data and disconnect, on one sample clock. An answer
+    /// (to a ConnectReq, to a burst with data, to a Disc) keys up `turnaround_s` after
+    /// the burst it answers was decoded, and a burst is decoded at most ncp/2 before its
+    /// last sample, so the gap from the end of that burst is at least `turnaround_s`
+    /// less ncp/2. Any burst, an answer or one started on a clear channel, keys up only
+    /// after the other station has dropped its PTT (`txtail_s`) and its radio has had
+    /// `KEYUP_S` to switch back to receive.
+    #[test]
+    fn a_burst_after_the_peers_keys_up_after_its_ptt_tail() {
+        // A radio's switch from transmit to receive, as the FM channel simulator's
+        // default key-up delay.
+        const KEYUP_S: f64 = 0.05;
+        let link = LinkConfig::default();
+        let txtail_s = crate::EngineConfig::default().txtail_s as f64;
+        for params in [OfdmParams::narrow(), OfdmParams::wide()] {
+            let mode = params.name;
+            let fs = params.fs as f64;
+            let answer_gap_s = link.turnaround_s - (params.ncp / 2) as f64 / fs;
+            let modem = Arc::new(Modem::new(params, 0.15));
+            let mut st =
+                [Station::new("A", modem.clone(), link.clone(), 1), Station::new("B", modem.clone(), link.clone(), 2)];
+            st[0].host_line(0.0, "MYCALL LA1AAA");
+            st[1].host_line(0.0, "MYCALL LA2BBB");
+            st[1].host_line(0.0, "LISTEN ON");
+            st[0].host_line(0.0, "CONNECT LA1AAA LA2BBB");
+            let tail = (txtail_s * fs) as usize;
+            // Per station: the audio on the air and the sample it started at.
+            let mut tx: [Option<(Vec<f32>, usize)>; 2] = [None, None];
+            // Per station: the sample just past its last burst's audio.
+            let mut last_end: [Option<(usize, Header)>; 2] = [None, None];
+            // Each reply: the header of the burst it answers, and the gap in seconds.
+            let mut gaps: Vec<(Header, f64)> = Vec::new();
+            let (mut delivered, mut closing, mut closed) = (Vec::new(), false, false);
+            let mut t = 0;
+            while !closed {
+                assert!(t < 60 * fs as usize, "{mode}: session not closed, gaps {gaps:?}");
+                if delivered.len() == 100 && !closing {
+                    st[0].host_line(t as f64 / fs, "DISCONNECT");
+                    closing = true;
+                }
+                let now = (t + CHUNK) as f64 / fs;
+                for i in 0..2 {
+                    let mut heard = [0.0f32; CHUNK];
+                    if let Some((audio, start)) = &tx[1 - i] {
+                        for (k, x) in heard.iter_mut().enumerate() {
+                            *x = (t + k).checked_sub(*start).and_then(|j| audio.get(j)).copied().unwrap_or(0.0);
+                        }
+                    }
+                    st[i].rx_audio(now, &heard);
+                }
+                for i in 0..2 {
+                    if let Some((audio, start)) = &tx[i] {
+                        if t + CHUNK >= start + audio.len() + tail {
+                            st[i].tx_done(now);
+                            tx[i] = None;
+                        }
+                    }
+                    if tx[i].is_none() {
+                        if let Some(x) = st[i].poll_tx(now) {
+                            let start = t + CHUNK;
+                            // A reply: the other station's last burst ended after ours.
+                            if let Some((other, h)) =
+                                last_end[1 - i].filter(|&(e, _)| last_end[i].is_none_or(|(own, _)| e > own))
+                            {
+                                gaps.push((h, (start - other) as f64 / fs));
+                            }
+                            last_end[i] = Some((start + x.audio.len(), x.header));
+                            tx[i] = Some((x.audio, start));
+                        }
+                    }
+                }
+                for i in 0..2 {
+                    for o in st[i].take_output() {
+                        match o {
+                            HostOut::Line(l) if i == 0 && l.starts_with("CONNECTED") => st[0].host_data(&[0x5a; 100]),
+                            HostOut::Line(l) if i == 0 && l == "DISCONNECTED" => closed = true,
+                            HostOut::Data(d) if i == 1 => delivered.extend(d),
+                            _ => {}
+                        }
+                    }
+                }
+                t += CHUNK;
+            }
+            let answered = |h: &Header| h.ncw > 0 || h.kind == Kind::Disc;
+            // Bursts with codewords and header-only bursts are decoded on different paths.
+            for (what, with_codewords) in [("codewords", true), ("header only", false)] {
+                assert!(
+                    gaps.iter().any(|(h, _)| answered(h) && (h.ncw > 0) == with_codewords),
+                    "{mode}: no answer to a burst with {what}, gaps {gaps:?}"
+                );
+            }
+            for &(h, g) in &gaps {
+                let at = format!("{mode}: {g} s after {:?} with {} codewords, gaps {gaps:?}", h.kind, h.ncw);
+                assert!(g >= txtail_s + KEYUP_S, "{at}");
+                if answered(&h) {
+                    assert!(g >= answer_gap_s, "{at}");
+                }
+            }
+        }
+    }
 }
