@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use vardefm_link::LinkConfig;
-use vardefm_modem::{Detector, Modem, OfdmParams, LEVELS, MAX_DIGIS};
+use vardefm_modem::{Detector, Modem, OfdmParams, RxEvent, LEVELS, MAX_DIGIS};
 use vardefm_sim::{transmit, Fading, FmChannelConfig};
 
 /// Audio step: 10 ms.
@@ -299,7 +299,20 @@ impl Engine {
                     }
                 }
                 self.incoming[i].retain(|(s, audio)| s + audio.len() as u64 > b);
-                for burst in self.stations[i].rx_audio(now, &chunk) {
+                for e in self.stations[i].rx_audio(now, &chunk) {
+                    let burst = match e {
+                        RxEvent::Burst(b) => b,
+                        RxEvent::Miss(m) => {
+                            self.log(format!(
+                                "{now:8.2}s {} miss {:<10} at {} SNR {} dB",
+                                self.stations[i].name,
+                                m.stage.name(),
+                                m.start_sample,
+                                m.snr_db.map_or("    -".into(), |s| format!("{s:5.1}")),
+                            ));
+                            continue;
+                        }
+                    };
                     let h = burst.header;
                     let ok = burst.payload.iter().filter(|p| p.is_some()).count();
                     self.log(format!(

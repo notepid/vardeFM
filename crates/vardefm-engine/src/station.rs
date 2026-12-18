@@ -7,7 +7,7 @@ use crate::host::{parse, Command};
 use crate::VERSION;
 use std::sync::Arc;
 use vardefm_link::{Link, LinkConfig, LinkEvent, LinkView, Node, TxInfo};
-use vardefm_modem::{Header, Modem, Receiver, RxBurst};
+use vardefm_modem::{Header, Modem, Receiver, RxEvent};
 
 /// Output for the host application.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -185,13 +185,14 @@ impl Station {
         self.node.link.view()
     }
 
-    /// Received audio. Returns any bursts decoded (for logging).
-    pub fn rx_audio(&mut self, now: f64, samples: &[f32]) -> Vec<RxBurst> {
+    /// Received audio. Returns the bursts decoded and the detections given up (for
+    /// logging).
+    pub fn rx_audio(&mut self, now: f64, samples: &[f32]) -> Vec<RxEvent> {
         if self.transmitting {
             return Vec::new();
         }
-        let bursts = self.rx.push(samples);
-        for b in &bursts {
+        let events = self.rx.push(samples);
+        for b in events.iter().filter_map(RxEvent::burst) {
             self.node.on_burst(now, b);
         }
         let busy = self.rx.busy();
@@ -199,7 +200,7 @@ impl Station {
             self.busy_reported = busy;
             self.line(if busy { "BUSY ON" } else { "BUSY OFF" });
         }
-        bursts
+        events
     }
 
     /// Everything for the host since the last call, in order.
@@ -266,7 +267,7 @@ mod tests {
         let air = air();
         let (mut on, mut off, mut decoded) = (false, false, 0);
         for (step, chunk) in air.chunks(CHUNK).enumerate() {
-            for b in st.rx_audio(step as f64 * 0.01, chunk) {
+            for b in st.rx_audio(step as f64 * 0.01, chunk).iter().filter_map(RxEvent::burst) {
                 decoded += 1;
                 assert!(
                     b.end_sample <= st.rx_position(),

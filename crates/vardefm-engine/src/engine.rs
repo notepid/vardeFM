@@ -14,7 +14,7 @@ use crate::station::{HostOut, Station};
 use std::io;
 use std::sync::Arc;
 use vardefm_link::{valid_hop_margin, LinkConfig, TxInfo, MAX_HOP_MARGIN_S};
-use vardefm_modem::{AudioLevel, Detector, Header, Modem, OfdmParams, LEVELS};
+use vardefm_modem::{AudioLevel, Detector, Header, Modem, OfdmParams, RxEvent, RxMiss, LEVELS};
 
 /// Sample rate the engine expects for received and transmitted audio (Hz).
 pub const RATE: u32 = 48_000;
@@ -39,10 +39,12 @@ pub trait Ptt: Send {
 }
 
 /// Structured per-burst statistics. Also rendered as lines in [`RadioEngine::log`].
+/// `Miss` is a detection the receiver gave up; noise can cause one too.
 #[derive(Clone, Debug)]
 pub enum Report {
     Tx { time_s: f64, repeat: bool, header: Header, info: TxInfo, air_s: f32 },
     Rx { time_s: f64, header: Header, codewords_ok: usize, snr_db: f32, level: AudioLevel },
+    Miss { time_s: f64, miss: RxMiss },
 }
 
 impl Report {
@@ -64,6 +66,13 @@ impl Report {
                 format!("{:?}", h.kind),
                 h.ncw,
                 level.peak_dbfs
+            ),
+            Self::Miss { time_s, miss } => format!(
+                "{time_s:8.2}s miss {:<10} at {} SNR {} dB  peak {:5.1} dBFS",
+                miss.stage.name(),
+                miss.start_sample,
+                miss.snr_db.map_or("    -".into(), |s| format!("{s:5.1}")),
+                miss.level.peak_dbfs
             ),
         }
     }
@@ -334,7 +343,14 @@ impl<S: AudioSink> RadioEngine<S> {
             }
         } else {
             if let Some(c) = chunk {
-                for b in self.station.rx_audio(now, c) {
+                for e in self.station.rx_audio(now, c) {
+                    let b = match e {
+                        RxEvent::Burst(b) => b,
+                        RxEvent::Miss(miss) => {
+                            self.push_report(Report::Miss { time_s: now, miss });
+                            continue;
+                        }
+                    };
                     let ok = b.payload.iter().filter(|p| p.is_some()).count();
                     let report = Report::Rx {
                         time_s: now,
