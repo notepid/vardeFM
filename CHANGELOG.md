@@ -57,8 +57,10 @@ On-air compatible with 0.3.0 to 0.3.3: only retry timing changed.
   minute. The sound card now runs with 20 ms periods (or the nearest the device allows),
   and no errors were seen in the same test. Received audio reaches the modem up to
   about 20 ms later. PTT release is now timed from when the last sample has played, not
-  from when it was handed to the sound card, so `--txtail` does not lose time to the
-  larger buffer. `modem`, `monitor` and `tone` print the sound card period at startup.
+  from when it was handed to the sound card, using the output delay the audio system
+  reports. So `--txtail` no longer loses time to the sound card's buffer, or to a sound
+  server such as PipeWire, which adds 10-50 ms. `modem`, `monitor` and `tone` print
+  the sound card period at startup.
 - **DISCONNECT waits for earlier data correctly after the data port reconnects or
   fails.** Before DISCONNECT is passed on, the server checks that all data the host
   sent first has arrived. After the host reconnected the data port, the old

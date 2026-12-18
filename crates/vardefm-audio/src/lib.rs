@@ -166,13 +166,6 @@ impl Resampler {
 /// codecs pick by default through plughw) xrun every few seconds; 20 ms does not.
 const PERIOD_MS: u32 = 20;
 
-/// Periods in the sound card's ring buffer (cpal's ALSA backend always uses two).
-///
-/// This mirrors a private constant of cpal, `DEFAULT_PERIODS` in cpal's
-/// `src/host/alsa/mod.rs` (cpal 0.18.2). When updating cpal, check that it is still 2
-/// and that both `BufferSize::Fixed` and `BufferSize::Default` still use it.
-const RING_PERIODS: usize = 2;
-
 /// The buffer size to ask for: a 20 ms period at `device_rate`, clamped to what the
 /// device supports. `Default` if the device does not say.
 fn buffer_size_for(device_rate: u32, supported: &SupportedBufferSize) -> BufferSize {
@@ -192,27 +185,47 @@ pub fn period_note(period_frames: Option<u32>, rate: u32) -> String {
     }
 }
 
-/// Delays counts of samples handed to the sound card until they have been played: a
-/// period written in one callback has played once `depth` more callbacks have run.
-struct PlayoutLag {
-    depth: usize,
-    held: VecDeque<u64>,
+/// Counts samples handed to the sound card as played once the card has really played
+/// them, using the output delay the audio system reports in each callback.
+///
+/// Positions are in device frames. In each callback, the first frame it writes will
+/// play `delay` frames from now, so every frame written before this callback, except
+/// the last `delay` of them, has played.
+struct PlayoutClock {
+    /// Device frames written before the current callback.
+    written: u64,
+    /// Per earlier callback: (device frame position after it, modem samples it took).
+    held: VecDeque<(u64, u64)>,
 }
 
-impl PlayoutLag {
-    fn new(depth: usize) -> Self {
-        Self { depth, held: VecDeque::with_capacity(depth + 1) }
+impl PlayoutClock {
+    fn new() -> Self {
+        Self { written: 0, held: VecDeque::new() }
     }
 
-    /// Record the samples taken in this callback; returns how many have now played.
-    fn push(&mut self, taken: u64) -> u64 {
-        self.held.push_back(taken);
-        if self.held.len() > self.depth {
-            self.held.pop_front().unwrap_or(0)
-        } else {
-            0
+    /// Record a callback that writes `frames` device frames holding `taken` modem
+    /// samples, with the first of them `delay` frames from playing. Returns the modem
+    /// samples that have now played.
+    fn push(&mut self, frames: u64, taken: u64, delay: u64) -> u64 {
+        let played_to = self.written.saturating_sub(delay);
+        let mut played = 0;
+        while let Some(&(end, n)) = self.held.front() {
+            if end > played_to {
+                break;
+            }
+            played += n;
+            self.held.pop_front();
         }
+        self.written += frames;
+        self.held.push_back((self.written, taken));
+        played
     }
+}
+
+/// The output delay of a callback in device frames: from `callback` to `playback`,
+/// or 0 if the audio system gives a playback time that is not later.
+fn delay_frames(callback: cpal::StreamInstant, playback: cpal::StreamInstant, rate: u32) -> u64 {
+    playback.checked_duration_since(callback).map_or(0, |d| (d.as_secs_f64() * rate as f64).round() as u64)
 }
 
 /// Capture: 48 kHz mono chunks arrive on `rx`.
@@ -390,10 +403,11 @@ impl AudioOut {
     }
 
     /// Queued samples played (or dropped by `flush`) so far. A sample counts once the
-    /// card's ring buffer holding it has drained, not when the card takes it, so PTT
-    /// timing measured from here covers the ring's latency. On Linux (ALSA) this is
-    /// accurate to about one period. Other audio systems (e.g. WASAPI shared mode) can
-    /// add latency of their own that this does not see.
+    /// output delay the audio system reports (ring buffer, plus any sound server such
+    /// as PipeWire, or WASAPI's own latency) has passed since it was handed over, so PTT
+    /// timing measured from here covers it. It is updated once per period, so it lags
+    /// the real playout by up to one period (20 ms). If an audio system reports no
+    /// delay, samples count as played one period after they were handed over.
     pub fn consumed(&self) -> u64 {
         self.consumed.load(Ordering::Acquire)
     }
@@ -453,10 +467,10 @@ where
     // Resampling 48 kHz -> device rate: pull modem samples as needed.
     let mut rs = (rate != RATE).then(|| Resampler::new(RATE, rate));
     let mut pending: VecDeque<f32> = VecDeque::new();
-    let mut lag = PlayoutLag::new(RING_PERIODS);
+    let mut clock = PlayoutClock::new();
     dev.build_output_stream(
         *cfg,
-        move |data: &mut [T], _| {
+        move |data: &mut [T], info: &cpal::OutputCallbackInfo| {
             let frames = data.len() / channels;
             let mut taken = 0u64;
             {
@@ -474,7 +488,11 @@ where
                     }
                 }
             }
-            consumed.fetch_add(lag.push(taken), Ordering::AcqRel);
+            // `taken` is counted with this callback's frames. When resampling, the last
+            // few of them may wait in `pending` for the next callback: a few frames' error.
+            let ts = info.timestamp();
+            let delay = delay_frames(ts.callback, ts.playback, rate);
+            consumed.fetch_add(clock.push(frames as u64, taken, delay), Ordering::AcqRel);
             for frame in data.chunks_mut(channels) {
                 let x = pending.pop_front().unwrap_or(0.0).clamp(-1.0, 1.0);
                 for (i, s) in frame.iter_mut().enumerate() {
@@ -496,6 +514,65 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Feed `PlayoutClock` callbacks of `(frames, taken, delay)`; returns what each one released.
+    fn run_clock(calls: &[(u64, u64, u64)]) -> Vec<u64> {
+        let mut c = PlayoutClock::new();
+        calls.iter().map(|&(f, t, d)| c.push(f, t, d)).collect()
+    }
+
+    #[test]
+    fn playout_clock_on_a_two_period_ring_releases_two_callbacks_later() {
+        // hw/plughw at 20 ms periods: cpal reports 0.8 periods still to play (measured).
+        let calls = [(960, 960, 768), (960, 960, 768), (960, 960, 768), (960, 0, 768), (960, 0, 768)];
+        assert_eq!(run_clock(&calls), [0, 0, 960, 960, 960]);
+    }
+
+    #[test]
+    fn playout_clock_waits_out_a_long_server_delay() {
+        // PipeWire `default`: 640-frame periods, up to 2486 frames of delay (measured).
+        // The first callback's samples have played once 640 + 2486 frames were written
+        // before a callback: the 6th (5 x 640 = 3200).
+        let mut calls = vec![(640, 640, 2486)];
+        calls.extend([(640, 0, 2486); 6]);
+        assert_eq!(run_clock(&calls), [0, 0, 0, 0, 0, 640, 0]);
+    }
+
+    #[test]
+    fn playout_clock_counts_partly_silent_callbacks_by_what_they_took() {
+        // The burst ends 100 samples into a callback; the rest of it is silence.
+        let calls = [(960, 960, 768), (960, 100, 768), (960, 0, 768), (960, 0, 768)];
+        assert_eq!(run_clock(&calls), [0, 0, 960, 100]);
+    }
+
+    #[test]
+    fn playout_clock_with_no_reported_delay_releases_one_callback_later() {
+        let calls = [(960, 960, 0), (960, 500, 0), (960, 0, 0)];
+        assert_eq!(run_clock(&calls), [0, 960, 500]);
+    }
+
+    #[test]
+    fn playout_clock_works_in_device_frames_when_resampling() {
+        // 44.1 kHz device: 882 frames carry 960 modem samples.
+        let calls = [(882, 960, 700), (882, 960, 700), (882, 0, 700), (882, 0, 700)];
+        assert_eq!(run_clock(&calls), [0, 0, 960, 960]);
+    }
+
+    #[test]
+    fn playout_clock_never_counts_back_and_loses_nothing_when_the_delay_jumps() {
+        let calls = [(960, 960, 768), (960, 960, 2500), (960, 960, 100), (960, 0, 3000), (960, 0, 0), (960, 0, 0)];
+        let out = run_clock(&calls);
+        assert_eq!(out, [0, 0, 960, 0, 1920, 0]);
+        assert_eq!(out.iter().sum::<u64>(), 2880);
+    }
+
+    #[test]
+    fn delay_frames_converts_and_clamps() {
+        let t = |ns| cpal::StreamInstant::from_nanos(ns);
+        assert_eq!(delay_frames(t(1_000_000_000), t(1_020_000_000), 48_000), 960);
+        assert_eq!(delay_frames(t(1_000_000_000), t(1_000_000_000), 48_000), 0);
+        assert_eq!(delay_frames(t(1_000_000_000), t(990_000_000), 48_000), 0);
+    }
 
     #[test]
     fn dropped_chunks_count_their_samples() {
@@ -555,17 +632,5 @@ mod tests {
         assert_eq!(period_note(Some(960), 48_000), ", period 960 (20.0 ms)");
         assert_eq!(period_note(Some(241), 48_000), ", period 241 (5.0 ms)");
         assert_eq!(period_note(None, 48_000), "");
-    }
-
-    #[test]
-    fn playout_lag_releases_each_period_after_the_ring_has_drained() {
-        let mut lag = PlayoutLag::new(2);
-        assert_eq!(lag.push(5), 0);
-        assert_eq!(lag.push(7), 0);
-        assert_eq!(lag.push(0), 5);
-        assert_eq!(lag.push(3), 7);
-        assert_eq!(lag.push(0), 0);
-        assert_eq!(lag.push(0), 3);
-        assert_eq!(lag.push(0), 0);
     }
 }
