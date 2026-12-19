@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use vardefm_link::LinkConfig;
-use vardefm_modem::{Detector, Modem, OfdmParams, LEVELS, MAX_DIGIS};
+use vardefm_modem::{Detector, Modem, OfdmParams, RxEvent, LEVELS, MAX_DIGIS};
 use vardefm_sim::{transmit, Fading, FmChannelConfig};
 
 /// Audio step: 10 ms.
@@ -294,29 +294,7 @@ impl Engine {
 
             // Receive this step's audio.
             for i in 0..n {
-                let mut chunk = vec![0f32; STEP];
-                let (a, b) = (self.t, self.t + STEP as u64);
-                for (s, audio) in &self.incoming[i] {
-                    let end = s + audio.len() as u64;
-                    if end <= a || *s >= b {
-                        continue;
-                    }
-                    for k in a.max(*s)..b.min(end) {
-                        chunk[(k - a) as usize] += audio[(k - s) as usize];
-                    }
-                }
-                self.incoming[i].retain(|(s, audio)| s + audio.len() as u64 > b);
-                for burst in self.stations[i].rx_audio(now, &chunk) {
-                    let h = burst.header;
-                    let ok = burst.payload.iter().filter(|p| p.is_some()).count();
-                    self.log(format!(
-                        "{now:8.2}s {} rx {:<10} cw {ok:>2}/{:<2} SNR {:5.1} dB",
-                        self.stations[i].name,
-                        format!("{:?}", h.kind),
-                        h.ncw,
-                        burst.snr_db
-                    ));
-                }
+                self.receive(i, now);
             }
 
             // Host output (digipeaters have no host; their lines are dropped).
@@ -342,6 +320,49 @@ impl Engine {
                     thread::sleep(target - real);
                 }
             }
+        }
+    }
+
+    /// Give station `i` the audio reaching it in the step that starts at `self.t`, and
+    /// log what it receives.
+    fn receive(&mut self, i: usize, now: f64) {
+        let mut chunk = vec![0f32; STEP];
+        let (a, b) = (self.t, self.t + STEP as u64);
+        for (s, audio) in &self.incoming[i] {
+            let end = s + audio.len() as u64;
+            if end <= a || *s >= b {
+                continue;
+            }
+            for k in a.max(*s)..b.min(end) {
+                chunk[(k - a) as usize] += audio[(k - s) as usize];
+            }
+        }
+        self.incoming[i].retain(|(s, audio)| s + audio.len() as u64 > b);
+        for e in self.stations[i].rx_audio(now, &chunk) {
+            let burst = match e {
+                RxEvent::Burst(burst) => burst,
+                RxEvent::Miss(m) => {
+                    let start_s = self.stations[i].rx_time(m.start_sample, b as f64 / self.fs());
+                    self.log(format!(
+                        "{now:8.2}s {} miss {:<10} at {:.3} s SNR {} dB  peak {:5.1} dBFS",
+                        self.stations[i].name,
+                        m.stage.name(),
+                        start_s,
+                        m.snr_db.map_or("    -".into(), |s| format!("{s:5.1}")),
+                        m.level.peak_dbfs,
+                    ));
+                    continue;
+                }
+            };
+            let h = burst.header;
+            let ok = burst.payload.iter().filter(|p| p.is_some()).count();
+            self.log(format!(
+                "{now:8.2}s {} rx {:<10} cw {ok:>2}/{:<2} SNR {:5.1} dB",
+                self.stations[i].name,
+                format!("{:?}", h.kind),
+                h.ncw,
+                burst.snr_db
+            ));
         }
     }
 
@@ -427,5 +448,52 @@ mod tests {
             let modem = shared_modem(&cfg, OfdmParams::narrow());
             assert_eq!(modem.ofdm.detector(), detector);
         }
+    }
+
+    /// A miss is logged at the time its preamble A arrived, even when the station's
+    /// clock has run ahead of its receiver's (as while it transmits).
+    #[test]
+    fn a_miss_is_logged_at_the_time_it_arrived() {
+        use vardefm_modem::{Burst, Header, Kind};
+        let cfg = SimPairConfig { verbose: false, ..SimPairConfig::default() };
+        let params = OfdmParams::narrow();
+        let modem = shared_modem(&cfg, params.clone());
+        let stations = vec![
+            Station::new("A", modem.clone(), LinkConfig::default(), 1),
+            Station::new("B", modem, LinkConfig::default(), 2),
+        ];
+        let stats = Arc::new(Mutex::new(SimPairStats::default()));
+        let mut e = Engine {
+            stations,
+            ports: vec![None, None],
+            channel: FmChannelConfig::by_name("narrow").unwrap(),
+            incoming: vec![Vec::new(); 2],
+            tx_end: vec![None; 2],
+            // B's receiver has heard nothing of the first 30 steps.
+            t: 30 * STEP as u64,
+            tx_count: 0,
+            stats: stats.clone(),
+            stop: Arc::new(AtomicBool::new(false)),
+            cfg,
+        };
+        // Preambles A and B with nothing after them: the header fails.
+        let c = Modem::new(params, 0.0);
+        let header = Header { kind: Kind::Data, session: 0x44, level: 1, ncw: 1, ..Header::default() };
+        let burst = Burst { header, payload: vec![vec![0x5a; Modem::payload_bytes(1)]] };
+        let cut: Vec<f32> = c.modulate(&burst)[..2 * c.ofdm.p.symbol_len()].iter().map(|x| x * 0.5).collect();
+        // Off the step grid, so a time taken at the step's start or end would show.
+        let at = e.t + 20 * STEP as u64 + 123;
+        e.incoming[1].push((at, cut));
+        for _ in 0..100 {
+            let now = e.t as f64 / e.fs();
+            e.receive(1, now);
+            e.t += STEP as u64;
+        }
+        let log = stats.lock().unwrap().log.clone();
+        let first = log.iter().find(|l| l.contains(" B miss header ")).unwrap_or_else(|| panic!("no miss: {log:?}"));
+        let logged: f64 = first.split(" at ").nth(1).and_then(|r| r.split(' ').next()).unwrap().parse().unwrap();
+        let want = at as f64 / e.fs();
+        let ncp_s = c.ofdm.p.ncp as f64 / e.fs();
+        assert!((logged - want).abs() <= ncp_s, "{first:?}, burst at {want:.3} s");
     }
 }

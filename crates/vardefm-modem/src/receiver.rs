@@ -1,4 +1,4 @@
-//! Streaming receiver: feed audio in chunks, get decoded bursts out.
+//! Streaming receiver: feed audio in chunks, get decoded bursts and failed detections out.
 
 use crate::busy::BusyDetector;
 use crate::{Header, Modem, Unpacked, LEVELS};
@@ -19,6 +19,78 @@ pub struct RxBurst {
     pub end_sample: u64,
     /// Received audio level over the burst, dB relative to full scale.
     pub level: AudioLevel,
+}
+
+/// The step at which a detected frame was given up.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MissStage {
+    /// The frame could not be demodulated: it starts before the audio the receiver still
+    /// holds. A guard: no detector has been seen to place a frame there, even in audio
+    /// that starts inside a burst's preambles.
+    Demodulate,
+    /// The header failed its LDPC decode or its CRC.
+    Header,
+}
+
+impl MissStage {
+    /// Lower-case name, for logs and the monitor API.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Demodulate => "demodulate",
+            Self::Header => "header",
+        }
+    }
+}
+
+/// A detection that did not become a burst.
+///
+/// The detector also fires on noise, so a miss need not be a burst that was sent. One
+/// burst can give several misses: the search goes on just past each failed detection and
+/// may find the same burst again further in, so each later miss has a later
+/// `start_sample`. To count lost bursts, take the misses that start within one burst's
+/// length of the first as one burst.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RxMiss {
+    pub stage: MissStage,
+    /// Sample index where preamble A starts, as the detector placed it, counted in the
+    /// samples given to this receiver. A caller that stops feeding the receiver (while
+    /// transmitting, say) must convert this to its own clock.
+    pub start_sample: u64,
+    /// SNR per symbol (Es/N0) estimated from the header's pilots, dB; `None` if the
+    /// frame did not demodulate.
+    pub snr_db: Option<f32>,
+    /// Received audio level over the preambles and header, dB relative to full scale.
+    pub level: AudioLevel,
+}
+
+/// What [`Receiver::push`] returns, in the order the frames arrived.
+#[derive(Clone, Debug)]
+pub enum RxEvent {
+    Burst(RxBurst),
+    Miss(RxMiss),
+}
+
+impl RxEvent {
+    pub fn burst(&self) -> Option<&RxBurst> {
+        match self {
+            Self::Burst(b) => Some(b),
+            Self::Miss(_) => None,
+        }
+    }
+
+    pub fn into_burst(self) -> Option<RxBurst> {
+        match self {
+            Self::Burst(b) => Some(b),
+            Self::Miss(_) => None,
+        }
+    }
+
+    pub fn miss(&self) -> Option<&RxMiss> {
+        match self {
+            Self::Burst(_) => None,
+            Self::Miss(m) => Some(m),
+        }
+    }
 }
 
 /// RMS and peak level of a stretch of audio, dB relative to full scale.
@@ -118,7 +190,9 @@ impl Receiver {
         self.detector.resume();
     }
 
-    pub fn push(&mut self, samples: &[f32]) -> Vec<RxBurst> {
+    /// Push received audio. Returns the bursts decoded and the detections given up
+    /// since the last call.
+    pub fn push(&mut self, samples: &[f32]) -> Vec<RxEvent> {
         let start = self.buf.len();
         self.buf.extend_from_slice(samples);
         // A NaN or Inf from the sound card, or a sample so far beyond full scale that a
@@ -151,18 +225,33 @@ impl Receiver {
         self.hold_until = Some(self.hold_until.map_or(end, |t| t.max(end)));
     }
 
+    /// Samples from the start of preamble A to the body of preamble B.
+    fn preamble_a_len(&self) -> usize {
+        let p = &self.modem.ofdm.p;
+        p.symbol_len() + p.ncp
+    }
+
     /// Level of the burst whose preamble B body starts at `b`, from the start of
     /// preamble A to the end of its last data symbol, or to the end of `buf` if that comes
     /// first (a burst is decoded up to ncp/2 before its end).
     fn burst_level(&self, b: usize, nsym: usize) -> AudioLevel {
-        let p = &self.modem.ofdm.p;
-        let start = b.saturating_sub(p.ncp + p.symbol_len());
+        let start = b.saturating_sub(self.preamble_a_len());
         let end = self.modem.ofdm.frame_end(b, nsym).min(self.buf.len());
         AudioLevel::of(&self.buf[start.min(end)..end])
     }
 
+    /// The frame whose preamble B body starts at `b` given up at `stage`.
+    fn miss(&self, stage: MissStage, b: usize, snr_db: Option<f32>) -> RxEvent {
+        RxEvent::Miss(RxMiss {
+            stage,
+            start_sample: (self.base + b as u64).saturating_sub(self.preamble_a_len() as u64),
+            snr_db,
+            level: self.burst_level(b, self.modem.header_symbols()),
+        })
+    }
+
     /// One processing step. Returns Some(true) if something changed and we should go again.
-    fn step(&mut self, out: &mut Vec<RxBurst>) -> Option<bool> {
+    fn step(&mut self, out: &mut Vec<RxEvent>) -> Option<bool> {
         let m = &self.modem;
         let hdr_syms = m.header_symbols();
         if let Some(Pending { b, resume, header: h }) = self.pending {
@@ -175,13 +264,17 @@ impl Receiver {
             // train the channel estimate for the payload.
             let known = m.header_carriers(&h);
             let Some(frame) = m.ofdm.demodulate_known(&self.buf, b, nsym, &known) else {
+                // The header demodulated from the same start and `frame_needs` is in, so this
+                // cannot fail; a release build still reports it rather than lose it silently.
+                debug_assert!(false, "payload of a decoded header failed to demodulate");
+                out.push(self.miss(MissStage::Demodulate, b, None));
                 self.search = resume;
                 return Some(true);
             };
             let payload = m.decode_payload(&h, &frame);
             let level = self.burst_level(b, nsym);
             let end_sample = self.base + frame.end as u64;
-            out.push(RxBurst { header: h, payload, snr_db: frame.snr_db, end_sample, level });
+            out.push(RxEvent::Burst(RxBurst { header: h, payload, snr_db: frame.snr_db, end_sample, level }));
             self.hold(end_sample);
             self.search = frame.end;
             return Some(true);
@@ -199,11 +292,18 @@ impl Receiver {
                 }
                 #[cfg(test)]
                 HEADER_DECODES.with(|n| n.set(n.get() + 1));
-                let header =
-                    m.ofdm.demodulate(&self.buf, b, hdr_syms).and_then(|f| m.decode_header(&f).map(|h| (h, f)));
+                let Some(f) = m.ofdm.demodulate(&self.buf, b, hdr_syms) else {
+                    out.push(self.miss(MissStage::Demodulate, b, None));
+                    self.search = found.resume;
+                    return Some(true);
+                };
+                let Some(header) = m.decode_header(&f) else {
+                    out.push(self.miss(MissStage::Header, b, Some(f.snr_db)));
+                    self.search = found.resume;
+                    return Some(true);
+                };
                 match header {
-                    None => self.search = found.resume,
-                    Some((Unpacked::Known(h), f)) if h.ncw == 0 => {
+                    Unpacked::Known(h) if h.ncw == 0 => {
                         // Measure the SNR the way a data burst does (with the header as
                         // training), so that rate adaptation sees the same numbers.
                         let known = m.header_carriers(&h);
@@ -211,11 +311,11 @@ impl Receiver {
                             m.ofdm.demodulate_known(&self.buf, b, hdr_syms, &known).map_or(f.snr_db, |g| g.snr_db);
                         let end_sample = self.base + f.end as u64;
                         let level = self.burst_level(b, hdr_syms);
-                        out.push(RxBurst { header: h, payload: Vec::new(), snr_db, end_sample, level });
+                        out.push(RxEvent::Burst(RxBurst { header: h, payload: Vec::new(), snr_db, end_sample, level }));
                         self.hold(end_sample);
                         self.search = f.end;
                     }
-                    Some((Unpacked::Known(h), _)) => {
+                    Unpacked::Known(h) => {
                         debug_assert!((h.level as usize) < LEVELS.len());
                         self.pending = Some(Pending { b, resume: found.resume, header: h });
                     }
@@ -224,7 +324,7 @@ impl Receiver {
                     // no longer than a burst at its level can run. Nothing in it is
                     // decoded, but the search goes on after its header, so a known burst
                     // that starts inside it is still received.
-                    Some((Unpacked::Unknown { level, ncw }, f)) => {
+                    Unpacked::Unknown { level, ncw } => {
                         if ncw > 0 {
                             let ncw = (ncw as usize).min(m.max_ncw(level));
                             let nsym = hdr_syms + ncw * m.symbols_per_codeword(level);

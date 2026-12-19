@@ -35,8 +35,20 @@ sooner.
   `FmChannelConfig::check` refuses a channel that `transmit` cannot simulate; the CLI
   and `SimPair::start` call it before the first burst. Simulator only: nothing on the
   air changes. (#114, #126)
+- **The receiver reports detections it gives up.** A frame the detector finds but
+  whose header fails its LDPC decode or CRC, or that cannot be demodulated, comes out
+  as an `RxMiss` with its start sample, the stage that failed, the header's pilot SNR
+  and the audio level. The radio log, `sim-pair`, `monitor` and
+  `decode` print one `miss` line for each, and `RadioEngine::reports` gets a
+  `Report::Miss`. The detector also fires on noise, so misses appear on an idle noisy
+  channel too, and one burst can give more than one. Not in the C API's `rx_report`
+  yet; its log callback gets the lines. `RxMiss::start_sample` counts only the audio
+  the receiver was given; `Station::rx_time` puts it on the caller's clock. (#121)
 
 ### Changed
+- `Receiver::push` and `Station::rx_audio` return `Vec<RxEvent>`, a burst or a
+  miss each, instead of `Vec<RxBurst>`. `RxEvent::burst` and `RxEvent::into_burst`
+  give the bursts alone. `Report` has a new variant, `Miss`. (#121)
 - `vardefm_audio::list_devices` returns `DeviceInfo` (name and id) instead of plain
   names.
 - `EngineConfig`, `RadioConfig`, `SimPairConfig` and the C `VfmConfig` have a new
