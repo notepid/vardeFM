@@ -50,8 +50,9 @@ impl MissStage {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RxMiss {
     pub stage: MissStage,
-    /// Absolute sample index (since the receiver was created) where preamble A starts,
-    /// as the detector placed it.
+    /// Sample index where preamble A starts, as the detector placed it, counted in the
+    /// samples given to this receiver. A caller that stops feeding the receiver (while
+    /// transmitting, say) must convert this to its own clock.
     pub start_sample: u64,
     /// SNR per symbol (Es/N0) estimated from the header's pilots, dB; `None` if the
     /// frame did not demodulate.

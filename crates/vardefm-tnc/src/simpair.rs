@@ -310,11 +310,14 @@ impl Engine {
                     let burst = match e {
                         RxEvent::Burst(b) => b,
                         RxEvent::Miss(m) => {
+                            // The receiver's clock stops while this station transmits.
+                            let ago = self.stations[i].rx_position().saturating_sub(m.start_sample);
+                            let start_s = (b - ago) as f64 / self.fs();
                             self.log(format!(
                                 "{now:8.2}s {} miss {:<10} at {:.3} s SNR {} dB  peak {:5.1} dBFS",
                                 self.stations[i].name,
                                 m.stage.name(),
-                                m.start_sample as f64 / self.fs(),
+                                start_s,
                                 m.snr_db.map_or("    -".into(), |s| format!("{s:5.1}")),
                                 m.level.peak_dbfs,
                             ));

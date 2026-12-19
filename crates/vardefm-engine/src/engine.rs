@@ -39,12 +39,14 @@ pub trait Ptt: Send {
 }
 
 /// Structured per-burst statistics. Also rendered as lines in [`RadioEngine::log`].
-/// `Miss` is a detection the receiver gave up; noise can cause one too.
+/// `Miss` is a detection the receiver gave up; noise can cause one too. Its `start_s`
+/// is where preamble A started on the engine clock, unlike `miss.start_sample`, which
+/// stops while we transmit.
 #[derive(Clone, Debug)]
 pub enum Report {
     Tx { time_s: f64, repeat: bool, header: Header, info: TxInfo, air_s: f32 },
     Rx { time_s: f64, header: Header, codewords_ok: usize, snr_db: f32, level: AudioLevel },
-    Miss { time_s: f64, miss: RxMiss },
+    Miss { time_s: f64, start_s: f64, miss: RxMiss },
 }
 
 impl Report {
@@ -67,10 +69,9 @@ impl Report {
                 h.ncw,
                 level.peak_dbfs
             ),
-            Self::Miss { time_s, miss } => format!(
-                "{time_s:8.2}s miss {:<10} at {:.3} s SNR {} dB  peak {:5.1} dBFS",
+            Self::Miss { time_s, start_s, miss } => format!(
+                "{time_s:8.2}s miss {:<10} at {start_s:.3} s SNR {} dB  peak {:5.1} dBFS",
                 miss.stage.name(),
-                miss.start_sample as f64 / RATE as f64,
                 miss.snr_db.map_or("    -".into(), |s| format!("{s:5.1}")),
                 miss.level.peak_dbfs
             ),
@@ -349,7 +350,9 @@ impl<S: AudioSink> RadioEngine<S> {
                     let b = match e {
                         RxEvent::Burst(b) => b,
                         RxEvent::Miss(miss) => {
-                            self.push_report(Report::Miss { time_s: now, miss });
+                            let ago = self.station.rx_position().saturating_sub(miss.start_sample);
+                            let start_s = now - ago as f64 / RATE as f64;
+                            self.push_report(Report::Miss { time_s: now, start_s, miss });
                             continue;
                         }
                     };

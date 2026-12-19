@@ -622,22 +622,27 @@ fn a_cut_off_burst_is_reported_as_a_miss() {
     let mut air = vec![0.0f32; start];
     air.extend(c.modulate(&burst)[..2 * p.symbol_len()].iter().map(|x| x * 0.5));
     air.resize(air.len() + 100 * CHUNK, 0.0);
+    // The engine clock runs on without the receiver, as while transmitting.
+    let gap = 30 * CHUNK;
+    a.advance(gap as u64, Vec::new());
     for chunk in air.chunks(CHUNK) {
         a.step(Some(chunk), Vec::new());
         card.lock().unwrap().tick();
     }
-    let misses: Vec<&RxMiss> = a
+    let (starts, misses): (Vec<f64>, Vec<&RxMiss>) = a
         .reports
         .iter()
         .filter_map(|r| match r {
-            Report::Miss { miss, .. } => Some(miss),
+            Report::Miss { start_s, miss, .. } => Some((*start_s, miss)),
             _ => None,
         })
-        .collect();
+        .unzip();
     assert!(!misses.is_empty(), "no miss; reports: {:?}", a.reports);
     assert_eq!(misses.len(), a.reports.len(), "reports: {:?}", a.reports);
     assert_eq!(misses[0].stage, MissStage::Header);
     assert!(misses[0].start_sample.abs_diff(start as u64) <= p.ncp as u64, "{:?} vs {start}", misses[0]);
+    let want = (gap + start) as f64 / RATE as f64;
+    assert!((starts[0] - want).abs() <= p.ncp as f64 / RATE as f64, "{} vs {want}", starts[0]);
     let lines = a.log.iter().filter(|l| l.contains(" miss header ")).count();
     assert_eq!(lines, misses.len(), "log: {:?}", a.log);
 }
