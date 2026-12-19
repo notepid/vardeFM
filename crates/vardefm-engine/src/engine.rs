@@ -69,12 +69,7 @@ impl Report {
                 h.ncw,
                 level.peak_dbfs
             ),
-            Self::Miss { time_s, start_s, miss } => format!(
-                "{time_s:8.2}s miss {:<10} at {start_s:.3} s SNR {} dB  peak {:5.1} dBFS",
-                miss.stage.name(),
-                miss.snr_db.map_or("    -".into(), |s| format!("{s:5.1}")),
-                miss.level.peak_dbfs
-            ),
+            Self::Miss { time_s, start_s, miss } => format!("{time_s:8.2}s miss {miss}  at {start_s:.3} s"),
         }
     }
 }
@@ -347,24 +342,24 @@ impl<S: AudioSink> RadioEngine<S> {
         } else {
             if let Some(c) = chunk {
                 for e in self.station.rx_audio(now, c) {
-                    let b = match e {
-                        RxEvent::Burst(b) => b,
+                    match e {
                         RxEvent::Miss(miss) => {
                             let start_s = self.station.rx_time(miss.start_sample, now);
                             self.push_report(Report::Miss { time_s: now, start_s, miss });
-                            continue;
                         }
-                    };
-                    let ok = b.payload.iter().filter(|p| p.is_some()).count();
-                    let report = Report::Rx {
-                        time_s: now,
-                        header: b.header,
-                        codewords_ok: ok,
-                        snr_db: b.snr_db,
-                        level: b.level,
-                    };
-                    self.level_warning(now, "received burst", b.level);
-                    self.push_report(report);
+                        RxEvent::Burst(b) => {
+                            let ok = b.payload.iter().filter(|p| p.is_some()).count();
+                            let report = Report::Rx {
+                                time_s: now,
+                                header: b.header,
+                                codewords_ok: ok,
+                                snr_db: b.snr_db,
+                                level: b.level,
+                            };
+                            self.level_warning(now, "received burst", b.level);
+                            self.push_report(report);
+                        }
+                    }
                 }
                 if let Some(level) = self.meter.push(c) {
                     if self.show_levels {

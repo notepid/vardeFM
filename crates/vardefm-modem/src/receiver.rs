@@ -63,6 +63,18 @@ pub struct RxMiss {
     pub level: AudioLevel,
 }
 
+/// Stage, header SNR and peak level, as log lines show a miss.
+impl std::fmt::Display for RxMiss {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:<10} SNR ", self.stage.name())?;
+        match self.snr_db {
+            Some(s) => write!(f, "{s:5.1}")?,
+            None => f.write_str("    -")?,
+        }
+        write!(f, " dB  peak {:5.1} dBFS", self.level.peak_dbfs)
+    }
+}
+
 /// What [`Receiver::push`] returns, in the order the frames arrived.
 #[derive(Clone, Debug)]
 pub enum RxEvent {
@@ -292,15 +304,20 @@ impl Receiver {
                 }
                 #[cfg(test)]
                 HEADER_DECODES.with(|n| n.set(n.get() + 1));
-                let Some(f) = m.ofdm.demodulate(&self.buf, b, hdr_syms) else {
-                    out.push(self.miss(MissStage::Demodulate, b, None));
-                    self.search = found.resume;
-                    return Some(true);
+                let decoded = match m.ofdm.demodulate(&self.buf, b, hdr_syms) {
+                    None => Err((MissStage::Demodulate, None)),
+                    Some(f) => match m.decode_header(&f) {
+                        Some(h) => Ok((h, f)),
+                        None => Err((MissStage::Header, Some(f.snr_db))),
+                    },
                 };
-                let Some(header) = m.decode_header(&f) else {
-                    out.push(self.miss(MissStage::Header, b, Some(f.snr_db)));
-                    self.search = found.resume;
-                    return Some(true);
+                let (header, f) = match decoded {
+                    Ok(hf) => hf,
+                    Err((stage, snr_db)) => {
+                        out.push(self.miss(stage, b, snr_db));
+                        self.search = found.resume;
+                        return Some(true);
+                    }
                 };
                 match header {
                     Unpacked::Known(h) if h.ncw == 0 => {

@@ -202,13 +202,7 @@ fn print_burst(t: f64, b: &RxBurst) {
 }
 
 fn print_miss(m: &RxMiss) {
-    println!(
-        "{:8.2}s miss  {:<10} SNR {} dB  peak {:.1} dBFS",
-        m.start_sample as f64 / RATE as f64,
-        m.stage.name(),
-        m.snr_db.map_or("-".into(), |s| format!("{s:.1}")),
-        m.level.peak_dbfs
-    );
+    println!("{:8.2}s miss  {m}", m.start_sample as f64 / RATE as f64);
 }
 
 /// A receiver for `mode` that finds bursts with `detector`.

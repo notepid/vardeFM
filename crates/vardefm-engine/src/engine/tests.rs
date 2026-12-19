@@ -610,17 +610,15 @@ fn an_unknown_burst_holds_back_a_connect() {
 /// `reports` as a `Miss` where it starts, with its log line, and as nothing else.
 #[test]
 fn a_cut_off_burst_is_reported_as_a_miss() {
-    use vardefm_modem::{Burst, Kind, MissStage};
+    use vardefm_modem::{Burst, MissStage};
     let card: Shared = Arc::default();
     let mut a = engine(&card, 8);
-    // No leader, so the burst's audio starts with preamble A.
     let c = Modem::new(OfdmParams::narrow(), 0.0);
-    let header = Header { kind: Kind::Data, session: 0x44, level: 1, ncw: 1, ..Header::default() };
-    let burst = Burst { header, payload: vec![vec![0x5a; Modem::payload_bytes(1)]] };
     let p = &c.ofdm.p;
     let start = 20 * CHUNK;
     let mut air = vec![0.0f32; start];
-    air.extend(c.modulate(&burst)[..2 * p.symbol_len()].iter().map(|x| x * 0.5));
+    let burst = Burst { header: Header::default(), payload: Vec::new() };
+    air.extend(c.modulate_preambles(&burst).iter().map(|x| x * 0.5));
     air.resize(air.len() + 100 * CHUNK, 0.0);
     // The engine clock runs on without the receiver, as while transmitting.
     let gap = 30 * CHUNK;
@@ -629,20 +627,21 @@ fn a_cut_off_burst_is_reported_as_a_miss() {
         a.step(Some(chunk), Vec::new());
         card.lock().unwrap().tick();
     }
-    let (starts, misses): (Vec<f64>, Vec<&RxMiss>) = a
+    let misses: Vec<(f64, &RxMiss)> = a
         .reports
         .iter()
         .filter_map(|r| match r {
             Report::Miss { start_s, miss, .. } => Some((*start_s, miss)),
             _ => None,
         })
-        .unzip();
+        .collect();
     assert!(!misses.is_empty(), "no miss; reports: {:?}", a.reports);
     assert_eq!(misses.len(), a.reports.len(), "reports: {:?}", a.reports);
-    assert_eq!(misses[0].stage, MissStage::Header);
-    assert!(misses[0].start_sample.abs_diff(start as u64) <= p.ncp as u64, "{:?} vs {start}", misses[0]);
+    let (start_s, first) = misses[0];
+    assert_eq!(first.stage, MissStage::Header);
+    assert!(first.start_sample.abs_diff(start as u64) <= p.ncp as u64, "{first:?} vs {start}");
     let want = (gap + start) as f64 / RATE as f64;
-    assert!((starts[0] - want).abs() <= p.ncp as f64 / RATE as f64, "{} vs {want}", starts[0]);
+    assert!((start_s - want).abs() <= p.ncp as f64 / RATE as f64, "{start_s} vs {want}");
     let lines = a.log.iter().filter(|l| l.contains(" miss header ")).count();
     assert_eq!(lines, misses.len(), "log: {:?}", a.log);
 }

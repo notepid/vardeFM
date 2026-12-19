@@ -172,18 +172,7 @@ impl SimPair {
         let mut host_ports: Vec<Option<HostPort>> = (0..count).map(|_| None).collect();
         host_ports[0] = Some(pa);
         host_ports[count - 1] = Some(pb);
-        let engine = Engine {
-            stations,
-            ports: host_ports,
-            channel,
-            incoming: vec![Vec::new(); count],
-            tx_end: vec![None; count],
-            t: 0,
-            tx_count: 0,
-            stats: stats.clone(),
-            stop: stop.clone(),
-            cfg,
-        };
+        let engine = Engine::new(stations, host_ports, channel, stats.clone(), stop.clone(), cfg);
         let handle = thread::spawn(move || engine.run());
         Ok(Self { addrs, stats, stop, handle: Some(handle) })
     }
@@ -237,6 +226,31 @@ struct Engine {
 }
 
 impl Engine {
+    /// `ports` has one entry per station.
+    fn new(
+        stations: Vec<Station>,
+        ports: Vec<Option<HostPort>>,
+        channel: FmChannelConfig,
+        stats: Arc<Mutex<SimPairStats>>,
+        stop: Arc<AtomicBool>,
+        cfg: SimPairConfig,
+    ) -> Self {
+        assert_eq!(ports.len(), stations.len());
+        let n = stations.len();
+        Self {
+            stations,
+            ports,
+            channel,
+            incoming: vec![Vec::new(); n],
+            tx_end: vec![None; n],
+            t: 0,
+            tx_count: 0,
+            stats,
+            stop,
+            cfg,
+        }
+    }
+
     fn fs(&self) -> f64 {
         self.stations[0].modem().fs() as f64
     }
@@ -339,30 +353,24 @@ impl Engine {
         }
         self.incoming[i].retain(|(s, audio)| s + audio.len() as u64 > b);
         for e in self.stations[i].rx_audio(now, &chunk) {
-            let burst = match e {
-                RxEvent::Burst(burst) => burst,
+            let name = &self.stations[i].name;
+            let line = match e {
                 RxEvent::Miss(m) => {
                     let start_s = self.stations[i].rx_time(m.start_sample, b as f64 / self.fs());
-                    self.log(format!(
-                        "{now:8.2}s {} miss {:<10} at {:.3} s SNR {} dB  peak {:5.1} dBFS",
-                        self.stations[i].name,
-                        m.stage.name(),
-                        start_s,
-                        m.snr_db.map_or("    -".into(), |s| format!("{s:5.1}")),
-                        m.level.peak_dbfs,
-                    ));
-                    continue;
+                    format!("{now:8.2}s {name} miss {m}  at {start_s:.3} s")
+                }
+                RxEvent::Burst(burst) => {
+                    let h = burst.header;
+                    let ok = burst.payload.iter().filter(|p| p.is_some()).count();
+                    format!(
+                        "{now:8.2}s {name} rx {:<10} cw {ok:>2}/{:<2} SNR {:5.1} dB",
+                        format!("{:?}", h.kind),
+                        h.ncw,
+                        burst.snr_db
+                    )
                 }
             };
-            let h = burst.header;
-            let ok = burst.payload.iter().filter(|p| p.is_some()).count();
-            self.log(format!(
-                "{now:8.2}s {} rx {:<10} cw {ok:>2}/{:<2} SNR {:5.1} dB",
-                self.stations[i].name,
-                format!("{:?}", h.kind),
-                h.ncw,
-                burst.snr_db
-            ));
+            self.log(line);
         }
     }
 
@@ -454,7 +462,7 @@ mod tests {
     /// clock has run ahead of its receiver's (as while it transmits).
     #[test]
     fn a_miss_is_logged_at_the_time_it_arrived() {
-        use vardefm_modem::{Burst, Header, Kind};
+        use vardefm_modem::{Burst, Header};
         let cfg = SimPairConfig { verbose: false, ..SimPairConfig::default() };
         let params = OfdmParams::narrow();
         let modem = shared_modem(&cfg, params.clone());
@@ -463,24 +471,14 @@ mod tests {
             Station::new("B", modem, LinkConfig::default(), 2),
         ];
         let stats = Arc::new(Mutex::new(SimPairStats::default()));
-        let mut e = Engine {
-            stations,
-            ports: vec![None, None],
-            channel: FmChannelConfig::by_name("narrow").unwrap(),
-            incoming: vec![Vec::new(); 2],
-            tx_end: vec![None; 2],
-            // B's receiver has heard nothing of the first 30 steps.
-            t: 30 * STEP as u64,
-            tx_count: 0,
-            stats: stats.clone(),
-            stop: Arc::new(AtomicBool::new(false)),
-            cfg,
-        };
-        // Preambles A and B with nothing after them: the header fails.
+        let channel = FmChannelConfig::by_name("narrow").unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut e = Engine::new(stations, vec![None, None], channel, stats.clone(), stop, cfg);
+        // B's receiver has heard nothing of the first 30 steps.
+        e.t = 30 * STEP as u64;
         let c = Modem::new(params, 0.0);
-        let header = Header { kind: Kind::Data, session: 0x44, level: 1, ncw: 1, ..Header::default() };
-        let burst = Burst { header, payload: vec![vec![0x5a; Modem::payload_bytes(1)]] };
-        let cut: Vec<f32> = c.modulate(&burst)[..2 * c.ofdm.p.symbol_len()].iter().map(|x| x * 0.5).collect();
+        let burst = Burst { header: Header::default(), payload: Vec::new() };
+        let cut: Vec<f32> = c.modulate_preambles(&burst).iter().map(|x| x * 0.5).collect();
         // Off the step grid, so a time taken at the step's start or end would show.
         let at = e.t + 20 * STEP as u64 + 123;
         e.incoming[1].push((at, cut));
