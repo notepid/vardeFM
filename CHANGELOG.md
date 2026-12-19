@@ -54,8 +54,9 @@ On-air compatible with 0.3.0 to 0.3.3: only retry timing changed.
 ### Fixed
 - **`vardefm sim`, `sweep` and `sim-pair` refuse a `--ppm`, `--cnr` or `--keyup` that
   is not finite or is out of range**, instead of panicking, running out of memory or
-  giving NaN or empty output. `SimPair::start` refuses a key-up delay that is not
-  shorter than `txdelay_s`, as the CLI already did. (#126)
+  giving NaN or empty output. `sim` and `sweep` now also refuse a `--keyup` that is not
+  shorter than `--txdelay`, as `sim-pair` did, and `SimPair::start` refuses the same
+  for library callers. (#126)
 - **DISCONNECT waits for earlier data correctly after the data port reconnects or
   fails.** Before DISCONNECT is passed on, the server checks that all data the host
   sent first has arrived. After the host reconnected the data port, the old

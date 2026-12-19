@@ -21,5 +21,13 @@ fn sim_and_sweep_refuse_a_doppler_at_or_above_fs_over_2() {
 #[test]
 fn sim_refuses_an_infinite_keyup() {
     let stderr = refused(&["sim", "--frames", "1", "--keyup", "inf"]);
-    assert!(stderr.contains("key-up delay") && !stderr.contains("panicked"), "{stderr}");
+    assert!(stderr.contains("--keyup") && !stderr.contains("panicked"), "{stderr}");
+}
+
+#[test]
+fn sim_sweep_and_sim_pair_refuse_a_keyup_not_shorter_than_txdelay() {
+    for cmd in ["sim", "sweep", "sim-pair"] {
+        let stderr = refused(&[cmd, "--keyup", "0.2", "--txdelay", "0.1"]);
+        assert!(stderr.contains("txdelay must be longer than"), "{cmd}: {stderr}");
+    }
 }

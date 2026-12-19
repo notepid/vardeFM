@@ -211,6 +211,28 @@ impl FmChannelConfig {
     /// a user calls this first.
     pub fn check(&self) -> Result<(), String> {
         let fs = self.fs;
+        // The upper bound keeps 60 s of samples within reach of memory.
+        if !(8_000.0..=192_000.0).contains(&fs) {
+            return Err(format!("sample rate {fs} Hz: must be from 8000 to 192000 Hz"));
+        }
+        // The discriminator divides by the deviation.
+        if !(self.deviation_hz >= 1.0 && self.deviation_hz < fs / 2.0) {
+            return Err(format!("deviation {} Hz: must be from 1 Hz to below fs/2", self.deviation_hz));
+        }
+        // The noise amplitude grows with fs over the IF bandwidth; from 1 kHz up it stays
+        // finite down to the lowest CNR allowed below.
+        if !(self.if_bandwidth_hz >= 1_000.0 && self.if_bandwidth_hz < fs) {
+            return Err(format!("IF bandwidth {} Hz: must be from 1000 Hz to below fs", self.if_bandwidth_hz));
+        }
+        for (name, (lo, hi)) in [("TX audio band", self.tx_band), ("RX audio band", self.rx_band)] {
+            if !(lo > 0.0 && lo < hi && hi < fs / 2.0) {
+                return Err(format!("{name} {lo} to {hi} Hz: must be above 0, rising and below fs/2"));
+            }
+        }
+        // f32::clamp panics on a NaN or negative limit.
+        if !(self.clip_level.is_finite() && self.clip_level > 0.0) {
+            return Err(format!("clip level {}: must be above 0", self.clip_level));
+        }
         // Below about -370 dB the noise amplitude overflows f32 and the output turns NaN.
         if let Some(c) = self.cnr_db.filter(|c| !(c.is_finite() && *c >= -100.0)) {
             return Err(format!("CNR {c} dB: must be -100 dB or more"));
@@ -536,6 +558,18 @@ mod tests {
         let narrow = FmChannelConfig::narrow;
         let tone = |hz, deviation_hz, phase| Some(Ctcss { hz, deviation_hz, phase });
         for bad in [
+            FmChannelConfig { fs: 0.0, ..narrow() },
+            FmChannelConfig { fs: f32::NAN, ..narrow() },
+            FmChannelConfig { fs: 1e9, ..narrow() },
+            FmChannelConfig { deviation_hz: 0.0, ..narrow() },
+            FmChannelConfig { deviation_hz: f32::INFINITY, ..narrow() },
+            FmChannelConfig { if_bandwidth_hz: 1e-30, ..narrow() },
+            FmChannelConfig { if_bandwidth_hz: 48_000.0, ..narrow() },
+            FmChannelConfig { tx_band: (0.0, 3_000.0), ..narrow() },
+            FmChannelConfig { rx_band: (3_000.0, 300.0), ..narrow() },
+            FmChannelConfig { rx_band: (300.0, f32::NAN), ..narrow() },
+            FmChannelConfig { clip_level: f32::NAN, ..narrow() },
+            FmChannelConfig { clip_level: -1.0, ..narrow() },
             FmChannelConfig { cnr_db: Some(f32::NAN), ..narrow() },
             FmChannelConfig { cnr_db: Some(-400.0), ..narrow() },
             FmChannelConfig { keyup_delay_s: f32::INFINITY, ..narrow() },
@@ -564,6 +598,26 @@ mod tests {
             ..narrow()
         };
         assert_eq!(good.check(), Ok(()));
+    }
+
+    /// The limits in `check` are only as good as what they let through: every edge it
+    /// accepts must still give finite audio.
+    #[test]
+    fn edges_check_accepts_give_finite_output() {
+        let base = FmChannelConfig { keyup_delay_s: 0.0, lead_silence_s: 0.0, ..FmChannelConfig::narrow() };
+        let tone: Vec<f32> = (0..9_600).map(|i| 0.5 * (i as f32 * 0.13).sin()).collect();
+        for cfg in [
+            FmChannelConfig { cnr_db: Some(-100.0), if_bandwidth_hz: 1_000.0, deviation_hz: 1.0, ..base.clone() },
+            FmChannelConfig { clock_offset_ppm: 99_999.0, ..base.clone() },
+            FmChannelConfig { clock_offset_ppm: -99_999.0, ..base.clone() },
+            FmChannelConfig { clip_level: 1e-6, cnr_db: Some(20.0), ..base.clone() },
+            FmChannelConfig { fs: 8_000.0, if_bandwidth_hz: 7_999.0, deviation_hz: 3_999.0, ..base.clone() },
+            FmChannelConfig { fs: 192_000.0, fading: Some(Fading::rayleigh(95_999.0)), ..base.clone() },
+        ] {
+            assert_eq!(cfg.check(), Ok(()), "{cfg:?}");
+            let out = transmit(&cfg, &tone);
+            assert!(out.iter().any(|v| *v != 0.0) && out.iter().all(|v| v.is_finite()), "{cfg:?}");
+        }
     }
 
     #[test]
