@@ -31,8 +31,10 @@ sooner.
   Rician flat fading (sum-of-sinusoids, Clarke spectrum, seeded like the noise) to the
   carrier before the IF filter. `vardefm sim`, `sweep` and `sim-pair` take
   `--fading rayleigh:<Doppler Hz>` or `--fading rician:<Doppler Hz>:<K dB>`, and the
-  `fading_table` benchmark runs the level table at 5, 20 and 80 Hz Doppler. Simulator
-  only: nothing on the air changes. (#114)
+  `fading_table` benchmark runs the level table at 5, 20 and 80 Hz Doppler.
+  `FmChannelConfig::check` refuses a channel that `transmit` cannot simulate; the CLI
+  and `SimPair::start` call it before the first burst. Simulator only: nothing on the
+  air changes. (#114, #126)
 
 ### Changed
 - `vardefm_audio::list_devices` returns `DeviceInfo` (name and id) instead of plain
@@ -67,6 +69,11 @@ sooner.
   reports. So `--txtail` no longer loses time to the sound card's buffer, or to a sound
   server such as PipeWire, which adds 10-50 ms. `modem`, `monitor` and `tone` print
   the sound card period at startup.
+- **`vardefm sim`, `sweep` and `sim-pair` refuse a `--ppm`, `--cnr` or `--keyup` that
+  is not finite or is out of range**, instead of panicking, running out of memory or
+  giving NaN or empty output. `sim` and `sweep` now also refuse a `--keyup` that is not
+  shorter than `--txdelay`, as `sim-pair` did, and `SimPair::start` refuses the same
+  for library callers. (#126)
 - **DISCONNECT waits for earlier data correctly after the data port reconnects or
   fails.** Before DISCONNECT is passed on, the server checks that all data the host
   sent first has arrived. After the host reconnected the data port, the old

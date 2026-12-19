@@ -307,6 +307,13 @@ enum Cmd {
     },
 }
 
+/// The leader must outlast the key-up delay, or the receiver misses every preamble.
+fn check_keyup(keyup: f32, txdelay: f32) {
+    if keyup.partial_cmp(&txdelay) != Some(std::cmp::Ordering::Less) {
+        die("--txdelay must be longer than --keyup");
+    }
+}
+
 fn die(msg: &str) -> ! {
     eprintln!("error: {msg}");
     std::process::exit(2)
@@ -361,6 +368,8 @@ fn main() {
             cfg.fading = fading;
             cfg.clock_offset_ppm = ppm;
             cfg.keyup_delay_s = keyup;
+            check_keyup(keyup, modem.txdelay);
+            cfg.check().unwrap_or_else(|e| die(&e));
             let st = run_sim(&ofdm, m, modem.symbols, modem.txdelay, &cfg, frames);
             println!(
                 "mode={} mod={} cnr={} ppm={} fading={}  raw={:.0} bit/s",
@@ -382,6 +391,17 @@ fn main() {
         Cmd::Sweep { modem, det, frames, ppm, keyup, fading } => {
             let (ofdm, _) = modem.build_rx(&det);
             let cnrs = [6.0, 8.0, 10.0, 12.0, 15.0, 20.0, 25.0, 30.0, 40.0];
+            let base = FmChannelConfig {
+                fading,
+                clock_offset_ppm: ppm,
+                keyup_delay_s: keyup,
+                ..FmChannelConfig::by_name(&modem.mode).unwrap()
+            };
+            check_keyup(keyup, modem.txdelay);
+            let cfgs = cnrs.map(|c| FmChannelConfig { cnr_db: Some(c), ..base.clone() });
+            for cfg in &cfgs {
+                cfg.check().unwrap_or_else(|e| die(&e));
+            }
             println!(
                 "mode={} symbols/frame={} ppm={} fading={} frames/point={}",
                 modem.mode,
@@ -398,13 +418,8 @@ fn main() {
             let mut snr_row = Vec::new();
             for m in Modulation::ALL {
                 print!("{:>8} {:>8.0}", m.name(), raw_rate(&ofdm, m, modem.symbols));
-                for (ci, &c) in cnrs.iter().enumerate() {
-                    let mut cfg = FmChannelConfig::by_name(&modem.mode).unwrap();
-                    cfg.cnr_db = Some(c);
-                    cfg.fading = fading;
-                    cfg.clock_offset_ppm = ppm;
-                    cfg.keyup_delay_s = keyup;
-                    let st = run_sim(&ofdm, m, modem.symbols, modem.txdelay, &cfg, frames);
+                for (ci, cfg) in cfgs.iter().enumerate() {
+                    let st = run_sim(&ofdm, m, modem.symbols, modem.txdelay, cfg, frames);
                     print!(" {:>8.1e}", st.errors as f64 / st.bits as f64);
                     if m == Modulation::Qpsk {
                         snr_row.push((ci, st.snr_sum / st.snr_n.max(1) as f32));
@@ -512,9 +527,6 @@ fn main() {
             hop_margin,
             det,
         } => {
-            if keyup >= txdelay {
-                die("--txdelay must be longer than --keyup");
-            }
             let digis = digi_calls(digi, vardefm_modem::MAX_DIGIS);
             let cfg = SimPairConfig {
                 mode,

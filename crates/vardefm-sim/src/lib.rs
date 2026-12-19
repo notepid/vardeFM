@@ -94,6 +94,9 @@ impl fmt::Display for Fading {
 }
 
 /// `rayleigh:<doppler Hz>` or `rician:<doppler Hz>:<K dB>`.
+///
+/// The Doppler must also be below fs/2, which the spec does not know:
+/// [`FmChannelConfig::check`] refuses one at or above it.
 impl FromStr for Fading {
     type Err = String;
 
@@ -202,20 +205,95 @@ impl FmChannelConfig {
             _ => None,
         }
     }
+
+    /// Refuse a configuration that [`transmit`] would panic on, run out of memory on,
+    /// or turn into NaN or empty output. A caller that takes any of these values from
+    /// a user calls this first.
+    pub fn check(&self) -> Result<(), String> {
+        let fs = self.fs;
+        // The upper bound keeps 60 s of samples within reach of memory.
+        if !(8_000.0..=192_000.0).contains(&fs) {
+            return Err(format!("sample rate {fs} Hz: must be from 8000 to 192000 Hz"));
+        }
+        // The discriminator divides by the deviation.
+        if !(self.deviation_hz >= 1.0 && self.deviation_hz < fs / 2.0) {
+            return Err(format!("deviation {} Hz: must be from 1 Hz to below fs/2", self.deviation_hz));
+        }
+        // The noise amplitude grows with fs over the IF bandwidth; from 1 kHz up it stays
+        // finite down to the lowest CNR allowed below.
+        if !(self.if_bandwidth_hz >= 1_000.0 && self.if_bandwidth_hz < fs) {
+            return Err(format!("IF bandwidth {} Hz: must be from 1000 Hz to below fs", self.if_bandwidth_hz));
+        }
+        for (name, (lo, hi)) in [("TX audio band", self.tx_band), ("RX audio band", self.rx_band)] {
+            if !(lo > 0.0 && lo < hi && hi < fs / 2.0) {
+                return Err(format!("{name} {lo} to {hi} Hz: must be above 0, rising and below fs/2"));
+            }
+        }
+        // f32::clamp panics on a NaN or negative limit.
+        if !(self.clip_level.is_finite() && self.clip_level > 0.0) {
+            return Err(format!("clip level {}: must be above 0", self.clip_level));
+        }
+        // Below about -370 dB the noise amplitude overflows f32 and the output turns NaN.
+        if let Some(c) = self.cnr_db.filter(|c| !(c.is_finite() && *c >= -100.0)) {
+            return Err(format!("CNR {c} dB: must be -100 dB or more"));
+        }
+        // Each sizes or offsets a sample count; an infinite one overflows the index sums.
+        for (name, s) in [
+            ("key-up delay", self.keyup_delay_s),
+            ("squelch tail", self.squelch_tail_s),
+            ("lead silence", self.lead_silence_s),
+            ("trail silence", self.trail_silence_s),
+        ] {
+            if !(s.is_finite() && (0.0..=60.0).contains(&s)) {
+                return Err(format!("{name} {s} s: must be from 0 to 60 s"));
+            }
+        }
+        // 1e5 ppm is a 10 % clock error, far beyond any sound card; the resampler sizes
+        // its output from this value, so a huge one exhausts memory.
+        if !(self.clock_offset_ppm.is_finite() && self.clock_offset_ppm.abs() < 1e5) {
+            return Err(format!("clock offset {} ppm: must be below 100000 ppm either way", self.clock_offset_ppm));
+        }
+        for (name, us) in [("tx_emphasis_us", self.tx_emphasis_us), ("rx_emphasis_us", self.rx_emphasis_us)] {
+            if !us.is_none_or(|us| us.is_finite() && us > 0.0) {
+                return Err(format!("{name} {us:?}: must be a positive time constant"));
+            }
+        }
+        if let Some(f) = &self.fading {
+            if !(f.doppler_hz.is_finite() && f.doppler_hz >= 0.0 && f.doppler_hz < fs / 2.0) {
+                return Err(format!(
+                    "fading Doppler {} Hz: must be from 0 to below fs/2 ({} Hz)",
+                    f.doppler_hz,
+                    fs / 2.0
+                ));
+            }
+            if !f.k_factor.is_finite() {
+                return Err(format!("fading K-factor {}: must be finite", f.k_factor));
+            }
+        }
+        if let Some(t) = &self.ctcss {
+            // A NaN here would make the FM phase NaN for the rest of the carrier.
+            if !(t.hz.is_finite() && t.hz > 0.0 && t.hz < fs / 2.0) {
+                return Err(format!("CTCSS {} Hz: must be between 0 and fs/2", t.hz));
+            }
+            if !(t.deviation_hz.is_finite() && t.deviation_hz >= 0.0) {
+                return Err(format!("CTCSS deviation {} Hz: must be 0 or more", t.deviation_hz));
+            }
+            if !t.phase.is_finite() {
+                return Err(format!("CTCSS phase {}: must be finite", t.phase));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Pass one transmission (audio at `cfg.fs`, full scale = peak deviation) through the channel.
+///
+/// Panics if [`FmChannelConfig::check`] refuses `cfg`.
 pub fn transmit(cfg: &FmChannelConfig, audio: &[f32]) -> Vec<f32> {
+    if let Err(e) = cfg.check() {
+        panic!("{e}");
+    }
     let fs = cfg.fs;
-    for (name, us) in [("tx_emphasis_us", cfg.tx_emphasis_us), ("rx_emphasis_us", cfg.rx_emphasis_us)] {
-        assert!(us.is_none_or(|us| us.is_finite() && us > 0.0), "{name} {us:?}: must be a positive time constant");
-    }
-    if let Some(t) = &cfg.ctcss {
-        // A NaN here would make the FM phase NaN for the rest of the carrier.
-        assert!(t.hz.is_finite() && t.hz > 0.0 && t.hz < fs / 2.0, "CTCSS {} Hz: must be between 0 and fs/2", t.hz);
-        assert!(t.deviation_hz.is_finite() && t.deviation_hz >= 0.0, "CTCSS deviation {} Hz", t.deviation_hz);
-        assert!(t.phase.is_finite(), "CTCSS phase {}", t.phase);
-    }
     let lead = (cfg.lead_silence_s * fs) as usize;
     let trail = (cfg.trail_silence_s * fs) as usize;
     let keyup = (cfg.keyup_delay_s * fs) as usize;
@@ -461,6 +539,85 @@ mod tests {
     #[should_panic(expected = "fs/2")]
     fn aliased_doppler_is_refused() {
         Fading::rayleigh(30_000.0).gains(48_000.0, 10, 1);
+    }
+
+    #[test]
+    fn check_refuses_a_doppler_at_or_above_fs_over_2() {
+        let with = |d: f32| FmChannelConfig { fading: Some(Fading::rayleigh(d)), ..FmChannelConfig::narrow() };
+        assert_eq!(with(23_999.0).check(), Ok(()));
+        let parsed = "rayleigh:30000".parse::<Fading>().unwrap();
+        for cfg in
+            [with(24_000.0), with(f32::INFINITY), FmChannelConfig { fading: Some(parsed), ..FmChannelConfig::narrow() }]
+        {
+            assert!(cfg.check().is_err_and(|e| e.contains("fs/2")), "{:?}", cfg.fading);
+        }
+    }
+
+    #[test]
+    fn check_refuses_bad_values() {
+        let narrow = FmChannelConfig::narrow;
+        let tone = |hz, deviation_hz, phase| Some(Ctcss { hz, deviation_hz, phase });
+        for bad in [
+            FmChannelConfig { fs: 0.0, ..narrow() },
+            FmChannelConfig { fs: f32::NAN, ..narrow() },
+            FmChannelConfig { fs: 1e9, ..narrow() },
+            FmChannelConfig { deviation_hz: 0.0, ..narrow() },
+            FmChannelConfig { deviation_hz: f32::INFINITY, ..narrow() },
+            FmChannelConfig { if_bandwidth_hz: 1e-30, ..narrow() },
+            FmChannelConfig { if_bandwidth_hz: 48_000.0, ..narrow() },
+            FmChannelConfig { tx_band: (0.0, 3_000.0), ..narrow() },
+            FmChannelConfig { rx_band: (3_000.0, 300.0), ..narrow() },
+            FmChannelConfig { rx_band: (300.0, f32::NAN), ..narrow() },
+            FmChannelConfig { clip_level: f32::NAN, ..narrow() },
+            FmChannelConfig { clip_level: -1.0, ..narrow() },
+            FmChannelConfig { cnr_db: Some(f32::NAN), ..narrow() },
+            FmChannelConfig { cnr_db: Some(-400.0), ..narrow() },
+            FmChannelConfig { keyup_delay_s: f32::INFINITY, ..narrow() },
+            FmChannelConfig { keyup_delay_s: 1e30, ..narrow() },
+            FmChannelConfig { squelch_tail_s: -0.1, ..narrow() },
+            FmChannelConfig { lead_silence_s: f32::NAN, ..narrow() },
+            FmChannelConfig { trail_silence_s: 61.0, ..narrow() },
+            FmChannelConfig { clock_offset_ppm: 1e12, ..narrow() },
+            FmChannelConfig { clock_offset_ppm: -1e5, ..narrow() },
+            FmChannelConfig { clock_offset_ppm: f32::NAN, ..narrow() },
+            FmChannelConfig { tx_emphasis_us: Some(0.0), ..narrow() },
+            FmChannelConfig { rx_emphasis_us: Some(f32::NAN), ..narrow() },
+            FmChannelConfig { fading: Some(Fading { doppler_hz: 5.0, k_factor: f32::NAN }), ..narrow() },
+            FmChannelConfig { ctcss: tone(24_000.0, 300.0, 0.0), ..narrow() },
+            FmChannelConfig { ctcss: tone(100.0, -1.0, 0.0), ..narrow() },
+            FmChannelConfig { ctcss: tone(100.0, 300.0, f32::NAN), ..narrow() },
+        ] {
+            assert!(bad.check().is_err(), "{bad:?}");
+        }
+        let good = FmChannelConfig {
+            cnr_db: Some(-100.0),
+            clock_offset_ppm: -500.0,
+            keyup_delay_s: 60.0,
+            squelch_tail_s: 0.0,
+            ctcss: tone(100.0, 300.0, 0.0),
+            ..narrow()
+        };
+        assert_eq!(good.check(), Ok(()));
+    }
+
+    /// The limits in `check` are only as good as what they let through: every edge it
+    /// accepts must still give finite audio.
+    #[test]
+    fn edges_check_accepts_give_finite_output() {
+        let base = FmChannelConfig { keyup_delay_s: 0.0, lead_silence_s: 0.0, ..FmChannelConfig::narrow() };
+        let tone: Vec<f32> = (0..9_600).map(|i| 0.5 * (i as f32 * 0.13).sin()).collect();
+        for cfg in [
+            FmChannelConfig { cnr_db: Some(-100.0), if_bandwidth_hz: 1_000.0, deviation_hz: 1.0, ..base.clone() },
+            FmChannelConfig { clock_offset_ppm: 99_999.0, ..base.clone() },
+            FmChannelConfig { clock_offset_ppm: -99_999.0, ..base.clone() },
+            FmChannelConfig { clip_level: 1e-6, cnr_db: Some(20.0), ..base.clone() },
+            FmChannelConfig { fs: 8_000.0, if_bandwidth_hz: 7_999.0, deviation_hz: 3_999.0, ..base.clone() },
+            FmChannelConfig { fs: 192_000.0, fading: Some(Fading::rayleigh(95_999.0)), ..base.clone() },
+        ] {
+            assert_eq!(cfg.check(), Ok(()), "{cfg:?}");
+            let out = transmit(&cfg, &tone);
+            assert!(out.iter().any(|v| *v != 0.0) && out.iter().all(|v| v.is_finite()), "{cfg:?}");
+        }
     }
 
     #[test]
