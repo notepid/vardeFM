@@ -476,3 +476,28 @@ fn start_refuses_bad_digipeater_settings() {
     }
     assert!(refused(cfg(&["LA3DDD", "LA4EEE"], 10.0)).is_none());
 }
+
+#[test]
+fn start_refuses_a_doppler_at_or_above_fs_over_2() {
+    let fading = Some("rayleigh:30000".parse::<Fading>().unwrap());
+    let err =
+        SimPair::start(SimPairConfig { a_port: 0, b_port: 0, verbose: false, fading, ..SimPairConfig::default() })
+            .err()
+            .expect("started with a 30 kHz Doppler");
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    assert!(err.to_string().contains("fs/2"), "{err}");
+}
+
+#[test]
+fn start_refuses_a_keyup_not_shorter_than_txdelay() {
+    for (keyup_s, txdelay_s) in [(0.1, 0.1), (f32::INFINITY, 0.1), (f32::NAN, 0.1), (0.05, f32::NAN)] {
+        let cfg =
+            SimPairConfig { a_port: 0, b_port: 0, verbose: false, keyup_s, txdelay_s, ..SimPairConfig::default() };
+        let err = SimPair::start(cfg).err().expect("started with keyup >= txdelay");
+        assert_eq!(
+            err.to_string(),
+            "txdelay must be longer than the key-up delay",
+            "keyup {keyup_s}, txdelay {txdelay_s}"
+        );
+    }
+}

@@ -127,7 +127,21 @@ impl SimPair {
         if !vardefm_link::valid_hop_margin(cfg.hop_margin_s) {
             return invalid("hop margin must be from 0 to 10 seconds");
         }
-        let channel = FmChannelConfig::by_name(&cfg.mode).unwrap();
+        // A burst whose leader ends before the receiver unsquelches loses its preamble.
+        if cfg.keyup_s.partial_cmp(&cfg.txdelay_s) != Some(std::cmp::Ordering::Less) {
+            return invalid("txdelay must be longer than the key-up delay");
+        }
+        let channel = FmChannelConfig {
+            cnr_db: cfg.cnr_db,
+            fading: cfg.fading,
+            clock_offset_ppm: cfg.ppm,
+            keyup_delay_s: cfg.keyup_s,
+            lead_silence_s: 0.0,
+            ..FmChannelConfig::by_name(&cfg.mode).unwrap()
+        };
+        if let Err(e) = channel.check() {
+            return invalid(&e);
+        }
         let data_port = |p: u16| if p == 0 { 0 } else { p + 1 };
         let ports = [
             HostPort::bind(&cfg.host, cfg.a_port, data_port(cfg.a_port))?,
@@ -161,14 +175,7 @@ impl SimPair {
         let engine = Engine {
             stations,
             ports: host_ports,
-            channel: FmChannelConfig {
-                cnr_db: cfg.cnr_db,
-                fading: cfg.fading,
-                clock_offset_ppm: cfg.ppm,
-                keyup_delay_s: cfg.keyup_s,
-                lead_silence_s: 0.0,
-                ..channel
-            },
+            channel,
             incoming: vec![Vec::new(); count],
             tx_end: vec![None; count],
             t: 0,

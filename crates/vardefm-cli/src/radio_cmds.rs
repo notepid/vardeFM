@@ -3,7 +3,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use vardefm_audio::{open_input, open_output, Channel, RATE};
+use vardefm_audio::{open_input, open_output, period_note, Channel, RATE};
 use vardefm_modem::{Detector, Modem, OfdmParams, Receiver, RxBurst, RxEvent, RxMiss, LEVELS};
 use vardefm_ptt::PttSpec;
 use vardefm_tnc::level::{meter_line, LevelMeter, Verdict};
@@ -159,7 +159,14 @@ pub fn tone(
     let stop = stop_flag();
     let mut ptt = vardefm_ptt::open(&spec).map_err(e)?;
     let mut out = open_output(audio_out, channel).map_err(e)?;
-    println!("Tone {freq} Hz at {} on '{}' for {seconds} s, PTT {}", dbfs_label(level), out.name, ptt.describe());
+    println!(
+        "Tone {freq} Hz at {} on '{}' ({} Hz{}) for {seconds} s, PTT {}",
+        dbfs_label(level),
+        out.name,
+        out.device_rate,
+        period_note(out.period_frames, out.device_rate),
+        ptt.describe()
+    );
     if level > 1.0 {
         eprintln!("Warning: level x tx-gain is above full scale; the tone will clip.");
     }
@@ -214,7 +221,12 @@ pub fn monitor(audio_in: Option<&str>, channel: Channel, mode: &str, detector: D
     let mut rx = receiver(mode, detector)?;
     let input = open_input(audio_in, channel).map_err(e)?;
     let stop = stop_flag();
-    println!("Listening on '{}' ({} Hz), detector {detector}. Ctrl-C to stop.", input.name, input.device_rate);
+    println!(
+        "Listening on '{}' ({} Hz{}), detector {detector}. Ctrl-C to stop.",
+        input.name,
+        input.device_rate,
+        period_note(input.period_frames, input.device_rate)
+    );
     println!("Aim for received modem audio peaks around -6 dBFS, never at 0 dBFS (clipping).");
     let mut meter = LevelMeter::new(RATE as usize / 2);
     let mut pos = 0u64;
