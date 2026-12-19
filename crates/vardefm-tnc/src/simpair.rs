@@ -127,6 +127,10 @@ impl SimPair {
         if !vardefm_link::valid_hop_margin(cfg.hop_margin_s) {
             return invalid("hop margin must be from 0 to 10 seconds");
         }
+        // A burst whose leader ends before the receiver unsquelches loses its preamble.
+        if cfg.keyup_s.partial_cmp(&cfg.txdelay_s) != Some(std::cmp::Ordering::Less) {
+            return invalid("txdelay must be longer than the key-up delay");
+        }
         let channel = FmChannelConfig {
             cnr_db: cfg.cnr_db,
             fading: cfg.fading,

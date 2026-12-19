@@ -211,8 +211,20 @@ impl FmChannelConfig {
     /// a user calls this first.
     pub fn check(&self) -> Result<(), String> {
         let fs = self.fs;
-        if self.cnr_db.is_some_and(|c| !c.is_finite()) {
-            return Err(format!("CNR {:?} dB: must be finite", self.cnr_db));
+        // Below about -370 dB the noise amplitude overflows f32 and the output turns NaN.
+        if let Some(c) = self.cnr_db.filter(|c| !(c.is_finite() && *c >= -100.0)) {
+            return Err(format!("CNR {c} dB: must be -100 dB or more"));
+        }
+        // Each sizes or offsets a sample count; an infinite one overflows the index sums.
+        for (name, s) in [
+            ("key-up delay", self.keyup_delay_s),
+            ("squelch tail", self.squelch_tail_s),
+            ("lead silence", self.lead_silence_s),
+            ("trail silence", self.trail_silence_s),
+        ] {
+            if !(s.is_finite() && (0.0..=60.0).contains(&s)) {
+                return Err(format!("{name} {s} s: must be from 0 to 60 s"));
+            }
         }
         // 1e5 ppm is a 10 % clock error, far beyond any sound card; the resampler sizes
         // its output from this value, so a huge one exhausts memory.
@@ -525,6 +537,12 @@ mod tests {
         let tone = |hz, deviation_hz, phase| Some(Ctcss { hz, deviation_hz, phase });
         for bad in [
             FmChannelConfig { cnr_db: Some(f32::NAN), ..narrow() },
+            FmChannelConfig { cnr_db: Some(-400.0), ..narrow() },
+            FmChannelConfig { keyup_delay_s: f32::INFINITY, ..narrow() },
+            FmChannelConfig { keyup_delay_s: 1e30, ..narrow() },
+            FmChannelConfig { squelch_tail_s: -0.1, ..narrow() },
+            FmChannelConfig { lead_silence_s: f32::NAN, ..narrow() },
+            FmChannelConfig { trail_silence_s: 61.0, ..narrow() },
             FmChannelConfig { clock_offset_ppm: 1e12, ..narrow() },
             FmChannelConfig { clock_offset_ppm: -1e5, ..narrow() },
             FmChannelConfig { clock_offset_ppm: f32::NAN, ..narrow() },
@@ -538,8 +556,10 @@ mod tests {
             assert!(bad.check().is_err(), "{bad:?}");
         }
         let good = FmChannelConfig {
-            cnr_db: Some(-10.0),
+            cnr_db: Some(-100.0),
             clock_offset_ppm: -500.0,
+            keyup_delay_s: 60.0,
+            squelch_tail_s: 0.0,
             ctcss: tone(100.0, 300.0, 0.0),
             ..narrow()
         };
