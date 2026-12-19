@@ -56,6 +56,17 @@ sooner.
   work at the other end. (#117)
 
 ### Fixed
+- **No more "audio input/output error: A buffer underrun or overrun occurred."** On
+  Linux, a sound card opened directly (e.g. `plughw:CARD=...`) got 5 ms periods with
+  only two in the ring buffer, so any small scheduling delay dropped audio, even on a
+  silent channel: with an IC-9700's USB codec, 45 input and about 1000 output errors a
+  minute. The sound card now runs with 20 ms periods (or the nearest the device allows),
+  and no errors were seen in the same test. Received audio reaches the modem up to
+  about 20 ms later. PTT release is now timed from when the last sample has played, not
+  from when it was handed to the sound card, using the output delay the audio system
+  reports. So `--txtail` no longer loses time to the sound card's buffer, or to a sound
+  server such as PipeWire, which adds 10-50 ms. `modem`, `monitor` and `tone` print
+  the sound card period at startup.
 - **DISCONNECT waits for earlier data correctly after the data port reconnects or
   fails.** Before DISCONNECT is passed on, the server checks that all data the host
   sent first has arrived. After the host reconnected the data port, the old

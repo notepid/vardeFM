@@ -2,7 +2,7 @@
 //!
 //! Time is the caller's sample clock. While transmitting, received audio is
 //! ignored (half duplex). PTT is keyed before a burst's audio is queued, and
-//! released only after the sink has taken the last sample plus `txtail_s`. A
+//! released only after the sink has played the last sample plus `txtail_s`. A
 //! watchdog unkeys the radio if a transmission runs far longer than expected.
 //!
 //! [`RadioEngine`] holds that logic with the sound card output and PTT behind
@@ -137,9 +137,11 @@ impl Default for EngineConfig {
 
 /// Where transmit audio goes.
 pub trait AudioSink {
-    /// Queue samples; returns the `consumed()` value at which they have all been taken.
+    /// Queue samples; returns the `consumed()` value at which they have all been played.
     fn play(&mut self, samples: &[f32]) -> u64;
-    /// Samples taken by the sink so far.
+    /// Samples played so far, plus any dropped by `flush`. PTT is released `txtail_s`
+    /// after this reaches the end of a burst, so a sink with buffering of its own must
+    /// count a sample only once it has played, not when it is handed on.
     fn consumed(&self) -> u64;
     /// Drop queued samples.
     fn flush(&mut self);
@@ -147,7 +149,7 @@ pub trait AudioSink {
 
 /// A transmission in progress.
 struct Tx {
-    /// `consumed()` value at which the burst has left the queue.
+    /// `consumed()` value at which the burst has played.
     end: u64,
     /// When that happened (input clock), once it has.
     drained_at: Option<f64>,
