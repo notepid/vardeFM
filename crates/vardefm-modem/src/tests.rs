@@ -842,7 +842,7 @@ fn cut_off_burst(m: &Modem, b: &Burst, gap: usize) -> Vec<f32> {
 }
 
 /// A detection whose header fails comes out as a `Header` miss where the cut-off burst
-/// starts, between the bursts around it; clean bursts and silence give none.
+/// starts, between the bursts around it; the clean bursts give none.
 #[test]
 fn a_failed_header_is_reported_as_a_miss() {
     for mode in ["narrow", "wide"] {
@@ -1280,6 +1280,24 @@ fn few_header_decodes_inside_a_full_scale_unknown_burst() {
             println!("{mode} {cnr} dB: {n} header decodes attempted");
             assert!(got.is_empty(), "{mode} {cnr} dB: decoded {:?}", got.iter().map(|g| g.header).collect::<Vec<_>>());
             assert!(n <= 10, "{mode} {cnr} dB: {n} header decodes over one unknown burst");
+        }
+    }
+}
+
+/// Audio that starts inside a burst's preambles, as right after the receiver is created
+/// or reset, gives either the burst or nothing: no detector places the frame so early
+/// that it cannot be demodulated. So `MissStage::Demodulate` is only a guard.
+#[test]
+fn a_burst_cut_at_its_start_gives_no_miss() {
+    for mode in ["narrow", "wide"] {
+        for detector in Detector::ALL {
+            let m = modem_without_leader(mode, detector);
+            let p = &m.ofdm.p;
+            let audio = m.modulate(&burst(1, 1, 5));
+            for skip in (0..=p.ncp + p.symbol_len()).step_by(p.ncp / 8) {
+                let events = receive_events(&mut Receiver::new(m.clone()), &audio[skip..]);
+                assert!(events.iter().all(|e| e.miss().is_none()), "{mode} {detector}, {skip} cut: {events:?}");
+            }
         }
     }
 }

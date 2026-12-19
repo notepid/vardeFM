@@ -180,6 +180,17 @@ impl Station {
         self.rx.position()
     }
 
+    /// Time of receiver sample `sample` (as in [`RxMiss::start_sample`]) on the caller's
+    /// clock, which reads `end_s` at `rx_position()`. The receiver's clock stops while we
+    /// transmit, so a sample's time cannot be read off its index alone.
+    ///
+    /// [`RxMiss::start_sample`]: vardefm_modem::RxMiss::start_sample
+    pub fn rx_time(&self, sample: u64, end_s: f64) -> f64 {
+        let end = self.rx_position();
+        debug_assert!(sample <= end, "sample {sample} is past the receiver's position {end}");
+        end_s - end.saturating_sub(sample) as f64 / self.modem.fs() as f64
+    }
+
     /// Where the link stands, for monitoring.
     pub fn link_view(&self) -> LinkView {
         self.node.link.view()

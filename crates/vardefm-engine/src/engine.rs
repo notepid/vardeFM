@@ -350,8 +350,7 @@ impl<S: AudioSink> RadioEngine<S> {
                     let b = match e {
                         RxEvent::Burst(b) => b,
                         RxEvent::Miss(miss) => {
-                            let ago = self.station.rx_position().saturating_sub(miss.start_sample);
-                            let start_s = now - ago as f64 / RATE as f64;
+                            let start_s = self.station.rx_time(miss.start_sample, now);
                             self.push_report(Report::Miss { time_s: now, start_s, miss });
                             continue;
                         }

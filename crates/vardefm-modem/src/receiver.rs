@@ -25,7 +25,8 @@ pub struct RxBurst {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MissStage {
     /// The frame could not be demodulated: it starts before the audio the receiver still
-    /// holds, as right after it was created or reset.
+    /// holds. A guard: no detector has been seen to place a frame there, even in audio
+    /// that starts inside a burst's preambles.
     Demodulate,
     /// The header failed its LDPC decode or its CRC.
     Header,
@@ -45,8 +46,9 @@ impl MissStage {
 ///
 /// The detector also fires on noise, so a miss need not be a burst that was sent. One
 /// burst can give several misses: the search goes on just past each failed detection and
-/// may find the same burst again further in. To count lost bursts, match on
-/// `start_sample`.
+/// may find the same burst again further in, so each later miss has a later
+/// `start_sample`. To count lost bursts, take the misses that start within one burst's
+/// length of the first as one burst.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RxMiss {
     pub stage: MissStage,
@@ -223,22 +225,26 @@ impl Receiver {
         self.hold_until = Some(self.hold_until.map_or(end, |t| t.max(end)));
     }
 
+    /// Samples from the start of preamble A to the body of preamble B.
+    fn preamble_a_len(&self) -> usize {
+        let p = &self.modem.ofdm.p;
+        p.symbol_len() + p.ncp
+    }
+
     /// Level of the burst whose preamble B body starts at `b`, from the start of
     /// preamble A to the end of its last data symbol, or to the end of `buf` if that comes
     /// first (a burst is decoded up to ncp/2 before its end).
     fn burst_level(&self, b: usize, nsym: usize) -> AudioLevel {
-        let p = &self.modem.ofdm.p;
-        let start = b.saturating_sub(p.ncp + p.symbol_len());
+        let start = b.saturating_sub(self.preamble_a_len());
         let end = self.modem.ofdm.frame_end(b, nsym).min(self.buf.len());
         AudioLevel::of(&self.buf[start.min(end)..end])
     }
 
     /// The frame whose preamble B body starts at `b` given up at `stage`.
     fn miss(&self, stage: MissStage, b: usize, snr_db: Option<f32>) -> RxEvent {
-        let p = &self.modem.ofdm.p;
         RxEvent::Miss(RxMiss {
             stage,
-            start_sample: (self.base + b as u64).saturating_sub((p.ncp + p.symbol_len()) as u64),
+            start_sample: (self.base + b as u64).saturating_sub(self.preamble_a_len() as u64),
             snr_db,
             level: self.burst_level(b, self.modem.header_symbols()),
         })

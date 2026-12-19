@@ -42,7 +42,8 @@ sooner.
   `decode` print one `miss` line for each, and `RadioEngine::reports` gets a
   `Report::Miss`. The detector also fires on noise, so misses appear on an idle noisy
   channel too, and one burst can give more than one. Not in the C API's `rx_report`
-  yet; its log callback gets the lines. (#121)
+  yet; its log callback gets the lines. `RxMiss::start_sample` counts only the audio
+  the receiver was given; `Station::rx_time` puts it on the caller's clock. (#121)
 
 ### Changed
 - `Receiver::push` and `Station::rx_audio` return `Vec<RxEvent>`, a burst or a
