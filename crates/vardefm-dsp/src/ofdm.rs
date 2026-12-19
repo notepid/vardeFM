@@ -756,8 +756,29 @@ impl Ofdm {
         PlateauPeaks { expected, near, far }
     }
 
+    /// How far each FFT window starts before a symbol's body. Centring the window in the
+    /// cyclic prefix leaves ncp/2 samples of slack each way for sound-card clock drift
+    /// without ever moving the window.
+    fn window_lead(&self) -> usize {
+        self.p.ncp / 2
+    }
+
+    /// Sample index just past the last of `nsym` data symbols after preamble B's body at
+    /// `b_start`: [`Frame::end`].
+    pub fn frame_end(&self, b_start: usize, nsym: usize) -> usize {
+        b_start + nsym * self.p.symbol_len() + self.p.nfft
+    }
+
+    /// Length of `rx` that [`demodulate`](Self::demodulate) needs for `nsym` symbols
+    /// after preamble B's body at `b_start`: up to the end of the last FFT window, which
+    /// lies ncp/2 before [`frame_end`](Self::frame_end).
+    pub fn frame_needs(&self, b_start: usize, nsym: usize) -> usize {
+        self.frame_end(b_start, nsym) - self.window_lead()
+    }
+
     /// Demodulate `nsym` data symbols of a frame whose preamble B starts at `b_start`.
-    /// Returns `None` if `nsym` is 0 or the frame runs past the end of `rx`.
+    /// Returns `None` if `nsym` is 0 or `rx` is shorter than
+    /// [`frame_needs`](Self::frame_needs).
     pub fn demodulate(&self, rx: &[f32], b_start: usize, nsym: usize) -> Option<Frame> {
         self.demodulate_known(rx, b_start, nsym, &[])
     }
@@ -772,13 +793,12 @@ impl Ofdm {
         let n = self.p.nfft;
         let l = self.p.symbol_len() as isize;
         let nc = self.p.num_carriers;
-        // Centre the FFT window in the cyclic prefix. That leaves ncp/2 samples of
-        // slack each way for sound-card clock drift without ever moving the window.
-        let base = b_start as isize - (self.p.ncp / 2) as isize;
+        let base = b_start as isize - self.window_lead() as isize;
 
         let yb = self.carriers_at(rx, base)?;
         let ys: Vec<Vec<Complex32>> =
             (0..nsym).map(|i| self.carriers_at(rx, base + (i as isize + 1) * l)).collect::<Option<_>>()?;
+        debug_assert_eq!((base + nsym as isize * l) as usize + n, self.frame_needs(b_start, nsym));
 
         // Channel estimate: preamble B averaged with the known symbols. Clock drift moves
         // the timing by at most a sample or so over the header; the pilot tracking below
@@ -870,7 +890,7 @@ impl Ofdm {
             noise_var,
             symbol_noise_scale: scale,
             snr_db: -10.0 * (mean_var * mean_scale.max(1.0)).max(1e-6).log10(),
-            end: b_start + nsym * self.p.symbol_len() + n,
+            end: self.frame_end(b_start, nsym),
         })
     }
 
@@ -1111,6 +1131,10 @@ mod tests {
         assert!(frame.snr_db > 30.0, "snr {}", frame.snr_db);
         // No symbols is not a frame (the noise model would have no pilots to fit).
         assert!(ofdm.demodulate(&rx, b, 0).is_none());
+        // The audio up to `frame_needs` is enough, and every sample of it is needed.
+        let needs = ofdm.frame_needs(b, nsym);
+        assert!(ofdm.demodulate(&rx[..needs], b, nsym).is_some());
+        assert!(ofdm.demodulate(&rx[..needs - 1], b, nsym).is_none());
     }
 
     #[test]

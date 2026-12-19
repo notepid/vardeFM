@@ -6,7 +6,8 @@ run the same minor version.
 
 ## [Unreleased]
 
-On-air compatible with 0.3.0 to 0.3.3: only retry timing changed.
+On-air compatible with 0.3.0 to 0.3.3: only timing changed: retries, and replies start
+sooner.
 
 ### Added
 - **`vardefm devices` shows each sound card's id, and `--audio-in` / `--audio-out`
@@ -50,8 +51,24 @@ On-air compatible with 0.3.0 to 0.3.3: only retry timing changed.
   exactly with an SDR and a carrier null. The old level advice left wide (3 kHz)
   stations about 20 % low. The RADIO.md setup steps no longer suggest adjusting
   `--tx-gain` while sending `tone`, which had no effect. (#98)
+- **Bursts are decoded one OFDM symbol sooner.** The receiver waited for one symbol
+  more audio than it used, 24 ms in narrow mode and 12 ms in wide, before decoding a
+  burst. The turnaround counts from decoding, so replies now start that much sooner
+  after the other station's burst. The burst format is unchanged, and older versions
+  work at the other end. (#117)
 
 ### Fixed
+- **No more "audio input/output error: A buffer underrun or overrun occurred."** On
+  Linux, a sound card opened directly (e.g. `plughw:CARD=...`) got 5 ms periods with
+  only two in the ring buffer, so any small scheduling delay dropped audio, even on a
+  silent channel: with an IC-9700's USB codec, 45 input and about 1000 output errors a
+  minute. The sound card now runs with 20 ms periods (or the nearest the device allows),
+  and no errors were seen in the same test. Received audio reaches the modem up to
+  about 20 ms later. PTT release is now timed from when the last sample has played, not
+  from when it was handed to the sound card, using the output delay the audio system
+  reports. So `--txtail` no longer loses time to the sound card's buffer, or to a sound
+  server such as PipeWire, which adds 10-50 ms. `modem`, `monitor` and `tone` print
+  the sound card period at startup.
 - **`vardefm sim`, `sweep` and `sim-pair` refuse a `--ppm`, `--cnr` or `--keyup` that
   is not finite or is out of range**, instead of panicking, running out of memory or
   giving NaN or empty output. `sim` and `sweep` now also refuse a `--keyup` that is not

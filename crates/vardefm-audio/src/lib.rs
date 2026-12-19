@@ -7,7 +7,7 @@
 //!   Most USB radio interfaces support 48 kHz natively, which is better.
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use cpal::{FromSample, SampleFormat, SizedSample, Stream, StreamConfig};
+use cpal::{BufferSize, FromSample, SampleFormat, SizedSample, Stream, StreamConfig, SupportedBufferSize};
 use std::collections::VecDeque;
 use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -161,6 +161,81 @@ impl Resampler {
     }
 }
 
+/// Target length of one sound card period. cpal's ALSA backend keeps only two periods
+/// in the ring, so this is also half the slack before an xrun. 5 ms periods (what USB
+/// codecs pick by default through plughw) xrun every few seconds; 20 ms does not.
+const PERIOD_MS: u32 = 20;
+
+/// The buffer size to ask for: a 20 ms period at `device_rate`, clamped to what the
+/// device supports. `Default` if the device does not say.
+fn buffer_size_for(device_rate: u32, supported: &SupportedBufferSize) -> BufferSize {
+    match *supported {
+        SupportedBufferSize::Range { min, max } => {
+            BufferSize::Fixed((device_rate * PERIOD_MS / 1000).clamp(min, max.max(min)))
+        }
+        SupportedBufferSize::Unknown => BufferSize::Default,
+    }
+}
+
+/// For a device line: ", period <frames> (<ms> ms)", or "" if the period is unknown.
+pub fn period_note(period_frames: Option<u32>, rate: u32) -> String {
+    match period_frames {
+        Some(n) => format!(", period {n} ({:.1} ms)", n as f64 * 1000.0 / rate as f64),
+        None => String::new(),
+    }
+}
+
+/// Counts samples handed to the sound card as played once the card has really played
+/// them, using the output delay the audio system reports in each callback.
+///
+/// Positions are in device frames. In each callback, the first frame it writes will
+/// play `delay` frames from now, so every frame written before this callback, except
+/// the last `delay` of them, has played.
+struct PlayoutClock {
+    /// Device frames written before the current callback.
+    written: u64,
+    /// Per earlier callback: (device frame position after it, modem samples it took).
+    held: VecDeque<(u64, u64)>,
+}
+
+impl PlayoutClock {
+    fn new() -> Self {
+        Self { written: 0, held: VecDeque::new() }
+    }
+
+    /// Record a callback that writes `frames` device frames holding `taken` modem
+    /// samples, with the first of them `delay` frames from playing. Returns the modem
+    /// samples that have now played.
+    fn push(&mut self, frames: u64, taken: u64, delay: u64) -> u64 {
+        let played_to = self.written.saturating_sub(delay);
+        let mut played = 0;
+        while let Some(&(end, n)) = self.held.front() {
+            if end > played_to {
+                break;
+            }
+            played += n;
+            self.held.pop_front();
+        }
+        self.written += frames;
+        self.held.push_back((self.written, taken));
+        played
+    }
+}
+
+/// Upper limit on the output delay believed from the audio system. Real delays are far
+/// below it (PipeWire about 50 ms at most, Bluetooth a few hundred ms). It keeps a bogus
+/// report from holding `consumed()` back, which would keep PTT on.
+const MAX_DELAY_MS: u64 = 1000;
+
+/// The output delay of a callback in device frames: from `callback` to `playback`,
+/// or 0 if the audio system gives a playback time that is not later. At most
+/// [`MAX_DELAY_MS`].
+fn delay_frames(callback: cpal::StreamInstant, playback: cpal::StreamInstant, rate: u32) -> u64 {
+    let frames =
+        playback.checked_duration_since(callback).map_or(0, |d| (d.as_secs_f64() * rate as f64).round() as u64);
+    frames.min(rate as u64 * MAX_DELAY_MS / 1000)
+}
+
 /// Capture: 48 kHz mono chunks arrive on `rx`.
 pub struct AudioIn {
     _stream: Stream,
@@ -168,6 +243,8 @@ pub struct AudioIn {
     pub name: String,
     /// Device rate (48000 unless resampling).
     pub device_rate: u32,
+    /// Frames per sound card period, if the audio system reports it.
+    pub period_frames: Option<u32>,
     drops: Arc<DropCounter>,
 }
 
@@ -218,19 +295,44 @@ pub fn open_input(name: Option<&str>, channel: Channel) -> io::Result<AudioIn> {
     };
     let (sink, rx) = ChunkSink::new(256);
     let drops = sink.drops.clone();
-    let stream_cfg: StreamConfig = cfg.config();
-    let stream = match cfg.sample_format() {
-        SampleFormat::F32 => build_in::<f32>(&dev, &stream_cfg, channels, ch, device_rate, sink),
-        SampleFormat::I16 => build_in::<i16>(&dev, &stream_cfg, channels, ch, device_rate, sink),
-        SampleFormat::I32 => build_in::<i32>(&dev, &stream_cfg, channels, ch, device_rate, sink),
-        SampleFormat::U16 => build_in::<u16>(&dev, &stream_cfg, channels, ch, device_rate, sink),
-        f => return Err(err(format!("unsupported sample format {f:?}"))),
-    }?;
+    let stream = with_buffer_fallback("input", &cfg, |stream_cfg| {
+        let sink = sink.clone();
+        match cfg.sample_format() {
+            SampleFormat::F32 => build_in::<f32>(&dev, stream_cfg, channels, ch, device_rate, sink),
+            SampleFormat::I16 => build_in::<i16>(&dev, stream_cfg, channels, ch, device_rate, sink),
+            SampleFormat::I32 => build_in::<i32>(&dev, stream_cfg, channels, ch, device_rate, sink),
+            SampleFormat::U16 => build_in::<u16>(&dev, stream_cfg, channels, ch, device_rate, sink),
+            f => Err(err(format!("unsupported sample format {f:?}"))),
+        }
+    })?;
     stream.play().map_err(err)?;
-    Ok(AudioIn { _stream: stream, rx, name: dev.to_string(), device_rate, drops })
+    let period_frames = stream.buffer_size().ok();
+    Ok(AudioIn { _stream: stream, rx, name: dev.to_string(), device_rate, period_frames, drops })
+}
+
+/// Build a stream with a 20 ms period ([`buffer_size_for`]); if the device refuses
+/// that, with the audio system's default.
+fn with_buffer_fallback(
+    what: &str,
+    cfg: &cpal::SupportedStreamConfig,
+    mut build: impl FnMut(&StreamConfig) -> io::Result<Stream>,
+) -> io::Result<Stream> {
+    let mut stream_cfg: StreamConfig = cfg.config();
+    stream_cfg.buffer_size = buffer_size_for(cfg.sample_rate(), cfg.buffer_size());
+    match build(&stream_cfg) {
+        Err(e) if stream_cfg.buffer_size != BufferSize::Default => {
+            if let BufferSize::Fixed(n) = stream_cfg.buffer_size {
+                eprintln!("audio {what}: period of {n} frames refused ({e}); using the default");
+            }
+            stream_cfg.buffer_size = BufferSize::Default;
+            build(&stream_cfg)
+        }
+        r => r,
+    }
 }
 
 /// The capture callback's end of the chunk channel, counting what it has to drop.
+#[derive(Clone)]
 struct ChunkSink {
     tx: SyncSender<Vec<f32>>,
     drops: Arc<DropCounter>,
@@ -289,23 +391,32 @@ where
 pub struct AudioOut {
     _stream: Stream,
     queue: Arc<Mutex<VecDeque<f32>>>,
-    /// Queued samples the sound card has taken so far.
+    /// Queued samples the sound card has played (or `flush` dropped) so far.
     consumed: Arc<AtomicU64>,
     /// Queued samples so far.
     queued_total: u64,
     pub name: String,
     pub device_rate: u32,
+    /// Frames per sound card period, if the audio system reports it.
+    pub period_frames: Option<u32>,
 }
 
 impl AudioOut {
     /// Queue samples (full scale = 1.0). Returns the `consumed()` value at which
-    /// the last of them has been taken by the sound card.
+    /// the last of them has been played.
     pub fn play(&mut self, samples: &[f32]) -> u64 {
         self.queue.lock().unwrap().extend(samples.iter().copied());
         self.queued_total += samples.len() as u64;
         self.queued_total
     }
 
+    /// Queued samples played (or dropped by `flush`) so far. A sample counts once the
+    /// output delay the audio system reports (ring buffer, plus any sound server such
+    /// as PipeWire, or WASAPI's own latency) has passed since it was handed over, so PTT
+    /// timing measured from here covers it. It is updated once per period, so it lags
+    /// the real playout by up to one period (20 ms). If an audio system reports no
+    /// delay, samples count as played one period after they were handed over; a
+    /// reported delay over 1 s is taken as 1 s.
     pub fn consumed(&self) -> u64 {
         self.consumed.load(Ordering::Acquire)
     }
@@ -327,17 +438,27 @@ pub fn open_output(name: Option<&str>, channel: Channel) -> io::Result<AudioOut>
     let device_rate = cfg.sample_rate();
     let queue = Arc::new(Mutex::new(VecDeque::new()));
     let consumed = Arc::new(AtomicU64::new(0));
-    let stream_cfg: StreamConfig = cfg.config();
-    let (q, c) = (queue.clone(), consumed.clone());
-    let stream = match cfg.sample_format() {
-        SampleFormat::F32 => build_out::<f32>(&dev, &stream_cfg, channels, channel, device_rate, q, c),
-        SampleFormat::I16 => build_out::<i16>(&dev, &stream_cfg, channels, channel, device_rate, q, c),
-        SampleFormat::I32 => build_out::<i32>(&dev, &stream_cfg, channels, channel, device_rate, q, c),
-        SampleFormat::U16 => build_out::<u16>(&dev, &stream_cfg, channels, channel, device_rate, q, c),
-        f => return Err(err(format!("unsupported sample format {f:?}"))),
-    }?;
+    let stream = with_buffer_fallback("output", &cfg, |stream_cfg| {
+        let (q, c) = (queue.clone(), consumed.clone());
+        match cfg.sample_format() {
+            SampleFormat::F32 => build_out::<f32>(&dev, stream_cfg, channels, channel, device_rate, q, c),
+            SampleFormat::I16 => build_out::<i16>(&dev, stream_cfg, channels, channel, device_rate, q, c),
+            SampleFormat::I32 => build_out::<i32>(&dev, stream_cfg, channels, channel, device_rate, q, c),
+            SampleFormat::U16 => build_out::<u16>(&dev, stream_cfg, channels, channel, device_rate, q, c),
+            f => Err(err(format!("unsupported sample format {f:?}"))),
+        }
+    })?;
     stream.play().map_err(err)?;
-    Ok(AudioOut { _stream: stream, queue, consumed, queued_total: 0, name: dev.to_string(), device_rate })
+    let period_frames = stream.buffer_size().ok();
+    Ok(AudioOut {
+        _stream: stream,
+        queue,
+        consumed,
+        queued_total: 0,
+        name: dev.to_string(),
+        device_rate,
+        period_frames,
+    })
 }
 
 fn build_out<T>(
@@ -355,9 +476,10 @@ where
     // Resampling 48 kHz -> device rate: pull modem samples as needed.
     let mut rs = (rate != RATE).then(|| Resampler::new(RATE, rate));
     let mut pending: VecDeque<f32> = VecDeque::new();
+    let mut clock = PlayoutClock::new();
     dev.build_output_stream(
         *cfg,
-        move |data: &mut [T], _| {
+        move |data: &mut [T], info: &cpal::OutputCallbackInfo| {
             let frames = data.len() / channels;
             let mut taken = 0u64;
             {
@@ -375,7 +497,11 @@ where
                     }
                 }
             }
-            consumed.fetch_add(taken, Ordering::AcqRel);
+            // `taken` is counted with this callback's frames. When resampling, the last
+            // few of them may wait in `pending` for the next callback: a few frames' error.
+            let ts = info.timestamp();
+            let delay = delay_frames(ts.callback, ts.playback, rate);
+            consumed.fetch_add(clock.push(frames as u64, taken, delay), Ordering::AcqRel);
             for frame in data.chunks_mut(channels) {
                 let x = pending.pop_front().unwrap_or(0.0).clamp(-1.0, 1.0);
                 for (i, s) in frame.iter_mut().enumerate() {
@@ -397,6 +523,73 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Feed `PlayoutClock` callbacks of `(frames, taken, delay)`; returns what each one released.
+    fn run_clock(calls: &[(u64, u64, u64)]) -> Vec<u64> {
+        let mut c = PlayoutClock::new();
+        calls.iter().map(|&(f, t, d)| c.push(f, t, d)).collect()
+    }
+
+    #[test]
+    fn playout_clock_on_a_two_period_ring_releases_two_callbacks_later() {
+        // hw/plughw at 20 ms periods: cpal reports 0.8 periods still to play (measured).
+        let calls = [(960, 960, 768), (960, 960, 768), (960, 960, 768), (960, 0, 768), (960, 0, 768)];
+        assert_eq!(run_clock(&calls), [0, 0, 960, 960, 960]);
+    }
+
+    #[test]
+    fn playout_clock_waits_out_a_long_server_delay() {
+        // PipeWire `default`: 640-frame periods, up to 2486 frames of delay (measured).
+        // The first callback's samples have played once 640 + 2486 frames were written
+        // before a callback: the 6th (5 x 640 = 3200).
+        let mut calls = vec![(640, 640, 2486)];
+        calls.extend([(640, 0, 2486); 6]);
+        assert_eq!(run_clock(&calls), [0, 0, 0, 0, 0, 640, 0]);
+    }
+
+    #[test]
+    fn playout_clock_counts_partly_silent_callbacks_by_what_they_took() {
+        // The burst ends 100 samples into a callback; the rest of it is silence.
+        let calls = [(960, 960, 768), (960, 100, 768), (960, 0, 768), (960, 0, 768)];
+        assert_eq!(run_clock(&calls), [0, 0, 960, 100]);
+    }
+
+    #[test]
+    fn playout_clock_with_no_reported_delay_releases_one_callback_later() {
+        let calls = [(960, 960, 0), (960, 500, 0), (960, 0, 0)];
+        assert_eq!(run_clock(&calls), [0, 960, 500]);
+    }
+
+    #[test]
+    fn playout_clock_works_in_device_frames_when_resampling() {
+        // 44.1 kHz device: 882 frames carry 960 modem samples.
+        let calls = [(882, 960, 700), (882, 960, 700), (882, 0, 700), (882, 0, 700)];
+        assert_eq!(run_clock(&calls), [0, 0, 960, 960]);
+    }
+
+    #[test]
+    fn playout_clock_never_counts_back_and_loses_nothing_when_the_delay_jumps() {
+        let calls = [(960, 960, 768), (960, 960, 2500), (960, 960, 100), (960, 0, 3000), (960, 0, 0), (960, 0, 0)];
+        let out = run_clock(&calls);
+        assert_eq!(out, [0, 0, 960, 0, 1920, 0]);
+        assert_eq!(out.iter().sum::<u64>(), 2880);
+    }
+
+    #[test]
+    fn delay_frames_converts_and_clamps() {
+        let t = |ns| cpal::StreamInstant::from_nanos(ns);
+        assert_eq!(delay_frames(t(1_000_000_000), t(1_020_000_000), 48_000), 960);
+        assert_eq!(delay_frames(t(1_000_000_000), t(1_000_000_000), 48_000), 0);
+        assert_eq!(delay_frames(t(1_000_000_000), t(990_000_000), 48_000), 0);
+    }
+
+    #[test]
+    fn delay_frames_is_capped_at_one_second() {
+        let t = |ns| cpal::StreamInstant::from_nanos(ns);
+        assert_eq!(delay_frames(t(1_000_000_000), t(6_000_000_000), 48_000), 48_000);
+        assert_eq!(delay_frames(t(1_000_000_000), t(2_000_000_000), 44_100), 44_100);
+        assert_eq!(delay_frames(t(1_000_000_000), t(1_300_000_000), 48_000), 14_400);
+    }
 
     #[test]
     fn dropped_chunks_count_their_samples() {
@@ -428,5 +621,33 @@ mod tests {
             err = err.max((y - ideal).abs());
         }
         assert!(err < 0.01, "max error {err}");
+    }
+
+    #[test]
+    fn buffer_size_is_20_ms_when_the_device_allows_it() {
+        let r = SupportedBufferSize::Range { min: 64, max: 8192 };
+        assert_eq!(buffer_size_for(48_000, &r), BufferSize::Fixed(960));
+        assert_eq!(buffer_size_for(44_100, &r), BufferSize::Fixed(882));
+    }
+
+    #[test]
+    fn buffer_size_is_clamped_to_the_device_range() {
+        assert_eq!(
+            buffer_size_for(48_000, &SupportedBufferSize::Range { min: 1024, max: 8192 }),
+            BufferSize::Fixed(1024)
+        );
+        assert_eq!(buffer_size_for(48_000, &SupportedBufferSize::Range { min: 64, max: 256 }), BufferSize::Fixed(256));
+    }
+
+    #[test]
+    fn buffer_size_is_default_when_the_device_does_not_say() {
+        assert_eq!(buffer_size_for(48_000, &SupportedBufferSize::Unknown), BufferSize::Default);
+    }
+
+    #[test]
+    fn period_note_shows_frames_and_milliseconds() {
+        assert_eq!(period_note(Some(960), 48_000), ", period 960 (20.0 ms)");
+        assert_eq!(period_note(Some(241), 48_000), ", period 241 (5.0 ms)");
+        assert_eq!(period_note(None, 48_000), "");
     }
 }
