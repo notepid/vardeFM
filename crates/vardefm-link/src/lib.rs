@@ -2,7 +2,8 @@
 //!
 //! A pure state machine: the caller passes in the current time, received bursts,
 //! host commands and whether the channel is busy. It asks [`Node::poll`] what to
-//! transmit, and reads host notifications from [`Link::take_events`]. A [`Node`] is a
+//! transmit, and reads host notifications from [`Link::take_events`] and the waits it
+//! chose, for the log, from [`Link::take_waits`]. A [`Node`] is a
 //! [`Link`] with the radio's side of it: bursts in, bursts out.
 //!
 //! # Protocol summary
@@ -39,9 +40,11 @@ mod rx;
 mod session;
 mod timing;
 mod tx;
+mod wait;
 mod wire;
 pub use digi::Digipeater;
 pub use node::Node;
+pub use wait::{Wait, WaitReason};
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
@@ -418,6 +421,9 @@ pub struct Link {
     listen: bool,
     state: State,
     events: Vec<LinkEvent>,
+    waits: Vec<Wait>,
+    /// A due burst has been put off since the channel was last clear, and reported.
+    put_off: bool,
     last_buffer: usize,
     /// Report BUFFER at the next `take_events` even if unchanged (after host data).
     force_buffer: bool,
@@ -484,6 +490,8 @@ impl Link {
             listen: false,
             state: State::Idle,
             events: Vec::new(),
+            waits: Vec::new(),
+            put_off: false,
             last_buffer: 0,
             force_buffer: false,
             rng: Prng::new(seed),

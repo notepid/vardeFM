@@ -5,6 +5,7 @@ use super::*;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
+use vardefm_link::WaitReason;
 
 const CHUNK: usize = 480; // 10 ms
 const KEYUP_STEPS: usize = 5; // radio needs 50 ms after PTT before it transmits
@@ -245,6 +246,10 @@ fn session(hiss: f32, slow_off: usize) {
     assert_eq!(host[0].data, to_a, "A's received data");
     assert_eq!(host[1].data, to_b, "B's received data");
     assert!(host[0].has("DISCONNECTED") && host[1].has("DISCONNECTED"), "A: {:?}", host[0].lines);
+    let first =
+        eng[0].reports.iter().find(|r| matches!(r, Report::Wait { wait, .. } if wait.reason == WaitReason::PeerFirst));
+    let first = first.unwrap_or_else(|| panic!("A did not wait for B after connecting: {:?}", eng[0].log));
+    assert!(eng[0].log.contains(&first.log_line()), "{:?}", eng[0].log);
     // The case a slow `set(false)` is about: A gets the start of a reply late.
     assert!(slow_off == 0 || started_in_backlog > 0, "none of B's bursts began while A was blocked");
     for (i, c) in cards.iter().enumerate() {
@@ -261,6 +266,8 @@ fn session(hiss: f32, slow_off: usize) {
         assert!(!eng[i].log.iter().any(|l| l.contains("watchdog")), "{:?}", eng[i].log);
         // Without noise nothing is lost on the way: no burst has to be sent again.
         let retried = eng[i].reports.iter().any(|r| matches!(r, Report::Tx { info, .. } if info.retry > 0));
+        // Waits go to the log, never to the host.
+        assert!(!host[i].lines.iter().any(|l| l.contains("wait")), "{:?}", host[i].lines);
         assert!(hiss > 0.0 || !retried, "station {i} repeated a burst: {:?}", eng[i].log);
         let ptt_lines = host[i].lines.iter().filter(|l| l.starts_with("PTT")).count();
         assert_eq!(ptt_lines, cards[i].lock().unwrap().ptt_events, "PTT lines to host match the real PTT");

@@ -2,7 +2,7 @@
 
 use super::session::{expand, merge};
 use super::wire::{has_void, parse_calls, without_voids};
-use super::{level_by_snr, norm_call, Link, LinkEvent, Phase, Route, Session, State, SEGMENT_HEADER};
+use super::{level_by_snr, norm_call, Link, LinkEvent, Phase, Route, Session, State, WaitReason, SEGMENT_HEADER};
 use std::collections::{BTreeMap, VecDeque};
 use vardefm_modem::{Burst, Header, Kind, RxBurst, FLAG_POLL};
 
@@ -68,6 +68,7 @@ impl Link {
                 self.events.push(LinkEvent::Connected { source: local.clone(), destination: remote.clone() });
                 // Let the called station speak first.
                 let wait = self.response_wait(route.hops(), 0.0);
+                self.wait(now, wait, WaitReason::PeerFirst);
                 let mut s = self.new_session(id, local, remote, route, now, req, h.req_level);
                 s.phase = Phase::Wait { deadline: now + wait, retry: false };
                 self.state = State::Connected(Box::new(s));

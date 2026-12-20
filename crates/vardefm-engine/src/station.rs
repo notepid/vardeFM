@@ -6,7 +6,7 @@
 use crate::host::{parse, Command};
 use crate::VERSION;
 use std::sync::Arc;
-use vardefm_link::{Link, LinkConfig, LinkEvent, LinkView, Node, TxInfo};
+use vardefm_link::{Link, LinkConfig, LinkEvent, LinkView, Node, TxInfo, Wait};
 use vardefm_modem::{Header, Modem, Receiver, RxEvent};
 
 /// Output for the host application.
@@ -194,6 +194,11 @@ impl Station {
     /// Where the link stands, for monitoring.
     pub fn link_view(&self) -> LinkView {
         self.node.link.view()
+    }
+
+    /// The waits the link has decided on since the last call, for the log.
+    pub fn take_waits(&mut self) -> Vec<Wait> {
+        self.node.link.take_waits()
     }
 
     /// Received audio. Returns the bursts decoded and the detections given up (for

@@ -1,0 +1,75 @@
+//! Waits the link chooses before a burst of its own, reported for the log.
+
+use super::Link;
+use std::fmt;
+
+/// The link decided to hold back its next burst of its own. Only for the log: nothing
+/// reads these back, and the host protocol does not carry them. See [`Link::take_waits`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct Wait {
+    /// When the wait was decided, on the caller's clock.
+    pub at_s: f64,
+    /// Planned length, s. A wait for the peer ends sooner if the peer's burst comes in.
+    /// `None` for [`WaitReason::Busy`], which lasts until the channel is clear.
+    pub wait_s: Option<f64>,
+    pub reason: WaitReason,
+}
+
+/// Why the link waits. Two waits are not reported: the turnaround before every answer
+/// (`LinkConfig::turnaround_s`), and the short random wait before a burst started on a
+/// quiet channel. Both are short, and come before nearly every burst.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WaitReason {
+    /// The caller, after the ConnectAck: the called station may speak first.
+    PeerFirst,
+    /// After a burst that needs an answer: retry if none comes.
+    Answer,
+    /// After a burst that needs no answer: the peer may speak.
+    PeerTurn,
+    /// After a connect request: send it again if no ConnectAck comes.
+    ConnectRetry,
+    /// After our ConnectAck on a routed session: every digipeater repeats it first.
+    DigiEcho,
+    /// Random back-off before a retry, plus `slots` retry slots on a direct session
+    /// (see `Link::direct_retry_wait`).
+    Backoff { slots: u32 },
+    /// A burst that is due is put off because the channel is busy.
+    Busy,
+}
+
+impl fmt::Display for WaitReason {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            Self::PeerFirst => f.write_str("let the called station speak first"),
+            Self::Answer => f.write_str("answer, else retry"),
+            Self::PeerTurn => f.write_str("peer's turn"),
+            Self::ConnectRetry => f.write_str("ConnectAck, else connect again"),
+            Self::DigiEcho => f.write_str("digipeaters repeat the ConnectAck"),
+            Self::Backoff { slots: 0 } => f.write_str("retry back-off"),
+            Self::Backoff { slots: 1 } => f.write_str("retry back-off, 1 slot"),
+            Self::Backoff { slots } => write!(f, "retry back-off, {slots} slots"),
+            Self::Busy => f.write_str("channel busy"),
+        }
+    }
+}
+
+/// `wait 1.20 s: answer, else retry`, or `wait until clear: channel busy`.
+impl fmt::Display for Wait {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self.wait_s {
+            Some(s) => write!(f, "wait {s:5.2} s: {}", self.reason),
+            None => write!(f, "wait until clear: {}", self.reason),
+        }
+    }
+}
+
+impl Link {
+    pub(crate) fn wait(&mut self, at_s: f64, wait_s: f64, reason: WaitReason) {
+        self.waits.push(Wait { at_s, wait_s: Some(wait_s), reason });
+    }
+
+    /// The waits decided since the last call, oldest first.
+    pub fn take_waits(&mut self) -> Vec<Wait> {
+        std::mem::take(&mut self.waits)
+    }
+}

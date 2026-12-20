@@ -343,7 +343,7 @@ impl VfmModem {
                     net_bps: net_bps(&header),
                 })),
                 // Not in the C interface yet; its log line still reaches the host.
-                Report::Miss { .. } => None,
+                Report::Miss { .. } | Report::Wait { .. } => None,
             })
             .collect();
         StepOutput { host, reports, log }

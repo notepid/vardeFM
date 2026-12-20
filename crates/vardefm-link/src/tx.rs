@@ -1,7 +1,10 @@
 //! Transmit: which burst goes out when, and what follows once it has been sent.
 
 use super::wire::calls_payload;
-use super::{Link, Phase, Route, State, TxInfo, BUSY_RECHECK_S, CONNECT_JITTER_S, MAX_DISC_TRIES, RETRY_BACKOFF_S};
+use super::{
+    Link, Phase, Route, State, TxInfo, Wait, WaitReason, BUSY_RECHECK_S, CONNECT_JITTER_S, MAX_DISC_TRIES,
+    RETRY_BACKOFF_S,
+};
 use vardefm_modem::{Burst, Header, Kind, FLAG_POLL};
 
 impl Link {
@@ -20,6 +23,21 @@ impl Link {
                 Phase::Wait { retry: false, .. } | Phase::Idle => {
                     s.closing.is_some() || s.has_data() || s.keepalive_due(now, keepalive)
                 }
+            },
+        }
+    }
+
+    /// True if the timer of the next burst we would start ourselves has run out. With
+    /// `wants_to_send`, a burst that only the channel holds back.
+    fn timer_done(&self, now: f64) -> bool {
+        match &self.state {
+            State::Idle => false,
+            State::Connecting { next_tx, .. } => now >= *next_tx,
+            State::Connected(s) | State::Aborting(s) => match s.phase {
+                Phase::Sending { .. } => false,
+                Phase::Wait { deadline, .. } => now >= deadline,
+                Phase::Respond { at, .. } => now >= at,
+                Phase::Idle => s.has_data() || !s.closing.is_some_and(|t| now < t + self.cfg.disconnect_grace_s),
             },
         }
     }
@@ -92,6 +110,13 @@ impl Link {
             self.parting = self.disc_burst().map(|b| (now + window, b));
             self.close(now);
             return None;
+        }
+        // One report for each stretch of busy channel, however often it puts the burst off.
+        if !busy {
+            self.put_off = false;
+        } else if !self.put_off && self.wants_to_send(now, keepalive) && self.timer_done(now) {
+            self.put_off = true;
+            self.waits.push(Wait { at_s: now, wait_s: None, reason: WaitReason::Busy });
         }
         let aborting = matches!(self.state, State::Aborting(_));
         match &mut self.state {
@@ -170,6 +195,7 @@ impl Link {
                             let hops = s.route.hops();
                             let mut at = now + backoff * Self::retry_spread(hops);
                             s.slots_from = f64::INFINITY;
+                            let mut slots = 0.0;
                             // On a direct session the two ends can start within the time
                             // it takes to hear each other, where giving way does not help:
                             // see `direct_retry_wait`. Not for a ConnectAck, which the
@@ -178,8 +204,12 @@ impl Link {
                             if hops == 0 && kind == Kind::Data {
                                 let (caller, retry, draw) = (s.route.caller, s.retries, self.rng.next_u32());
                                 s.slots_from = at;
-                                at += Self::direct_retry_wait(slot_s, caller, retry, draw);
+                                let extra = Self::direct_retry_wait(slot_s, caller, retry, draw);
+                                slots = extra / slot_s;
+                                at += extra;
                             }
+                            let reason = WaitReason::Backoff { slots: slots.round() as u32 };
+                            self.waits.push(Wait { at_s: now, wait_s: Some(at - now), reason });
                             s.phase = Phase::Respond { at, kind, initiated: true };
                         } else {
                             s.phase = Phase::Idle;
@@ -211,7 +241,10 @@ impl Link {
                             if s.route.hops() == 0 && s.gave_way && now >= s.ack_until {
                                 let (caller, retry, draw) = (s.route.caller, s.retries + 1, self.rng.next_u32());
                                 s.slots_from = at;
-                                at += slot_s + Self::direct_retry_wait(slot_s, caller, retry, draw);
+                                let extra = slot_s + Self::direct_retry_wait(slot_s, caller, retry, draw);
+                                at += extra;
+                                let reason = WaitReason::Backoff { slots: (extra / slot_s).round() as u32 };
+                                self.waits.push(Wait { at_s: now, wait_s: Some(at - now), reason });
                             }
                             s.phase = Phase::Respond { at, kind: Kind::Data, initiated: true };
                         }
@@ -287,6 +320,7 @@ impl Link {
             State::Connecting { next_tx, sending, .. } => {
                 *sending = false;
                 *next_tx = now + wait + jitter;
+                self.waits.push(Wait { at_s: now, wait_s: Some(wait + jitter), reason: WaitReason::ConnectRetry });
             }
             State::Connected(s) | State::Aborting(s) => {
                 if let Phase::Sending { kind, retry, .. } = s.phase {
@@ -298,12 +332,18 @@ impl Link {
                             // We may speak first. Through digipeaters, only once they have
                             // repeated the ConnectAck: our burst would collide with a repeat.
                             s.phase = if echo > 0.0 {
+                                let reason = WaitReason::DigiEcho;
+                                self.waits.push(Wait { at_s: now, wait_s: Some(echo), reason });
                                 Phase::Wait { deadline: now + echo, retry: false }
                             } else {
                                 Phase::Idle
                             };
                         }
-                        _ => s.phase = Phase::Wait { deadline: now + wait, retry },
+                        _ => {
+                            let reason = if retry { WaitReason::Answer } else { WaitReason::PeerTurn };
+                            self.waits.push(Wait { at_s: now, wait_s: Some(wait), reason });
+                            s.phase = Phase::Wait { deadline: now + wait, retry };
+                        }
                     }
                 }
             }

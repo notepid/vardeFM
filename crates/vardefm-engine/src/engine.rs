@@ -13,7 +13,7 @@ use crate::level::{meter_line, LevelMeter, Verdict};
 use crate::station::{HostOut, Station};
 use std::io;
 use std::sync::Arc;
-use vardefm_link::{valid_hop_margin, LinkConfig, TxInfo, MAX_HOP_MARGIN_S};
+use vardefm_link::{valid_hop_margin, LinkConfig, TxInfo, Wait, MAX_HOP_MARGIN_S};
 use vardefm_modem::{AudioLevel, Detector, Header, Modem, OfdmParams, RxEvent, RxMiss, LEVELS};
 
 /// Sample rate the engine expects for received and transmitted audio (Hz).
@@ -41,12 +41,13 @@ pub trait Ptt: Send {
 /// Structured per-burst statistics. Also rendered as lines in [`RadioEngine::log`].
 /// `Miss` is a detection the receiver gave up; noise can cause one too. Its `start_s`
 /// is where preamble A started on the engine clock, unlike `miss.start_sample`, which
-/// stops while we transmit.
+/// stops while we transmit. `Wait` is a wait the link chose before a burst of its own.
 #[derive(Clone, Debug)]
 pub enum Report {
     Tx { time_s: f64, repeat: bool, header: Header, info: TxInfo, air_s: f32 },
     Rx { time_s: f64, header: Header, codewords_ok: usize, snr_db: f32, level: AudioLevel },
     Miss { time_s: f64, start_s: f64, miss: RxMiss },
+    Wait { time_s: f64, wait: Wait },
 }
 
 impl Report {
@@ -70,6 +71,7 @@ impl Report {
                 level.peak_dbfs
             ),
             Self::Miss { time_s, start_s, miss } => format!("{time_s:8.2}s miss {miss}  at {start_s:.3} s"),
+            Self::Wait { time_s, wait } => format!("{time_s:8.2}s {wait}"),
         }
     }
 }
@@ -388,6 +390,9 @@ impl<S: AudioSink> RadioEngine<S> {
                 let end = self.out.play(&audio);
                 self.tx = Some(Tx { end, drained_at: None, deadline: now + t.seconds as f64 + 3.0 });
             }
+        }
+        for wait in self.station.take_waits() {
+            self.push_report(Report::Wait { time_s: wait.at_s, wait });
         }
         self.station.take_output()
     }

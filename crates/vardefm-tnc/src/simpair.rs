@@ -311,6 +311,12 @@ impl Engine {
                 self.receive(i, now);
             }
 
+            for i in 0..n {
+                for w in self.stations[i].take_waits() {
+                    self.log(format!("{:8.2}s {} {w}", w.at_s, self.stations[i].name));
+                }
+            }
+
             // Host output (digipeaters have no host; their lines are dropped).
             for i in 0..n {
                 let out = self.stations[i].take_output();
