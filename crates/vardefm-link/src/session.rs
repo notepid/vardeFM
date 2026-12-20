@@ -12,6 +12,18 @@ impl Session {
         now - self.last_heard > keepalive * if self.route.caller { 1.0 } else { 1.5 }
     }
 
+    /// True if the host's DISCONNECT has had its grace time and everything sent is
+    /// acknowledged: the Disc may go.
+    pub(crate) fn ready_to_close(&self, now: f64, grace_s: f64) -> bool {
+        self.closing.is_some_and(|t| now >= t + grace_s) && self.tx_buf.is_empty()
+    }
+
+    /// True if, with nothing else going on, we would start a burst now: data, a
+    /// keepalive or the Disc.
+    pub(crate) fn would_start(&self, now: f64, keepalive: f64, grace_s: f64) -> bool {
+        self.has_data() || self.keepalive_due(now, keepalive) || self.ready_to_close(now, grace_s)
+    }
+
     /// True if there are bytes the peer has not received.
     pub(crate) fn has_data(&self) -> bool {
         let covered: u64 = self.delivered.iter().map(|(a, b)| b - a.max(&self.tx_base)).sum();

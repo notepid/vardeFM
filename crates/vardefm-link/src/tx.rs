@@ -29,15 +29,17 @@ impl Link {
 
     /// True if the timer of the next burst we would start ourselves has run out. With
     /// `wants_to_send`, a burst that only the channel holds back.
-    fn timer_done(&self, now: f64) -> bool {
+    fn timer_done(&self, now: f64, keepalive: f64) -> bool {
+        let grace = self.cfg.disconnect_grace_s;
         match &self.state {
             State::Idle => false,
             State::Connecting { next_tx, .. } => now >= *next_tx,
             State::Connected(s) | State::Aborting(s) => match s.phase {
                 Phase::Sending { .. } => false,
-                Phase::Wait { deadline, .. } => now >= deadline,
+                Phase::Wait { deadline, retry: true } => now >= deadline,
+                Phase::Wait { deadline, retry: false } => now >= deadline && s.would_start(now, keepalive, grace),
                 Phase::Respond { at, .. } => now >= at,
-                Phase::Idle => s.has_data() || !s.closing.is_some_and(|t| now < t + self.cfg.disconnect_grace_s),
+                Phase::Idle => s.would_start(now, keepalive, grace),
             },
         }
     }
@@ -114,7 +116,7 @@ impl Link {
         // One report for each stretch of busy channel, however often it puts the burst off.
         if !busy {
             self.put_off = false;
-        } else if !self.put_off && self.wants_to_send(now, keepalive) && self.timer_done(now) {
+        } else if !self.put_off && self.wants_to_send(now, keepalive) && self.timer_done(now, keepalive) {
             self.put_off = true;
             self.waits.push(Wait { at_s: now, wait_s: None, reason: WaitReason::Busy });
         }
@@ -222,9 +224,7 @@ impl Link {
                         if busy {
                             return None;
                         }
-                        let ready_to_close =
-                            s.closing.is_some_and(|t| now >= t + cfg.disconnect_grace_s) && s.tx_buf.is_empty();
-                        if ready_to_close {
+                        if s.ready_to_close(now, cfg.disconnect_grace_s) {
                             s.phase = Phase::Respond { at: now, kind: Kind::Disc, initiated: true };
                         } else if s.has_data() || s.keepalive_due(now, keepalive) {
                             // Start a burst on a quiet channel, after a short random wait.

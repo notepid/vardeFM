@@ -1,7 +1,12 @@
 //! Waits the link chooses before a burst of its own, reported for the log.
 
 use super::Link;
+use std::collections::VecDeque;
 use std::fmt;
+
+/// Most waits kept for `Link::take_waits`; older ones are dropped. Not every caller
+/// drains them.
+const MAX_WAITS: usize = 256;
 
 /// The link decided to hold back its next burst of its own. Only for the log: nothing
 /// reads these back, and the host protocol does not carry them. See [`Link::take_waits`].
@@ -63,13 +68,23 @@ impl fmt::Display for Wait {
     }
 }
 
-impl Link {
-    pub(crate) fn wait(&mut self, at_s: f64, wait_s: f64, reason: WaitReason) {
-        self.waits.push(Wait { at_s, wait_s: Some(wait_s), reason });
-    }
+/// The waits not yet taken, at most `MAX_WAITS`.
+#[derive(Debug, Default)]
+pub(crate) struct Waits(VecDeque<Wait>);
 
-    /// The waits decided since the last call, oldest first.
+impl Waits {
+    pub(crate) fn push(&mut self, wait: Wait) {
+        if self.0.len() == MAX_WAITS {
+            self.0.pop_front();
+        }
+        self.0.push_back(wait);
+    }
+}
+
+impl Link {
+    /// The waits decided since the last call, oldest first. Only the latest 256 are
+    /// kept, so a caller that wants them all drains them at least that often.
     pub fn take_waits(&mut self) -> Vec<Wait> {
-        std::mem::take(&mut self.waits)
+        std::mem::take(&mut self.waits.0).into()
     }
 }

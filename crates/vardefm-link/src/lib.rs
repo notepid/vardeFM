@@ -44,6 +44,7 @@ mod wait;
 mod wire;
 pub use digi::Digipeater;
 pub use node::Node;
+use wait::Waits;
 pub use wait::{Wait, WaitReason};
 
 use std::collections::{BTreeMap, VecDeque};
@@ -421,7 +422,7 @@ pub struct Link {
     listen: bool,
     state: State,
     events: Vec<LinkEvent>,
-    waits: Vec<Wait>,
+    waits: Waits,
     /// A due burst has been put off since the channel was last clear, and reported.
     put_off: bool,
     last_buffer: usize,
@@ -490,7 +491,7 @@ impl Link {
             listen: false,
             state: State::Idle,
             events: Vec::new(),
-            waits: Vec::new(),
+            waits: Waits::default(),
             put_off: false,
             last_buffer: 0,
             force_buffer: false,

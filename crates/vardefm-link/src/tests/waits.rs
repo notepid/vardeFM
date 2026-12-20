@@ -66,6 +66,42 @@ fn busy_channel_is_reported_once_while_it_lasts() {
 }
 
 #[test]
+fn closing_session_reports_busy_only_once_its_disc_is_due() {
+    // During the grace time after DISCONNECT nothing is due, so a busy channel holds
+    // nothing back. After it, the Disc is due and held back.
+    let grace = 3.0;
+    let cfg = LinkConfig { disconnect_grace_s: grace, ..LinkConfig::default() };
+    let mut net = Net::chain(6, 0.0, &[], cfg);
+    net.nodes[A].node.link.connect(0.0, "LA1AAA", "LA2BBB-1", &[]).unwrap();
+    net.run_until(30.0, |n| n.both_connected());
+    net.run_until(30.0, |n| n.now > 10.0);
+    net.nodes[A].node.link.take_waits();
+    let start = net.now;
+    net.carrier(1, start, start + grace + 2.0);
+    net.run_until(30.0, |n| n.now > start + 0.5);
+    let closing = net.now;
+    net.nodes[A].node.link.disconnect(closing);
+    net.run_until(30.0, |n| n.now > closing + grace - 0.1);
+    assert_eq!(net.nodes[A].node.link.take_waits(), []);
+    net.run_until(30.0, |n| n.now > closing + grace + 0.5);
+    let waits = net.nodes[A].node.link.take_waits();
+    assert_eq!(reasons(&waits), [Busy], "{waits:?}");
+    assert!((closing + grace..closing + grace + 2.0 * DT).contains(&waits[0].at_s), "{waits:?}");
+}
+
+#[test]
+fn only_the_latest_waits_are_kept() {
+    let (mut net, _) = quiet_session(7);
+    let link = &mut net.nodes[A].node.link;
+    for i in 0..300 {
+        link.waits.push(Wait { at_s: i as f64, wait_s: None, reason: Busy });
+    }
+    let waits = link.take_waits();
+    assert_eq!(waits.len(), 256);
+    assert_eq!((waits[0].at_s, waits[255].at_s), (44.0, 299.0));
+}
+
+#[test]
 fn waits_print_their_length_and_reason() {
     let line = |wait_s, reason| Wait { at_s: 1.0, wait_s, reason }.to_string();
     assert_eq!(line(Some(1.2), PeerFirst), "wait  1.20 s: let the called station speak first");
