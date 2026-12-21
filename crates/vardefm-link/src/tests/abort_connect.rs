@@ -43,8 +43,8 @@ fn connect_right_after_abort_waits_for_the_disc_exchange() {
     let ev0 = net.nodes[A].events.len();
     let t0 = net.now;
     net.lose_next = Some((A, b));
-    net.nodes[A].node.link.abort(t0);
-    net.nodes[A].node.link.connect(t0, "LA1AAA", "LA2BBB-1", &[]).expect("CONNECT accepted after ABORT");
+    net.abort(A);
+    net.connect(A, "LA1AAA", "LA2BBB-1", &[]);
     let connected = run_for(&mut net, 60.0, |n| n.both_connected());
     let req = *sent_by(&net, A, Kind::ConnectReq, t0).first().expect("A sent no ConnectReq");
     let ack = sent_by(&net, b, Kind::DiscAck, t0).first().map(|a| a.1);
@@ -71,11 +71,11 @@ fn abort_drops_a_connect_waiting_for_the_disc_repeats() {
     let b = net.b();
     net.nodes[b].dead = true;
     let t0 = net.now;
-    net.nodes[A].node.link.abort(t0);
-    net.nodes[A].node.link.connect(t0, "LA1AAA", "LA2BBB-1", &[]).expect("CONNECT accepted after ABORT");
+    net.abort(A);
+    net.connect(A, "LA1AAA", "LA2BBB-1", &[]);
     // After the first Disc, while A waits for its DiscAck.
     net.run_until(30.0, |n| n.now >= t0 + 1.5);
-    net.nodes[A].node.link.abort(net.now);
+    net.abort(A);
     net.run_until(60.0, |n| n.now >= t0 + 40.0);
     let reqs = sent_by(&net, A, Kind::ConnectReq, t0);
     assert!(reqs.is_empty(), "the CONNECT went out during the Disc repeats: ConnectReqs at {reqs:.2?}");
@@ -92,13 +92,13 @@ fn disconnect_drops_a_connect_waiting_for_the_disc_repeats() {
     let b = net.b();
     net.nodes[b].dead = true;
     let t0 = net.now;
-    net.nodes[A].node.link.abort(t0);
-    net.nodes[A].node.link.connect(t0, "LA1AAA", "LA2BBB-1", &[]).expect("CONNECT accepted after ABORT");
+    net.abort(A);
+    net.connect(A, "LA1AAA", "LA2BBB-1", &[]);
     // After the first Disc, while A waits for its DiscAck.
     net.run_until(30.0, |n| n.now >= t0 + 1.5);
     assert!(matches!(net.nodes[A].node.link.state, State::Aborting(_)), "the abort ended before the DISCONNECT");
-    net.nodes[A].node.link.disconnect(net.now);
-    net.nodes[A].node.link.disconnect(net.now);
+    net.disconnect(A);
+    net.disconnect(A);
     net.run_until(60.0, |n| n.now >= t0 + 40.0);
     let reqs = sent_by(&net, A, Kind::ConnectReq, t0);
     assert!(reqs.is_empty(), "the CONNECT went out after DISCONNECT: ConnectReqs at {reqs:.2?}");
@@ -117,12 +117,11 @@ fn a_connect_request_is_ignored_while_the_abort_disc_is_repeated() {
     let old = session_id(&net);
     let ev0 = net.nodes[A].events.len();
     let t0 = net.now;
-    net.nodes[A].node.link.abort(t0);
+    net.abort(A);
     net.run_until(30.0, |n| n.now >= t0 + 1.0);
     let other = old.wrapping_add(1).max(1);
     let req = connect_burst(Kind::ConnectReq, other, ("LA9ZZZ", "LA1AAA"), &[], false, 0);
-    let now = net.now;
-    net.nodes[A].node.link.on_burst(now, &req);
+    net.inject(A, STRANGER, &req);
     net.run_until(60.0, |n| n.now >= t0 + 40.0);
     let events = &net.nodes[A].events[ev0..];
     let connected = events.iter().any(|e| matches!(e, LinkEvent::Connected { .. }));
@@ -132,24 +131,22 @@ fn a_connect_request_is_ignored_while_the_abort_disc_is_repeated() {
 }
 
 /// Where A's abort has just ended by B's DiscAck, with a CONNECT waiting for it, and
-/// before A's next `poll`: the DiscAck is handed straight to A's link. Returns the net
-/// and the time.
-fn abort_ended_with_a_connect_waiting(seed: u32) -> (Net, f64) {
+/// before A's next `poll`: the DiscAck is handed straight to A's link. Returns the net.
+fn abort_ended_with_a_connect_waiting(seed: u32) -> Net {
     let mut net = quiet_session(seed, &[]);
     let b = net.b();
     net.nodes[b].dead = true;
     net.nodes[A].node.link.set_listen(true);
     let id = session_id(&net);
     let t0 = net.now;
-    net.nodes[A].node.link.abort(t0);
-    net.nodes[A].node.link.connect(t0, "LA1AAA", "LA2BBB-1", &[]).expect("CONNECT accepted after ABORT");
+    net.abort(A);
+    net.connect(A, "LA1AAA", "LA2BBB-1", &[]);
     net.run_until(30.0, |n| n.now >= t0 + 0.5 && n.nodes[A].tx.is_none());
     assert_eq!(sent_by(&net, A, Kind::Disc, t0).len(), 1, "A's first Disc");
-    let now = net.now;
     let disc_ack =
         RxBurst { header: Header { kind: Kind::DiscAck, ..probe(id, false, 0).header }, ..probe(id, false, 0) };
-    net.nodes[A].node.link.on_burst(now, &disc_ack);
-    (net, now)
+    net.inject(A, b, &disc_ack);
+    net
 }
 
 // The abort's end starts the waiting CONNECT at once: there is no moment, before the
@@ -160,25 +157,23 @@ fn abort_ended_with_a_connect_waiting(seed: u32) -> (Net, f64) {
 /// does not start a session: the waiting CONNECT has started.
 #[test]
 fn a_connect_request_as_the_abort_ends_does_not_start_a_session() {
-    let (mut net, now) = abort_ended_with_a_connect_waiting(301);
-    let link = &mut net.nodes[A].node.link;
-    let ev0 = link.events.len();
-    link.on_burst(now, &connect_burst(Kind::ConnectReq, 77, ("LA9ZZZ", "LA1AAA"), &[], false, 0));
-    let took = link.events[ev0..].iter().any(|e| matches!(e, LinkEvent::Connected { .. }));
+    let mut net = abort_ended_with_a_connect_waiting(301);
+    let ev0 = net.nodes[A].events.len();
+    net.inject(A, STRANGER, &connect_burst(Kind::ConnectReq, 77, ("LA9ZZZ", "LA1AAA"), &[], false, 0));
+    let took = net.nodes[A].events[ev0..].iter().any(|e| matches!(e, LinkEvent::Connected { .. }));
     assert!(!took, "LA9ZZZ's ConnectReq, decoded as the abort ended, started a session");
-    assert!(matches!(link.state, State::Connecting { .. }), "the waiting CONNECT did not start as the abort ended");
+    let state = &net.nodes[A].node.link.state;
+    assert!(matches!(state, State::Connecting { .. }), "the waiting CONNECT did not start as the abort ended");
 }
 
 /// The host's DISCONNECT as the abort ends drops the waiting CONNECT, with
 /// DISCONNECTED, and it never goes out.
 #[test]
 fn disconnect_as_the_abort_ends_drops_the_waiting_connect() {
-    let (mut net, now) = abort_ended_with_a_connect_waiting(302);
-    let before =
-        disconnects(&net, A) + net.nodes[A].node.link.events.iter().filter(|e| **e == LinkEvent::Disconnected).count();
-    net.nodes[A].node.link.disconnect(now);
-    let after =
-        disconnects(&net, A) + net.nodes[A].node.link.events.iter().filter(|e| **e == LinkEvent::Disconnected).count();
+    let mut net = abort_ended_with_a_connect_waiting(302);
+    let before = disconnects(&net, A);
+    net.disconnect(A);
+    let after = disconnects(&net, A);
     assert_eq!(after, before + 1, "DISCONNECT as the abort ended did not drop the waiting CONNECT");
     let t = net.now;
     net.run_until(30.0, |n| n.now >= t + 20.0);
@@ -189,7 +184,6 @@ fn disconnect_as_the_abort_ends_drops_the_waiting_connect() {
 /// A second CONNECT as the abort ends fails: the first one is under way.
 #[test]
 fn a_second_connect_as_the_abort_ends_fails() {
-    let (mut net, now) = abort_ended_with_a_connect_waiting(303);
-    let second = net.nodes[A].node.link.connect(now, "LA1AAA", "LA2BBB-1", &[]);
-    assert!(second.is_err(), "a second CONNECT was accepted while the first one waits");
+    let mut net = abort_ended_with_a_connect_waiting(303);
+    assert!(!net.try_connect(A, "LA1AAA", "LA2BBB-1", &[]), "a second CONNECT was accepted while the first one waits");
 }

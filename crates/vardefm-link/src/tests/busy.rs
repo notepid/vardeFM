@@ -11,11 +11,11 @@ use super::*;
 fn jammed_with(seed: u32, digis: &[&str], disc: bool, gaps: bool, cfg: LinkConfig) -> (Option<f64>, f64) {
     let mut net = Net::chain(seed, 0.0, digis, cfg);
     let b = net.b();
-    net.nodes[A].node.link.connect(0.0, "LA1AAA", "LA2BBB-1", &via(digis)).unwrap();
+    net.connect(A, "LA1AAA", "LA2BBB-1", digis);
     net.run_until(120.0, |n| n.both_connected());
     net.run_until(120.0, |n| n.now > 60.0);
     net.nodes[b].dead = true;
-    net.nodes[A].node.link.send_data(&data(500, seed));
+    net.write(A, &data(500, seed));
     net.run_until(60.0, |n| n.nodes[A].tx.is_some());
     net.run_until(60.0, |n| n.nodes[A].tx.is_none());
     let now = net.now;
@@ -28,7 +28,7 @@ fn jammed_with(seed: u32, digis: &[&str], disc: bool, gaps: bool, cfg: LinkConfi
         net.carrier(1, now, f64::MAX);
     }
     if disc {
-        net.nodes[A].node.link.disconnect(now);
+        net.disconnect(A);
     }
     let t0 = net.now;
     while !net.has(A, &LinkEvent::Disconnected) && net.now - t0 < 900.0 {
@@ -78,7 +78,7 @@ fn idle_session_survives_a_busy_channel_until_its_keepalive_is_due() {
     // session must stay up.
     let cfg = LinkConfig { busy_timeout_s: 0.0, keepalive_s: 300.0, ..LinkConfig::default() };
     let mut net = Net::chain(71, 0.0, &[], cfg);
-    net.nodes[A].node.link.connect(0.0, "LA1AAA", "LA2BBB-1", &[]).unwrap();
+    net.connect(A, "LA1AAA", "LA2BBB-1", &[]);
     net.run_until(60.0, |n| n.both_connected());
     net.run_until(10.0, |n| n.nodes.iter().all(|x| x.tx.is_none()));
     let busy_timeout = net.nodes[A].node.link.busy_timeout_s(0);
@@ -113,9 +113,9 @@ fn busy_timeout_never_drops_a_working_session() {
 #[test]
 fn held_back_timer_restarts_on_our_burst_not_a_quiet_gap_and_spares_a_burst_on_air() {
     let mut net = Net::new(70, 0.0, 0.0);
-    net.nodes[A].node.link.connect(0.0, "LA1AAA", "LA2BBB-1", &[]).unwrap();
+    net.connect(A, "LA1AAA", "LA2BBB-1", &[]);
     net.run_until(60.0, |n| n.both_connected());
-    net.nodes[A].node.link.send_data(&data(100, 70));
+    net.write(A, &data(100, 70));
     net.run_until(10.0, |n| n.nodes[A].tx.is_some());
     let link = &mut net.nodes[A].node.link;
     let bt = link.busy_timeout_s(0);
@@ -206,7 +206,7 @@ fn connect_gives_up_on_a_jammed_channel() {
     for (i, digis) in [&[][..], &["LA3DDD"], &["LA3DDD", "LA4EEE-2"]].iter().enumerate() {
         let mut net = Net::chain(100 + i as u32, 0.0, digis, LinkConfig::default());
         net.carrier(1, -1.0, f64::MAX);
-        net.nodes[A].node.link.connect(0.0, "LA1AAA", "LA2BBB-1", &via(digis)).unwrap();
+        net.connect(A, "LA1AAA", "LA2BBB-1", digis);
         let limit = net.nodes[A].node.link.busy_timeout_s(digis.len() as u8);
         let t = net.run_until(900.0, |n| n.has(A, &LinkEvent::Disconnected));
         assert!(t > limit && t < limit + 5.0, "via {digis:?}: took {t:.0} s, limit {limit:.0} s");
@@ -224,12 +224,12 @@ fn jammed_live_peer(seed: u32) -> (Net, f64) {
     let cfg = LinkConfig { keepalive_s: 600.0, ..LinkConfig::default() };
     let mut net = Net::chain(seed, 0.0, &["LA3DDD"], cfg);
     net.set_hears(|to, from| to != from && !(from == JAMMER && to != A));
-    net.nodes[A].node.link.connect(0.0, "LA1AAA", "LA2BBB-1", &[]).unwrap();
+    net.connect(A, "LA1AAA", "LA2BBB-1", &[]);
     net.run_until(60.0, |n| n.both_connected());
     net.run_until(60.0, |n| n.now > 20.0 && n.nodes.iter().all(|x| x.tx.is_none()));
     let start = net.now;
     net.carrier(JAMMER, start, start + 1000.0);
-    net.nodes[A].node.link.send_data(&data(200, seed));
+    net.write(A, &data(200, seed));
     net.run_until(300.0, |n| n.has(A, &LinkEvent::Disconnected));
     (net, start)
 }
@@ -287,10 +287,10 @@ fn an_accepted_peer_burst_restarts_the_held_back_timer() {
     // A is closing, and its Disc is held back. Accepting B's ack is progress even though
     // it leaves the Disc still waiting, so the timer starts again.
     let mut net = Net::new(130, 0.0, 0.0);
-    net.nodes[A].node.link.connect(0.0, "LA1AAA", "LA2BBB-1", &[]).unwrap();
+    net.connect(A, "LA1AAA", "LA2BBB-1", &[]);
     net.run_until(60.0, |n| n.both_connected());
     net.run_until(60.0, |n| n.now > 20.0 && n.nodes.iter().all(|x| x.tx.is_none()));
-    net.nodes[A].node.link.send_data(&data(50, 130));
+    net.write(A, &data(50, 130));
     net.run_until(30.0, |n| n.nodes[1].tx.is_some());
     let (.., burst, _) = net.nodes[1].tx.clone().unwrap();
     assert_eq!(burst.header.ncw, 0, "expected B's ack");
@@ -314,16 +314,16 @@ fn jam_after_an_answer_that_needs_no_reply_still_drops() {
     // channel holds that data back, so B must still drop.
     let mut net = Net::new(140, 0.0, 0.0);
     let b = net.b();
-    net.nodes[A].node.link.connect(0.0, "LA1AAA", "LA2BBB-1", &[]).unwrap();
+    net.connect(A, "LA1AAA", "LA2BBB-1", &[]);
     net.run_until(60.0, |n| n.both_connected());
     net.run_until(60.0, |n| n.now > 20.0 && n.nodes.iter().all(|x| x.tx.is_none()));
-    net.nodes[A].node.link.send_data(&data(50, 140));
+    net.write(A, &data(50, 140));
     net.run_until(30.0, |n| n.nodes[b].tx.is_some());
     assert_eq!(net.nodes[b].tx.as_ref().unwrap().2.header.ncw, 0, "expected B's ack");
     net.run_until(30.0, |n| n.nodes[b].tx.is_none());
     net.nodes[A].dead = true;
     net.carrier(A, net.now - 1.0, f64::MAX);
-    net.nodes[b].node.link.send_data(&data(50, 141));
+    net.write(b, &data(50, 141));
     let limit = net.nodes[b].node.link.busy_timeout_s(0);
     let t = net.run_until(900.0, |n| n.has(b, &LinkEvent::Disconnected));
     assert!(t > limit && t < limit + 5.0, "took {t:.0} s, limit {limit:.0} s");
