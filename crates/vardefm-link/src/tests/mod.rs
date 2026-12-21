@@ -36,6 +36,12 @@ struct Peer {
     dead: bool,
 }
 
+/// Stations on a fake channel, and the log the invariant checker reads.
+///
+/// A test acts as a station's host only through `connect`, `try_connect`, `write`,
+/// `disconnect` and `abort`, and hands a link a burst only through `inject`. A call made
+/// on a link directly is missing from the log. The check on drop then fails, often as a
+/// Prefix breach with 0 bytes written, or passes if the log never shows the call's effect.
 struct Net {
     nodes: Vec<Peer>,
     /// `hears[to][from]`.
@@ -781,7 +787,14 @@ impl Net {
                 format!("invariant {:?} at {}: {}\n{}", v.invariant, name(v.station), v.what, self.describe(around))
             })
             .collect();
-        panic!("{} invariant breach(es):\n{}", found.len(), report.join("\n\n"));
+        panic!(
+            "{} invariant breach(es):\n{}\n\n{}",
+            found.len(),
+            report.join("\n\n"),
+            "If the test calls a link's connect, send_data, disconnect or abort itself, or hands \
+             it a burst, the log misses that call: use net.connect, write, disconnect, abort or \
+             inject instead."
+        );
     }
 }
 
