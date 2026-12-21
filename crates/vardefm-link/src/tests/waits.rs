@@ -30,10 +30,10 @@ fn until_sent(net: &mut Net, i: usize) {
 #[test]
 fn caller_waits_for_the_called_station_after_connecting() {
     let mut net = Net::chain(3, 0.0, &[], LinkConfig::default());
-    net.nodes[A].node.link.connect(0.0, "LA1AAA", "LA2BBB-1", &[]).unwrap();
+    net.connect(A, "LA1AAA", "LA2BBB-1", &[]);
     net.run_until(30.0, |n| matches!(n.nodes[A].node.link.state, State::Connected(_)));
     net.nodes[1].dead = true;
-    net.nodes[A].node.link.send_data(&data(100, 3));
+    net.write(A, &data(100, 3));
     let waits = take(&mut net, A);
     assert_eq!(reasons(&waits), [ConnectRetry, PeerFirst], "{waits:?}");
     keys_after(&mut net, A, &waits[1]);
@@ -43,13 +43,13 @@ fn caller_waits_for_the_called_station_after_connecting() {
 fn called_station_waits_for_the_digipeater_to_repeat_its_connect_ack() {
     let mut net = Net::chain(8, 0.0, &["LA3DDD"], LinkConfig::default());
     let b = net.b();
-    net.nodes[A].node.link.connect(0.0, "LA1AAA", "LA2BBB-1", &via(&["LA3DDD"])).unwrap();
+    net.connect(A, "LA1AAA", "LA2BBB-1", &["LA3DDD"]);
     net.run_until(
         30.0,
         |n| matches!(&n.nodes[b].node.link.state, State::Connected(s) if matches!(s.phase, Phase::Wait { .. })),
     );
     net.nodes[A].dead = true;
-    net.nodes[b].node.link.send_data(&data(100, 8));
+    net.write(b, &data(100, 8));
     let waits = take(&mut net, b);
     assert_eq!(reasons(&waits), [DigiEcho], "{waits:?}");
     keys_after(&mut net, b, &waits[0]);
@@ -60,7 +60,7 @@ fn unanswered_burst_waits_for_the_answer_then_backs_off() {
     let mut net = quiet_session(4, &[]);
     take(&mut net, A);
     net.nodes[1].dead = true;
-    net.nodes[A].node.link.send_data(&data(100, 4));
+    net.write(A, &data(100, 4));
     net.run_until(30.0, |n| n.nodes[A].node.link.stats.retries > 0);
     net.run_until(30.0, |n| n.nodes[A].tx.is_some());
     let waits = take(&mut net, A);
@@ -78,7 +78,7 @@ fn called_station_backs_off_by_its_role_slots() {
     let mut net = quiet_session(10, &[]);
     take(&mut net, 1);
     net.nodes[A].dead = true;
-    net.nodes[1].node.link.send_data(&data(100, 10));
+    net.write(1, &data(100, 10));
     net.run_until(30.0, |n| n.nodes[1].node.link.stats.retries > 0);
     let waits = take(&mut net, 1);
     let slots = CALLED_RETRY_SLOTS;
@@ -93,10 +93,10 @@ fn called_station_backs_off_by_its_role_slots() {
 fn a_burst_that_needs_no_answer_gives_the_peer_its_turn() {
     let mut net = quiet_session(11, &[]);
     take(&mut net, A);
-    net.nodes[1].node.link.send_data(&data(100, 11));
+    net.write(1, &data(100, 11));
     until_sent(&mut net, A);
     net.nodes[1].dead = true;
-    net.nodes[A].node.link.send_data(&data(100, 11));
+    net.write(A, &data(100, 11));
     let waits = take(&mut net, A);
     assert_eq!(reasons(&waits), [PeerTurn], "{waits:?}");
     keys_after(&mut net, A, &waits[0]);
@@ -112,7 +112,7 @@ fn busy_channel_is_reported_once_for_each_stretch() {
         starts.push(start);
         net.carrier(1, start, start + 3.0);
         net.run_until(30.0, |n| n.now > start + 0.5);
-        net.nodes[A].node.link.send_data(&data(100, 5));
+        net.write(A, &data(100, 5));
         net.run_until(30.0, |n| n.nodes[A].tx.is_some());
         assert!(net.now >= start + 3.0, "sent under the carrier at {}", net.now);
         let waits = take(&mut net, A);
@@ -143,7 +143,7 @@ fn retry_held_back_by_a_busy_channel_is_reported() {
     let mut net = quiet_session(12, &[]);
     take(&mut net, A);
     net.nodes[1].dead = true;
-    net.nodes[A].node.link.send_data(&data(100, 12));
+    net.write(A, &data(100, 12));
     until_sent(&mut net, A);
     let waits = take(&mut net, A);
     assert_eq!(reasons(&waits), [Answer], "{waits:?}");
@@ -161,7 +161,7 @@ fn retry_held_back_by_a_busy_channel_is_reported() {
 fn connect_retry_held_back_by_a_busy_channel_is_reported() {
     let mut net = Net::chain(13, 0.0, &[], LinkConfig::default());
     net.nodes[1].dead = true;
-    net.nodes[A].node.link.connect(0.0, "LA1AAA", "LA2BBB-1", &[]).unwrap();
+    net.connect(A, "LA1AAA", "LA2BBB-1", &[]);
     until_sent(&mut net, A);
     let waits = take(&mut net, A);
     assert_eq!(reasons(&waits), [ConnectRetry], "{waits:?}");
@@ -182,13 +182,13 @@ fn giving_up_under_a_busy_channel_is_not_reported_as_busy() {
     let cfg = LinkConfig { connect_attempts: 1, ..LinkConfig::default() };
     let mut net = Net::chain(14, 0.0, &[], cfg);
     net.nodes[1].dead = true;
-    net.nodes[A].node.link.connect(0.0, "LA1AAA", "LA2BBB-1", &[]).unwrap();
+    net.connect(A, "LA1AAA", "LA2BBB-1", &[]);
     until_sent(&mut net, A);
     let mut nets = vec![(net, ConnectRetry)];
     let mut net = quiet_session_with(14, &[], LinkConfig { max_retries: 0, ..LinkConfig::default() });
     take(&mut net, A);
     net.nodes[1].dead = true;
-    net.nodes[A].node.link.send_data(&data(100, 14));
+    net.write(A, &data(100, 14));
     until_sent(&mut net, A);
     nets.push((net, Answer));
     for (mut net, reason) in nets {
@@ -214,8 +214,8 @@ fn long_bursts_both_ways(seed: u32) {
     let b = net.b();
     take(&mut net, A);
     take(&mut net, b);
-    net.nodes[A].node.link.send_data(&data(6000, seed));
-    net.nodes[b].node.link.send_data(&data(6000, seed + 100));
+    net.write(A, &data(6000, seed));
+    net.write(b, &data(6000, seed + 100));
     let done = |n: &Net, i: usize| matches!(&n.nodes[i].node.link.state, State::Connected(s) if !s.has_data());
     net.run_until(600.0, |n| done(n, A) && done(n, b) && n.air_clear());
     let mut overran = 0;
@@ -250,7 +250,7 @@ fn keepalive_held_back_during_the_disconnect_grace_is_reported() {
     // The keepalive falls due 2 s from now, inside the grace time.
     link.cfg.keepalive_s = start + 2.0 - s.last_heard;
     net.carrier(1, start, start + grace + 5.0);
-    net.nodes[A].node.link.disconnect(start);
+    net.disconnect(A);
     net.run_until(30.0, |n| n.now > start + grace - 1.0);
     let waits = take(&mut net, A);
     assert_eq!(reasons(&waits), [Busy], "{waits:?}");
@@ -264,7 +264,7 @@ fn closing_session_reports_busy_only_once_its_disc_is_due() {
     // Disc is due.
     let grace = 5.0;
     let mut net = quiet_session_with(6, &[], LinkConfig { disconnect_grace_s: grace, ..LinkConfig::default() });
-    net.nodes[1].node.link.send_data(&data(100, 6));
+    net.write(1, &data(100, 6));
     until_sent(&mut net, A);
     take(&mut net, A);
     let State::Connected(s) = &net.nodes[A].node.link.state else { panic!("A not connected") };
@@ -272,7 +272,7 @@ fn closing_session_reports_busy_only_once_its_disc_is_due() {
     let closing = net.now;
     assert!(deadline < closing + grace);
     net.carrier(1, closing, closing + grace + 3.0);
-    net.nodes[A].node.link.disconnect(closing);
+    net.disconnect(A);
     net.run_until(30.0, |n| n.now > closing + grace + 0.5);
     let waits = take(&mut net, A);
     assert_eq!(reasons(&waits), [Busy], "{waits:?}");
