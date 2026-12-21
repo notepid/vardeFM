@@ -113,10 +113,13 @@ vardefm sim-pair --cnr 18 --ppm -40 --record wavs
 | `--digi <call>` | put a digipeater between A and B (repeat for up to 2); A and B then hear only their neighbours |
 | `--hop-margin <s>` | extra wait per digipeater on A and B (default 0.5, at most 10) |
 
-It prints one line per transmission and per reception:
+It prints one line per transmission and per reception, and one for each wait the
+link chooses before a burst of its own:
 ```
-   20.97s B->A Data       64QAM 2/3 cw  7  1338 B (resent    0) retry 0 air 2.09 s
-   23.08s A rx Data       cw  7/7  SNR  17.6 dB
+    6.00s A wait  1.20 s: let the called station speak first
+    6.08s B->A Data       64QAM 2/3 cw 24  4608 B (resent    0) retry 0 air 2.53 s
+    8.61s A rx Data       cw 24/24 SNR  17.1 dB
+    8.62s B wait  1.20 s: expecting answer
 ```
 
 ### Measuring the modem

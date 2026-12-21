@@ -32,6 +32,7 @@ impl Link {
             digis: q.via.iter().map(|c| norm_call(c)).collect(),
             attempts: 0,
             next_tx: now,
+            recheck: f64::NEG_INFINITY,
             sending: false,
         };
     }

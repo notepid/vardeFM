@@ -45,11 +45,24 @@ sooner.
   yet; its log callback gets the lines. `RxMiss::start_sample` counts only the audio
   the receiver was given; `Station::rx_time` puts it on the caller's clock. `RxMiss`
   implements `Display` as the log lines show it. (#121)
+- **The link reports the waits it chooses.** Whenever the link holds back its next
+  burst on purpose, it says how long and why: letting the called station speak first,
+  waiting for an answer or for a ConnectAck, giving the peer its turn, waiting for
+  digipeaters to repeat a ConnectAck, a retry's back-off and retry slots, or a due
+  burst put off by a busy channel (once for each stretch of busy channel, and not while
+  that busy channel may still be the peer's burst the link waits for). The radio log
+  and `sim-pair` print a `wait` line for each, and `RadioEngine::reports` gets a
+  `Report::Wait`. Left out: the turnaround before an answer, the short random wait
+  before a burst on a quiet channel, and the last Disc of a session that a busy
+  channel ended, held back until the channel is clear. Not a host line:
+  host-protocol clients see no change. Not in the C API's reports; its log callback
+  gets the lines. `Link::take_waits` and `Station::take_waits` hand them out. (#125)
 
 ### Changed
 - `Receiver::push` and `Station::rx_audio` return `Vec<RxEvent>`, a burst or a
   miss each, instead of `Vec<RxBurst>`. `RxEvent::burst` and `RxEvent::into_burst`
   give the bursts alone. `Report` has a new variant, `Miss`. (#121)
+- `Report` has a new variant, `Wait`. (#125)
 - `vardefm_audio::list_devices` returns `DeviceInfo` (name and id) instead of plain
   names.
 - `EngineConfig`, `RadioConfig`, `SimPairConfig` and the C `VfmConfig` have a new

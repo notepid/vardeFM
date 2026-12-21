@@ -213,7 +213,7 @@ fn a_retry_that_gave_way_waits_a_slot_and_its_retry_slots_after_the_channel_clea
         assert!(!busy && info.unwrap().retry == 1, "seed {seed}");
         let slot = net.nodes[1].node.link.retry_slot_s();
         let clear = end + net.tail_s;
-        let random = (t - clear - 0.05 - (1.0 + CALLED_RETRY_SLOTS) * slot) / slot;
+        let random = (t - clear - 0.05 - (1.0 + CALLED_RETRY_SLOTS as f64) * slot) / slot;
         assert!(random > -2.0 * DT && random < 1.0 + (0.2 + 2.0 * DT) / slot, "seed {seed}: {random:.2} slots over");
         if random > 0.5 {
             late += 1;
@@ -324,7 +324,7 @@ fn slots_follow_the_role_the_retry_and_the_leader() {
     for (txdelay, slot) in [(0.15, 0.7), (0.3, 0.7), (0.5, 0.9)] {
         assert!((link(txdelay).retry_slot_s() - slot).abs() < 1e-6, "txdelay {txdelay}");
     }
-    let wait = |caller, retry, draw| Link::direct_retry_wait(1.0, caller, retry, draw);
+    let wait = |caller, retry, draw| Link::direct_retry_slots(caller, retry, draw) as f64;
     // The first retry: the role alone.
     for draw in [0, u32::MAX / 2, u32::MAX] {
         assert_eq!(wait(true, 1, draw), 0.0);
