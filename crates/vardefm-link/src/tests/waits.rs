@@ -296,7 +296,8 @@ fn only_the_latest_waits_are_kept() {
 fn waits_print_their_length_and_reason() {
     let line = |wait_s, reason| Wait { at_s: 1.0, wait_s, reason }.to_string();
     assert_eq!(line(Some(1.2), PeerFirst), "wait  1.20 s: let the called station speak first");
-    assert_eq!(line(Some(1.2), Answer), "wait  1.20 s: answer, else retry or give up");
+    assert_eq!(line(Some(1.2), Answer), "wait  1.20 s: expecting answer");
+    assert_eq!(line(Some(1.6), ConnectRetry), "wait  1.60 s: expecting ConnectAck");
     assert_eq!(line(Some(0.25), Backoff { slots: 0 }), "wait  0.25 s: retry back-off");
     assert_eq!(line(Some(2.5), Backoff { slots: 3 }), "wait  2.50 s: retry back-off, 3 slots");
     assert_eq!(line(None, Busy), "wait until clear: channel busy");

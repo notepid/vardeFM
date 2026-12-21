@@ -51,9 +51,9 @@ impl fmt::Display for WaitReason {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
             Self::PeerFirst => f.write_str("let the called station speak first"),
-            Self::Answer => f.write_str("answer, else retry or give up"),
+            Self::Answer => f.write_str("expecting answer"),
             Self::PeerTurn => f.write_str("peer's turn"),
-            Self::ConnectRetry => f.write_str("ConnectAck, else connect again or give up"),
+            Self::ConnectRetry => f.write_str("expecting ConnectAck"),
             Self::DigiEcho => f.write_str("digipeaters repeat the ConnectAck"),
             Self::Backoff { slots: 0 } => f.write_str("retry back-off"),
             Self::Backoff { slots: 1 } => f.write_str("retry back-off, 1 slot"),
@@ -63,7 +63,7 @@ impl fmt::Display for WaitReason {
     }
 }
 
-/// `wait  1.20 s: answer, else retry or give up`, or `wait until clear: channel busy`.
+/// `wait  1.20 s: expecting answer`, or `wait until clear: channel busy`.
 impl fmt::Display for Wait {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self.wait_s {
