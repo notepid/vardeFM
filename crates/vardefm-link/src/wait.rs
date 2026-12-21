@@ -41,7 +41,9 @@ pub enum WaitReason {
     /// Random back-off before a retry, plus `slots` retry slots on a direct session
     /// (see `Link::direct_retry_slots`).
     Backoff { slots: u32 },
-    /// A burst that is due is put off because the channel is busy.
+    /// A burst that is due is put off because the channel is busy. Not while the busy
+    /// channel may still be the peer's burst we wait for: a wait covers only that
+    /// burst's start. Not when the link gives up instead of sending.
     Busy,
 }
 
@@ -61,7 +63,7 @@ impl fmt::Display for WaitReason {
     }
 }
 
-/// `wait 1.20 s: answer, else retry`, or `wait until clear: channel busy`.
+/// `wait  1.20 s: answer, else retry or give up`, or `wait until clear: channel busy`.
 impl fmt::Display for Wait {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self.wait_s {

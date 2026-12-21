@@ -396,6 +396,8 @@ enum State {
         digis: Vec<String>,
         attempts: u32,
         next_tx: f64,
+        /// A busy channel puts the next attempt off to `recheck`, if later than `next_tx`.
+        recheck: f64,
         sending: bool,
     },
     Connected(Box<Session>),
@@ -426,6 +428,8 @@ pub struct Link {
     waits: Waits,
     /// A due burst has been put off since the channel was last clear, and reported.
     put_off: bool,
+    /// When `poll` first found the channel busy since it was last clear.
+    busy_since: Option<f64>,
     last_buffer: usize,
     /// Report BUFFER at the next `take_events` even if unchanged (after host data).
     force_buffer: bool,
@@ -494,6 +498,7 @@ impl Link {
             events: Vec::new(),
             waits: Waits::default(),
             put_off: false,
+            busy_since: None,
             last_buffer: 0,
             force_buffer: false,
             rng: Prng::new(seed),

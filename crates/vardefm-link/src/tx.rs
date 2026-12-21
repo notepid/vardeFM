@@ -28,20 +28,37 @@ impl Link {
     }
 
     /// True if the timer of the next burst we would start ourselves has run out. With
-    /// `wants_to_send`, a burst that only the channel holds back.
+    /// `wants_to_send`, a burst that only the channel holds back. False if the link
+    /// gives up instead: that sends nothing.
     fn timer_done(&self, now: f64, keepalive: f64) -> bool {
         let grace = self.cfg.disconnect_grace_s;
         match &self.state {
             State::Idle => false,
-            State::Connecting { next_tx, .. } => now >= *next_tx,
+            State::Connecting { next_tx, attempts, .. } => now >= *next_tx && *attempts < self.cfg.connect_attempts,
             State::Connected(s) | State::Aborting(s) => match s.phase {
                 Phase::Sending { .. } => false,
-                Phase::Wait { deadline, retry: true, .. } => now >= deadline,
+                Phase::Wait { deadline, retry: true, .. } => now >= deadline && !s.out_of_retries(self.cfg.max_retries),
                 Phase::Wait { deadline, retry: false, .. } => now >= deadline && s.would_start(now, keepalive, grace),
                 Phase::Respond { at, .. } => now >= at,
                 Phase::Idle => s.would_start(now, keepalive, grace),
             },
         }
+    }
+
+    /// True if the channel, busy since `since`, may be the peer's burst we wait for,
+    /// still on the air: it went busy before the wait for that burst to begin ran out,
+    /// and has not been busy longer than that burst and its repeats by digipeaters last.
+    fn may_be_awaited_burst(&self, now: f64, since: f64) -> bool {
+        let (until, hops) = match &self.state {
+            State::Connecting { next_tx, digis, sending: false, .. } => (*next_tx, digis.len() as u8),
+            State::Connected(s) | State::Aborting(s) => match s.phase {
+                Phase::Wait { deadline, .. } => (deadline, s.route.hops()),
+                _ => return false,
+            },
+            _ => return false,
+        };
+        let repeat = self.max_burst_s + self.cfg.turnaround_s + self.cfg.hop_margin_s;
+        since < until && now - since <= self.max_burst_s + hops as f64 * repeat
     }
 
     /// `poll` is not being called for a while, though the link is not transmitting: the
@@ -114,24 +131,34 @@ impl Link {
             return None;
         }
         // One report for each stretch of busy channel, however often it puts the burst off.
+        // None while the busy channel may be the burst we wait for: the wait only covers
+        // its start, so a long one is still on the air when the wait runs out.
         if !busy {
             self.put_off = false;
-        } else if !self.put_off && self.wants_to_send(now, keepalive) && self.timer_done(now, keepalive) {
-            self.put_off = true;
-            self.waits.push(Wait { at_s: now, wait_s: None, reason: WaitReason::Busy });
+            self.busy_since = None;
+        } else {
+            let since = *self.busy_since.get_or_insert(now);
+            if !self.put_off
+                && self.wants_to_send(now, keepalive)
+                && self.timer_done(now, keepalive)
+                && !self.may_be_awaited_burst(now, since)
+            {
+                self.put_off = true;
+                self.waits.push(Wait { at_s: now, wait_s: None, reason: WaitReason::Busy });
+            }
         }
         let aborting = matches!(self.state, State::Aborting(_));
         match &mut self.state {
             State::Idle => None,
-            State::Connecting { session, mycall, target, digis, attempts, next_tx, sending } => {
+            State::Connecting { session, mycall, target, digis, attempts, next_tx, recheck, sending } => {
                 if *sending {
                     return None;
                 }
                 if busy {
-                    *next_tx = next_tx.max(now + BUSY_RECHECK_S);
+                    *recheck = now + BUSY_RECHECK_S;
                     return None;
                 }
-                if now < *next_tx {
+                if now < next_tx.max(*recheck) {
                     return None;
                 }
                 if *attempts >= cfg.connect_attempts {
@@ -170,9 +197,10 @@ impl Link {
                             return None;
                         }
                         if retry {
+                            let give_up = s.out_of_retries(cfg.max_retries);
                             s.retries += 1;
                             self.stats.retries += 1;
-                            if s.retries > cfg.max_retries || (s.closing.is_some() && s.disc_tries >= MAX_DISC_TRIES) {
+                            if give_up {
                                 self.close(now);
                                 return None;
                             }
@@ -316,9 +344,10 @@ impl Link {
             State::Idle => (timeout, 0.0),
         };
         match &mut self.state {
-            State::Connecting { next_tx, sending, .. } => {
+            State::Connecting { next_tx, recheck, sending, .. } => {
                 *sending = false;
                 *next_tx = now + wait + jitter;
+                *recheck = f64::NEG_INFINITY;
                 self.waits.push(Wait { at_s: now, wait_s: Some(wait + jitter), reason: WaitReason::ConnectRetry });
             }
             State::Connected(s) | State::Aborting(s) => {

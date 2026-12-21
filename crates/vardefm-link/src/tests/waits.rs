@@ -113,8 +113,15 @@ fn busy_channel_is_reported_once_for_each_stretch() {
     }
 }
 
+/// When a burst due at `due` and held back by a carrier from `start`, on a direct
+/// session, is reported. Until then the carrier may be the peer's answer: it began
+/// before the wait for that answer ended, and the others hear it 0.1 s after `start`.
+fn busy_reported_at(net: &Net, due: f64, start: f64) -> f64 {
+    due.max(start + 0.1 + net.nodes[A].node.link.max_burst_s)
+}
+
 #[test]
-fn retry_held_back_by_a_busy_channel_is_reported_when_it_falls_due() {
+fn retry_held_back_by_a_busy_channel_is_reported_once_it_cannot_be_the_answer() {
     let mut net = quiet_session(12, &[]);
     take(&mut net, A);
     net.nodes[1].dead = true;
@@ -123,11 +130,83 @@ fn retry_held_back_by_a_busy_channel_is_reported_when_it_falls_due() {
     let waits = take(&mut net, A);
     assert_eq!(reasons(&waits), [Answer], "{waits:?}");
     let due = waits[0].at_s + waits[0].wait_s.unwrap();
-    net.carrier(1, net.now, due + 3.0);
-    net.run_until(30.0, |n| n.now > due + 1.0);
+    let start = net.now;
+    let at = busy_reported_at(&net, due, start);
+    net.carrier(1, start, at + 2.0);
+    net.run_until(30.0, |n| n.nodes[A].tx.is_some());
+    assert!(net.now >= at + 2.0, "sent under the carrier at {}", net.now);
+    let waits = take(&mut net, A);
+    assert_eq!(reasons(&waits)[0], Busy, "{waits:?}");
+    assert!((at..at + 3.0 * DT).contains(&waits[0].at_s), "expected at {at}, {waits:?}");
+}
+
+#[test]
+fn connect_retry_held_back_by_a_busy_channel_is_reported() {
+    let mut net = Net::chain(13, 0.0, &[], LinkConfig::default());
+    net.nodes[1].dead = true;
+    net.nodes[A].node.link.connect(0.0, "LA1AAA", "LA2BBB-1", &[]).unwrap();
+    until_sent(&mut net, A);
+    let waits = take(&mut net, A);
+    assert_eq!(reasons(&waits), [ConnectRetry], "{waits:?}");
+    let due = waits[0].at_s + waits[0].wait_s.unwrap();
+    let start = net.now;
+    let at = busy_reported_at(&net, due, start);
+    net.carrier(1, start, at + 2.0);
+    net.run_until(30.0, |n| n.nodes[A].tx.is_some());
+    assert!(net.now >= at + 2.0, "sent under the carrier at {}", net.now);
     let waits = take(&mut net, A);
     assert_eq!(reasons(&waits), [Busy], "{waits:?}");
-    assert!((due..due + 2.0 * DT).contains(&waits[0].at_s), "due at {due}, {waits:?}");
+    assert!((at..at + 3.0 * DT).contains(&waits[0].at_s), "expected at {at}, {waits:?}");
+}
+
+#[test]
+fn giving_up_under_a_busy_channel_is_not_reported_as_busy() {
+    // The last connect attempt, then the last retry of a session.
+    let cfg = LinkConfig { connect_attempts: 1, ..LinkConfig::default() };
+    let mut net = Net::chain(14, 0.0, &[], cfg);
+    net.nodes[1].dead = true;
+    net.nodes[A].node.link.connect(0.0, "LA1AAA", "LA2BBB-1", &[]).unwrap();
+    until_sent(&mut net, A);
+    let mut nets = vec![(net, ConnectRetry)];
+    let mut net = quiet_session_with(14, &[], LinkConfig { max_retries: 0, ..LinkConfig::default() });
+    take(&mut net, A);
+    net.nodes[1].dead = true;
+    net.nodes[A].node.link.send_data(&data(100, 14));
+    until_sent(&mut net, A);
+    nets.push((net, Answer));
+    for (mut net, reason) in nets {
+        let waits = take(&mut net, A);
+        assert_eq!(reasons(&waits), [reason], "{waits:?}");
+        let due = waits[0].at_s + waits[0].wait_s.unwrap();
+        let end = busy_reported_at(&net, due, due - 0.5) + 2.0;
+        net.carrier(1, due - 0.5, end);
+        net.run_until(30.0, |n| n.nodes[A].node.link.is_idle());
+        assert!(net.now >= end, "gave up under the carrier at {}", net.now);
+        assert_eq!(take(&mut net, A), [], "after {reason:?}");
+    }
+}
+
+#[test]
+fn peer_burst_still_on_the_air_when_the_wait_for_it_ends_is_not_reported_as_busy() {
+    // Long bursts both ways on a clear channel: the peer's burst is still on the air when
+    // the wait for it to begin ends. A retry may still give way to the peer's burst
+    // after the opening collision: that is a burst put off, and is reported.
+    for seed in 1..=3 {
+        let mut net = quiet_session(seed, &[]);
+        let b = net.b();
+        take(&mut net, A);
+        take(&mut net, b);
+        net.nodes[A].node.link.send_data(&data(6000, seed));
+        net.nodes[b].node.link.send_data(&data(6000, seed + 100));
+        let done = |n: &Net, i: usize| matches!(&n.nodes[i].node.link.state, State::Connected(s) if !s.has_data());
+        net.run_until(600.0, |n| done(n, A) && done(n, b) && n.air_clear());
+        assert!(done(&net, A) && done(&net, b), "seed {seed}: transfer not finished");
+        for i in [A, b] {
+            let waits = take(&mut net, i);
+            let after_wait = waits.windows(2).any(|w| matches!(w[0].reason, Answer | PeerTurn) && w[1].reason == Busy);
+            assert!(!after_wait, "seed {seed}, station {i}: {waits:?}");
+        }
+    }
 }
 
 #[test]
