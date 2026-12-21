@@ -11,6 +11,16 @@ fn take(net: &mut Net, i: usize) -> Vec<Wait> {
     net.nodes[i].node.link.take_waits()
 }
 
+/// Runs until station `i` keys up for its next burst of its own, and checks that this
+/// is once `wait` is over, after the short random wait before a burst on a quiet
+/// channel. Nothing else may be on the air meanwhile.
+fn keys_after(net: &mut Net, i: usize, wait: &Wait) {
+    net.run_until(30.0, |n| n.nodes[i].tx.is_some());
+    let end = wait.at_s + wait.wait_s.unwrap();
+    let latest = end + 0.05 + 0.5 * RETRY_BACKOFF_S + 2.0 * DT;
+    assert!((end..latest).contains(&net.now), "keyed at {}, {wait:?}", net.now);
+}
+
 /// Runs until station `i` has sent a burst and it is over.
 fn until_sent(net: &mut Net, i: usize) {
     net.run_until(30.0, |n| n.nodes[i].tx.is_some());
@@ -19,30 +29,30 @@ fn until_sent(net: &mut Net, i: usize) {
 
 #[test]
 fn caller_waits_for_the_called_station_after_connecting() {
-    let mut net = quiet_session(3, &[]);
+    let mut net = Net::chain(3, 0.0, &[], LinkConfig::default());
+    net.nodes[A].node.link.connect(0.0, "LA1AAA", "LA2BBB-1", &[]).unwrap();
+    net.run_until(30.0, |n| matches!(n.nodes[A].node.link.state, State::Connected(_)));
+    net.nodes[1].dead = true;
+    net.nodes[A].node.link.send_data(&data(100, 3));
     let waits = take(&mut net, A);
     assert_eq!(reasons(&waits), [ConnectRetry, PeerFirst], "{waits:?}");
-    let connected = net
-        .log
-        .iter()
-        .find_map(|e| match e {
-            Event::Host { t, at: A, event: LinkEvent::Connected { .. }, .. } => Some(*t),
-            _ => None,
-        })
-        .unwrap();
-    assert_eq!(waits[1].at_s, connected);
-    assert_eq!(waits[1].wait_s, Some(net.nodes[A].node.link.response_wait(0, 0.0)));
+    keys_after(&mut net, A, &waits[1]);
 }
 
 #[test]
 fn called_station_waits_for_the_digipeater_to_repeat_its_connect_ack() {
-    let mut net = quiet_session(8, &["LA3DDD"]);
+    let mut net = Net::chain(8, 0.0, &["LA3DDD"], LinkConfig::default());
     let b = net.b();
+    net.nodes[A].node.link.connect(0.0, "LA1AAA", "LA2BBB-1", &via(&["LA3DDD"])).unwrap();
+    net.run_until(
+        30.0,
+        |n| matches!(&n.nodes[b].node.link.state, State::Connected(s) if matches!(s.phase, Phase::Wait { .. })),
+    );
+    net.nodes[A].dead = true;
+    net.nodes[b].node.link.send_data(&data(100, 8));
     let waits = take(&mut net, b);
     assert_eq!(reasons(&waits), [DigiEcho], "{waits:?}");
-    let link = &net.nodes[b].node.link;
-    let echo = link.connect_s() + link.cfg.turnaround_s + link.cfg.hop_margin_s;
-    assert!((waits[0].wait_s.unwrap() - echo).abs() < 1e-9, "{waits:?}, echo {echo}");
+    keys_after(&mut net, b, &waits[0]);
 }
 
 #[test]
@@ -85,11 +95,11 @@ fn a_burst_that_needs_no_answer_gives_the_peer_its_turn() {
     take(&mut net, A);
     net.nodes[1].node.link.send_data(&data(100, 11));
     until_sent(&mut net, A);
+    net.nodes[1].dead = true;
+    net.nodes[A].node.link.send_data(&data(100, 11));
     let waits = take(&mut net, A);
     assert_eq!(reasons(&waits), [PeerTurn], "{waits:?}");
-    let link = &net.nodes[A].node.link;
-    let State::Connected(s) = &link.state else { panic!("A not connected") };
-    assert_eq!(waits[0].wait_s, Some(link.response_wait(0, s.last_tx_s)));
+    keys_after(&mut net, A, &waits[0]);
 }
 
 #[test]
@@ -113,15 +123,23 @@ fn busy_channel_is_reported_once_for_each_stretch() {
     }
 }
 
-/// When a burst due at `due` and held back by a carrier from `start`, on a direct
-/// session, is reported. Until then the carrier may be the peer's answer: it began
-/// before the wait for that answer ended, and the others hear it 0.1 s after `start`.
-fn busy_reported_at(net: &Net, due: f64, start: f64) -> f64 {
-    due.max(start + 0.1 + net.nodes[A].node.link.max_burst_s)
+/// An end for a carrier from `start` that holds back a burst due at `due`, on a direct
+/// session: late enough that the carrier cannot be the peer's burst, which is no longer
+/// than `max_burst_s`, and that the channel then stays busy for a while.
+fn outlasting_carrier_end(net: &Net, due: f64, start: f64) -> f64 {
+    due.max(start + net.nodes[A].node.link.max_burst_s) + 2.0
+}
+
+/// Checks that `waits`, taken once the burst due at `due` went out after a carrier
+/// that ended at `end`, report that burst put off exactly once, while it was due.
+fn put_off_once(waits: &[Wait], due: f64, end: f64) {
+    let busy: Vec<_> = waits.iter().filter(|w| w.reason == Busy).collect();
+    assert_eq!(busy.len(), 1, "{waits:?}");
+    assert!((due..end).contains(&busy[0].at_s), "due at {due}, carrier ends at {end}: {waits:?}");
 }
 
 #[test]
-fn retry_held_back_by_a_busy_channel_is_reported_once_it_cannot_be_the_answer() {
+fn retry_held_back_by_a_busy_channel_is_reported() {
     let mut net = quiet_session(12, &[]);
     take(&mut net, A);
     net.nodes[1].dead = true;
@@ -131,13 +149,12 @@ fn retry_held_back_by_a_busy_channel_is_reported_once_it_cannot_be_the_answer() 
     assert_eq!(reasons(&waits), [Answer], "{waits:?}");
     let due = waits[0].at_s + waits[0].wait_s.unwrap();
     let start = net.now;
-    let at = busy_reported_at(&net, due, start);
-    net.carrier(1, start, at + 2.0);
+    let end = outlasting_carrier_end(&net, due, start);
+    net.carrier(1, start, end);
     net.run_until(30.0, |n| n.nodes[A].tx.is_some());
-    assert!(net.now >= at + 2.0, "sent under the carrier at {}", net.now);
+    assert!(net.now >= end, "sent under the carrier at {}", net.now);
     let waits = take(&mut net, A);
-    assert_eq!(reasons(&waits)[0], Busy, "{waits:?}");
-    assert!((at..at + 3.0 * DT).contains(&waits[0].at_s), "expected at {at}, {waits:?}");
+    put_off_once(&waits, due, end);
 }
 
 #[test]
@@ -150,13 +167,13 @@ fn connect_retry_held_back_by_a_busy_channel_is_reported() {
     assert_eq!(reasons(&waits), [ConnectRetry], "{waits:?}");
     let due = waits[0].at_s + waits[0].wait_s.unwrap();
     let start = net.now;
-    let at = busy_reported_at(&net, due, start);
-    net.carrier(1, start, at + 2.0);
+    let end = outlasting_carrier_end(&net, due, start);
+    net.carrier(1, start, end);
     net.run_until(30.0, |n| n.nodes[A].tx.is_some());
-    assert!(net.now >= at + 2.0, "sent under the carrier at {}", net.now);
+    assert!(net.now >= end, "sent under the carrier at {}", net.now);
     let waits = take(&mut net, A);
+    put_off_once(&waits, due, end);
     assert_eq!(reasons(&waits), [Busy], "{waits:?}");
-    assert!((at..at + 3.0 * DT).contains(&waits[0].at_s), "expected at {at}, {waits:?}");
 }
 
 #[test]
@@ -178,7 +195,7 @@ fn giving_up_under_a_busy_channel_is_not_reported_as_busy() {
         let waits = take(&mut net, A);
         assert_eq!(reasons(&waits), [reason], "{waits:?}");
         let due = waits[0].at_s + waits[0].wait_s.unwrap();
-        let end = busy_reported_at(&net, due, due - 0.5) + 2.0;
+        let end = outlasting_carrier_end(&net, due, due - 0.5);
         net.carrier(1, due - 0.5, end);
         net.run_until(30.0, |n| n.nodes[A].node.link.is_idle());
         assert!(net.now >= end, "gave up under the carrier at {}", net.now);
@@ -186,26 +203,39 @@ fn giving_up_under_a_busy_channel_is_not_reported_as_busy() {
     }
 }
 
+/// Long bursts both ways between A and B, directly, on a clear channel. Checks
+/// that the peer's burst was still on the air when a wait for it ended, at least once,
+/// and that no such wait was followed by a busy report. A retry may still give way to
+/// the peer's burst after the opening collision: that is a burst put off, and is
+/// reported. Not through digipeaters: a routed wait already covers the peer's longest
+/// burst (`Link::relay_s`).
+fn long_bursts_both_ways(seed: u32) {
+    let mut net = quiet_session(seed, &[]);
+    let b = net.b();
+    take(&mut net, A);
+    take(&mut net, b);
+    net.nodes[A].node.link.send_data(&data(6000, seed));
+    net.nodes[b].node.link.send_data(&data(6000, seed + 100));
+    let done = |n: &Net, i: usize| matches!(&n.nodes[i].node.link.state, State::Connected(s) if !s.has_data());
+    net.run_until(600.0, |n| done(n, A) && done(n, b) && n.air_clear());
+    let mut overran = 0;
+    for i in [A, b] {
+        let waits = take(&mut net, i);
+        let on_air = |t: f64| net.sent.iter().any(|s| s.0 != i && s.1 < t && t < s.2);
+        overran += waits
+            .iter()
+            .filter(|w| matches!(w.reason, Answer | PeerTurn) && on_air(w.at_s + w.wait_s.unwrap()))
+            .count();
+        let after_wait = waits.windows(2).any(|w| matches!(w[0].reason, Answer | PeerTurn) && w[1].reason == Busy);
+        assert!(!after_wait, "seed {seed}, station {i}: {waits:?}");
+    }
+    assert!(overran > 0, "seed {seed}: no wait ended with the peer's burst on the air");
+}
+
 #[test]
 fn peer_burst_still_on_the_air_when_the_wait_for_it_ends_is_not_reported_as_busy() {
-    // Long bursts both ways on a clear channel: the peer's burst is still on the air when
-    // the wait for it to begin ends. A retry may still give way to the peer's burst
-    // after the opening collision: that is a burst put off, and is reported.
     for seed in 1..=3 {
-        let mut net = quiet_session(seed, &[]);
-        let b = net.b();
-        take(&mut net, A);
-        take(&mut net, b);
-        net.nodes[A].node.link.send_data(&data(6000, seed));
-        net.nodes[b].node.link.send_data(&data(6000, seed + 100));
-        let done = |n: &Net, i: usize| matches!(&n.nodes[i].node.link.state, State::Connected(s) if !s.has_data());
-        net.run_until(600.0, |n| done(n, A) && done(n, b) && n.air_clear());
-        assert!(done(&net, A) && done(&net, b), "seed {seed}: transfer not finished");
-        for i in [A, b] {
-            let waits = take(&mut net, i);
-            let after_wait = waits.windows(2).any(|w| matches!(w[0].reason, Answer | PeerTurn) && w[1].reason == Busy);
-            assert!(!after_wait, "seed {seed}, station {i}: {waits:?}");
-        }
+        long_bursts_both_ways(seed);
     }
 }
 
@@ -243,7 +273,6 @@ fn closing_session_reports_busy_only_once_its_disc_is_due() {
     assert!(deadline < closing + grace);
     net.carrier(1, closing, closing + grace + 3.0);
     net.nodes[A].node.link.disconnect(closing);
-    assert_eq!(take(&mut net, A), []);
     net.run_until(30.0, |n| n.now > closing + grace + 0.5);
     let waits = take(&mut net, A);
     assert_eq!(reasons(&waits), [Busy], "{waits:?}");

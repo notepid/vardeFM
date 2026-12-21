@@ -163,6 +163,14 @@ pub struct LinkConfig {
     pub busy_timeout_s: f64,
 }
 
+impl LinkConfig {
+    /// True if a caller that has sent `attempts` connect requests gives up instead of
+    /// sending another.
+    pub(crate) fn out_of_attempts(&self, attempts: u32) -> bool {
+        attempts >= self.connect_attempts
+    }
+}
+
 impl Default for LinkConfig {
     fn default() -> Self {
         Self {
@@ -426,9 +434,10 @@ pub struct Link {
     state: State,
     events: Vec<LinkEvent>,
     waits: Waits,
-    /// A due burst has been put off since the channel was last clear, and reported.
+    /// A due burst has been put off in this stretch of busy channel, and reported.
     put_off: bool,
-    /// When `poll` first found the channel busy since it was last clear.
+    /// When `poll` first found the channel busy in this stretch. A stretch ends when
+    /// `poll` finds the channel clear, at our own burst, and when `poll` is skipped.
     busy_since: Option<f64>,
     last_buffer: usize,
     /// Report BUFFER at the next `take_events` even if unchanged (after host data).

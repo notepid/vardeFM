@@ -34,7 +34,7 @@ impl Link {
         let grace = self.cfg.disconnect_grace_s;
         match &self.state {
             State::Idle => false,
-            State::Connecting { next_tx, attempts, .. } => now >= *next_tx && *attempts < self.cfg.connect_attempts,
+            State::Connecting { next_tx, attempts, .. } => now >= *next_tx && !self.cfg.out_of_attempts(*attempts),
             State::Connected(s) | State::Aborting(s) => match s.phase {
                 Phase::Sending { .. } => false,
                 Phase::Wait { deadline, retry: true, .. } => now >= deadline && !s.out_of_retries(self.cfg.max_retries),
@@ -66,6 +66,14 @@ impl Link {
     /// is not known.
     pub(crate) fn unpolled(&mut self) {
         self.polled_clear = false;
+        self.end_busy_stretch();
+    }
+
+    /// Forget the stretch of busy channel `poll` last saw: our own burst, or one our
+    /// digipeater repeats, comes between it and whatever busy channel `poll` sees next.
+    fn end_busy_stretch(&mut self) {
+        self.busy_since = None;
+        self.put_off = false;
     }
 
     /// Called regularly while not transmitting. Returns a burst to transmit now.
@@ -134,8 +142,7 @@ impl Link {
         // None while the busy channel may be the burst we wait for: the wait only covers
         // its start, so a long one is still on the air when the wait runs out.
         if !busy {
-            self.put_off = false;
-            self.busy_since = None;
+            self.end_busy_stretch();
         } else {
             let since = *self.busy_since.get_or_insert(now);
             if !self.put_off
@@ -161,7 +168,7 @@ impl Link {
                 if now < next_tx.max(*recheck) {
                     return None;
                 }
-                if *attempts >= cfg.connect_attempts {
+                if cfg.out_of_attempts(*attempts) {
                     self.close(now);
                     return None;
                 }
@@ -318,6 +325,7 @@ impl Link {
     /// Called when the burst returned by `poll` has finished transmitting.
     pub(crate) fn tx_done(&mut self, now: f64) {
         self.held_since = None;
+        self.end_busy_stretch();
         let timeout = self.cfg.response_timeout_s;
         let connect_s = self.connect_s();
         // The retry jitter is drawn only while connecting.
