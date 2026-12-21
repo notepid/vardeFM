@@ -6,7 +6,8 @@ run the same minor version.
 
 ## [Unreleased]
 
-On-air compatible with 0.3.0 to 0.3.3: only retry timing changed.
+On-air compatible with 0.3.0 to 0.3.3: only timing changed: retries, and replies start
+sooner.
 
 ### Added
 - **`vardefm devices` shows each sound card's id, and `--audio-in` / `--audio-out`
@@ -26,8 +27,42 @@ On-air compatible with 0.3.0 to 0.3.3: only retry timing changed.
 - **`tone --tx-gain`.** Give `vardefm tone` the same `--tx-gain` as the modem, and
   the tone peaks where the modem's audio peaks, so it checks the level the modem will
   send. `tone --level` stays relative to that peak: leave it at 1. (#101)
+- **Fading in the FM channel simulator.** `FmChannelConfig::fading` applies Rayleigh or
+  Rician flat fading (sum-of-sinusoids, Clarke spectrum, seeded like the noise) to the
+  carrier before the IF filter. `vardefm sim`, `sweep` and `sim-pair` take
+  `--fading rayleigh:<Doppler Hz>` or `--fading rician:<Doppler Hz>:<K dB>`, and the
+  `fading_table` benchmark runs the level table at 5, 20 and 80 Hz Doppler.
+  `FmChannelConfig::check` refuses a channel that `transmit` cannot simulate; the CLI
+  and `SimPair::start` call it before the first burst. Simulator only: nothing on the
+  air changes. (#114, #126)
+- **The receiver reports detections it gives up.** A frame the detector finds but
+  whose header fails its LDPC decode or CRC, or that cannot be demodulated, comes out
+  as an `RxMiss` with its start sample, the stage that failed, the header's pilot SNR
+  and the audio level. The radio log, `sim-pair`, `monitor` and
+  `decode` print one `miss` line for each, and `RadioEngine::reports` gets a
+  `Report::Miss`. The detector also fires on noise, so misses appear on an idle noisy
+  channel too, and one burst can give more than one. Not in the C API's `rx_report`
+  yet; its log callback gets the lines. `RxMiss::start_sample` counts only the audio
+  the receiver was given; `Station::rx_time` puts it on the caller's clock. `RxMiss`
+  implements `Display` as the log lines show it. (#121)
+- **The link reports the waits it chooses.** Whenever the link holds back its next
+  burst on purpose, it says how long and why: letting the called station speak first,
+  waiting for an answer or for a ConnectAck, giving the peer its turn, waiting for
+  digipeaters to repeat a ConnectAck, a retry's back-off and retry slots, or a due
+  burst put off by a busy channel (once for each stretch of busy channel, and not while
+  that busy channel may still be the peer's burst the link waits for). The radio log
+  and `sim-pair` print a `wait` line for each, and `RadioEngine::reports` gets a
+  `Report::Wait`. Left out: the turnaround before an answer, the short random wait
+  before a burst on a quiet channel, and the last Disc of a session that a busy
+  channel ended, held back until the channel is clear. Not a host line:
+  host-protocol clients see no change. Not in the C API's reports; its log callback
+  gets the lines. `Link::take_waits` and `Station::take_waits` hand them out. (#125)
 
 ### Changed
+- `Receiver::push` and `Station::rx_audio` return `Vec<RxEvent>`, a burst or a
+  miss each, instead of `Vec<RxBurst>`. `RxEvent::burst` and `RxEvent::into_burst`
+  give the bursts alone. `Report` has a new variant, `Miss`. (#121)
+- `Report` has a new variant, `Wait`. (#125)
 - `vardefm_audio::list_devices` returns `DeviceInfo` (name and id) instead of plain
   names.
 - `EngineConfig`, `RadioConfig`, `SimPairConfig` and the C `VfmConfig` have a new
@@ -42,8 +77,29 @@ On-air compatible with 0.3.0 to 0.3.3: only retry timing changed.
   exactly with an SDR and a carrier null. The old level advice left wide (3 kHz)
   stations about 20 % low. The RADIO.md setup steps no longer suggest adjusting
   `--tx-gain` while sending `tone`, which had no effect. (#98)
+- **Bursts are decoded one OFDM symbol sooner.** The receiver waited for one symbol
+  more audio than it used, 24 ms in narrow mode and 12 ms in wide, before decoding a
+  burst. The turnaround counts from decoding, so replies now start that much sooner
+  after the other station's burst. The burst format is unchanged, and older versions
+  work at the other end. (#117)
 
 ### Fixed
+- **No more "audio input/output error: A buffer underrun or overrun occurred."** On
+  Linux, a sound card opened directly (e.g. `plughw:CARD=...`) got 5 ms periods with
+  only two in the ring buffer, so any small scheduling delay dropped audio, even on a
+  silent channel: with an IC-9700's USB codec, 45 input and about 1000 output errors a
+  minute. The sound card now runs with 20 ms periods (or the nearest the device allows),
+  and no errors were seen in the same test. Received audio reaches the modem up to
+  about 20 ms later. PTT release is now timed from when the last sample has played, not
+  from when it was handed to the sound card, using the output delay the audio system
+  reports. So `--txtail` no longer loses time to the sound card's buffer, or to a sound
+  server such as PipeWire, which adds 10-50 ms. `modem`, `monitor` and `tone` print
+  the sound card period at startup.
+- **`vardefm sim`, `sweep` and `sim-pair` refuse a `--ppm`, `--cnr` or `--keyup` that
+  is not finite or is out of range**, instead of panicking, running out of memory or
+  giving NaN or empty output. `sim` and `sweep` now also refuse a `--keyup` that is not
+  shorter than `--txdelay`, as `sim-pair` did, and `SimPair::start` refuses the same
+  for library callers. (#126)
 - **DISCONNECT waits for earlier data correctly after the data port reconnects or
   fails.** Before DISCONNECT is passed on, the server checks that all data the host
   sent first has arrived. After the host reconnected the data port, the old
@@ -70,6 +126,11 @@ On-air compatible with 0.3.0 to 0.3.3: only retry timing changed.
   0 and below 24 kHz, and a `--seconds` shorter than one sample or longer than 600.
   Before, such values sent silence, NaN samples or an aliased tone, or keyed the
   radio with no audio. Long tones also no longer pick up phase noise. (#101)
+- **A burst that starts right after another is received.** The receiver placed the end
+  of each burst about one OFDM symbol too late (24 ms in narrow mode) and only searched
+  for the next burst from there, so it missed a burst that started within that time.
+  The end it reports (`RxBurst::end_sample`, the time `vardefm` prints for a burst) is
+  now where the burst ends. (#112)
 
 ## [0.3.3] - 2026-12-06
 

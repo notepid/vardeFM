@@ -34,7 +34,7 @@ fn retries_are_spaced_as_the_protocol_document_says() {
             if hops > 0 {
                 return vec![0.0];
             }
-            let role = if called { CALLED_RETRY_SLOTS } else { 0.0 };
+            let role = if called { CALLED_RETRY_SLOTS as f64 } else { 0.0 };
             let range = if retry < 2 { 1 } else { RETRY_SLOTS[(retry - 2).min(RETRY_SLOTS.len() - 1)] };
             (0..range).map(|k| (role + k as f64) * slot).collect()
         };

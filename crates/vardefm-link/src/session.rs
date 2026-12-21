@@ -2,7 +2,7 @@
 //! from it.
 
 use super::wire::calls_payload;
-use super::{Session, TxInfo, OFFSET_MOD, SEGMENT_HEADER};
+use super::{Session, TxInfo, MAX_DISC_TRIES, OFFSET_MOD, SEGMENT_HEADER};
 use vardefm_modem::{Burst, Header, Kind, Modem, FLAG_POLL};
 
 impl Session {
@@ -10,6 +10,23 @@ impl Session {
     /// again on the called side).
     pub(crate) fn keepalive_due(&self, now: f64, keepalive: f64) -> bool {
         now - self.last_heard > keepalive * if self.route.caller { 1.0 } else { 1.5 }
+    }
+
+    /// True if the host's DISCONNECT has had its grace time and everything sent is
+    /// acknowledged: the Disc may go.
+    pub(crate) fn ready_to_close(&self, now: f64, grace_s: f64) -> bool {
+        self.closing.is_some_and(|t| now >= t + grace_s) && self.tx_buf.is_empty()
+    }
+
+    /// True if, with nothing else going on, we would start a burst now: data, a
+    /// keepalive or the Disc.
+    pub(crate) fn would_start(&self, now: f64, keepalive: f64, grace_s: f64) -> bool {
+        self.has_data() || self.keepalive_due(now, keepalive) || self.ready_to_close(now, grace_s)
+    }
+
+    /// True if the retry now due is one too many: the link gives up instead of sending it.
+    pub(crate) fn out_of_retries(&self, max_retries: u32) -> bool {
+        self.retries >= max_retries || (self.closing.is_some() && self.disc_tries >= MAX_DISC_TRIES)
     }
 
     /// True if there are bytes the peer has not received.

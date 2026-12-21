@@ -34,7 +34,7 @@ VfmCallbacks cbs = {
     .ptt = on_ptt,             /* may block */
     .host_line = on_host_line, /* host protocol lines (docs/PROTOCOL.md) */
     .host_data = on_host_data,
-    .log = on_log,             /* optional: bursts, failures, level warnings */
+    .log = on_log,             /* optional: bursts, missed detections, failures, level warnings */
     .tx_report = on_tx_report, /* optional structured TX stats */
     .rx_report = on_rx_report, /* optional structured RX stats */
 };

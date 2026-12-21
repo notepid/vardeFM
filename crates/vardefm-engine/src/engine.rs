@@ -2,7 +2,7 @@
 //!
 //! Time is the caller's sample clock. While transmitting, received audio is
 //! ignored (half duplex). PTT is keyed before a burst's audio is queued, and
-//! released only after the sink has taken the last sample plus `txtail_s`. A
+//! released only after the sink has played the last sample plus `txtail_s`. A
 //! watchdog unkeys the radio if a transmission runs far longer than expected.
 //!
 //! [`RadioEngine`] holds that logic with the sound card output and PTT behind
@@ -13,8 +13,8 @@ use crate::level::{meter_line, LevelMeter, Verdict};
 use crate::station::{HostOut, Station};
 use std::io;
 use std::sync::Arc;
-use vardefm_link::{valid_hop_margin, LinkConfig, TxInfo, MAX_HOP_MARGIN_S};
-use vardefm_modem::{AudioLevel, Detector, Header, Modem, OfdmParams, LEVELS};
+use vardefm_link::{valid_hop_margin, LinkConfig, TxInfo, Wait, MAX_HOP_MARGIN_S};
+use vardefm_modem::{AudioLevel, Detector, Header, Modem, OfdmParams, RxEvent, RxMiss, LEVELS};
 
 /// Sample rate the engine expects for received and transmitted audio (Hz).
 pub const RATE: u32 = 48_000;
@@ -39,10 +39,15 @@ pub trait Ptt: Send {
 }
 
 /// Structured per-burst statistics. Also rendered as lines in [`RadioEngine::log`].
+/// `Miss` is a detection the receiver gave up; noise can cause one too. Its `start_s`
+/// is where preamble A started on the engine clock, unlike `miss.start_sample`, which
+/// stops while we transmit. `Wait` is a wait the link chose before a burst of its own.
 #[derive(Clone, Debug)]
 pub enum Report {
     Tx { time_s: f64, repeat: bool, header: Header, info: TxInfo, air_s: f32 },
     Rx { time_s: f64, header: Header, codewords_ok: usize, snr_db: f32, level: AudioLevel },
+    Miss { time_s: f64, start_s: f64, miss: RxMiss },
+    Wait { time_s: f64, wait: Wait },
 }
 
 impl Report {
@@ -65,6 +70,8 @@ impl Report {
                 h.ncw,
                 level.peak_dbfs
             ),
+            Self::Miss { time_s, start_s, miss } => format!("{time_s:8.2}s miss {miss}  at {start_s:.3} s"),
+            Self::Wait { time_s, wait } => format!("{time_s:8.2}s {wait}"),
         }
     }
 }
@@ -137,9 +144,11 @@ impl Default for EngineConfig {
 
 /// Where transmit audio goes.
 pub trait AudioSink {
-    /// Queue samples; returns the `consumed()` value at which they have all been taken.
+    /// Queue samples; returns the `consumed()` value at which they have all been played.
     fn play(&mut self, samples: &[f32]) -> u64;
-    /// Samples taken by the sink so far.
+    /// Samples played so far, plus any dropped by `flush`. PTT is released `txtail_s`
+    /// after this reaches the end of a burst, so a sink with buffering of its own must
+    /// count a sample only once it has played, not when it is handed on.
     fn consumed(&self) -> u64;
     /// Drop queued samples.
     fn flush(&mut self);
@@ -147,7 +156,7 @@ pub trait AudioSink {
 
 /// A transmission in progress.
 struct Tx {
-    /// `consumed()` value at which the burst has left the queue.
+    /// `consumed()` value at which the burst has played.
     end: u64,
     /// When that happened (input clock), once it has.
     drained_at: Option<f64>,
@@ -334,17 +343,25 @@ impl<S: AudioSink> RadioEngine<S> {
             }
         } else {
             if let Some(c) = chunk {
-                for b in self.station.rx_audio(now, c) {
-                    let ok = b.payload.iter().filter(|p| p.is_some()).count();
-                    let report = Report::Rx {
-                        time_s: now,
-                        header: b.header,
-                        codewords_ok: ok,
-                        snr_db: b.snr_db,
-                        level: b.level,
-                    };
-                    self.level_warning(now, "received burst", b.level);
-                    self.push_report(report);
+                for e in self.station.rx_audio(now, c) {
+                    match e {
+                        RxEvent::Miss(miss) => {
+                            let start_s = self.station.rx_time(miss.start_sample, now);
+                            self.push_report(Report::Miss { time_s: now, start_s, miss });
+                        }
+                        RxEvent::Burst(b) => {
+                            let ok = b.payload.iter().filter(|p| p.is_some()).count();
+                            let report = Report::Rx {
+                                time_s: now,
+                                header: b.header,
+                                codewords_ok: ok,
+                                snr_db: b.snr_db,
+                                level: b.level,
+                            };
+                            self.level_warning(now, "received burst", b.level);
+                            self.push_report(report);
+                        }
+                    }
                 }
                 if let Some(level) = self.meter.push(c) {
                     if self.show_levels {
@@ -373,6 +390,9 @@ impl<S: AudioSink> RadioEngine<S> {
                 let end = self.out.play(&audio);
                 self.tx = Some(Tx { end, drained_at: None, deadline: now + t.seconds as f64 + 3.0 });
             }
+        }
+        for wait in self.station.take_waits() {
+            self.push_report(Report::Wait { time_s: wait.at_s, wait });
         }
         self.station.take_output()
     }

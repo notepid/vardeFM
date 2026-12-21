@@ -12,7 +12,7 @@ mod receiver;
 
 use header::Unpacked;
 pub use header::{Header, Kind, FLAG_POLL, FLAG_ROUTED, FLAG_UP, MAX_DIGIS};
-pub use receiver::{AudioLevel, Receiver, RxBurst};
+pub use receiver::{AudioLevel, MissStage, Receiver, RxBurst, RxEvent, RxMiss};
 pub use vardefm_dsp::{Detector, OfdmParams};
 
 use vardefm_dsp::{Complex32, Frame, Modulation, Ofdm};
@@ -251,6 +251,15 @@ impl Modem {
             *sym = bits.iter().map(|&b| bpsk.map(&[b])).collect();
         }
         self.ofdm.modulate_with_leader_rms(&symbols, self.txdelay, self.tx_rms(burst.header.level))
+    }
+
+    /// Preambles A and B of `burst` alone, without leader: a burst cut off before its
+    /// header. Every detector finds a frame there, and its header fails.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn modulate_preambles(&self, burst: &Burst) -> Vec<f32> {
+        let sym = self.ofdm.p.symbol_len();
+        let lead = self.leader_symbols() * sym;
+        self.modulate(burst)[lead..lead + 2 * sym].to_vec()
     }
 
     /// The data-carrier values of a burst's header and payload symbols, as

@@ -2,7 +2,8 @@
 //!
 //! A pure state machine: the caller passes in the current time, received bursts,
 //! host commands and whether the channel is busy. It asks [`Node::poll`] what to
-//! transmit, and reads host notifications from [`Link::take_events`]. A [`Node`] is a
+//! transmit, and reads host notifications from [`Link::take_events`] and the waits it
+//! chose, for the log, from [`Link::take_waits`]. A [`Node`] is a
 //! [`Link`] with the radio's side of it: bursts in, bursts out.
 //!
 //! # Protocol summary
@@ -39,9 +40,12 @@ mod rx;
 mod session;
 mod timing;
 mod tx;
+mod wait;
 mod wire;
 pub use digi::Digipeater;
 pub use node::Node;
+use wait::Waits;
+pub use wait::{Wait, WaitReason};
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
@@ -59,6 +63,11 @@ use vardefm_modem::{Burst, Header, Kind, Modem, FLAG_ROUTED, FLAG_UP, LEVELS};
 /// requested at least 1 dB above every failure seen. Below about 10 dB the SNR
 /// estimate falls fast with CNR (FM threshold), so the low levels' values are small
 /// or negative; level 0's is never used.
+///
+/// Checked against Rayleigh fading at 5, 20 and 80 Hz Doppler (the `fading_table`
+/// benchmark, 8 bursts per point): a fade lowers the reported SNR of the burst it hits,
+/// so every burst with a failed codeword reported less than its level's threshold.
+/// This does not show that the next burst's level is right under slow fading.
 pub const SNR_THRESHOLDS_DB: [f32; 7] = [-2.0, 1.5, 4.5, 7.0, 11.0, 15.0, 18.0];
 const SNR_MARGIN_DB: f32 = 1.0;
 
@@ -82,7 +91,7 @@ const RETRY_BACKOFF_S: f64 = 0.4;
 /// caller's burst was the longer one. The called station's wait for an answer then runs
 /// out under that burst and restarts only `BUSY_RECHECK_S` after the channel clears,
 /// while the caller waits its whole `response_timeout_s`.
-const CALLED_RETRY_SLOTS: f64 = 3.0;
+const CALLED_RETRY_SLOTS: u32 = 3;
 /// Shortest retry slot. A slot is longer than the time from one station's decision to
 /// send until the other hears the channel busy. It does not cover the random back-off
 /// that each retry also has: see [`Link::retry_slot_s`].
@@ -154,6 +163,14 @@ pub struct LinkConfig {
     pub busy_timeout_s: f64,
 }
 
+impl LinkConfig {
+    /// True if a caller that has sent `attempts` connect requests gives up instead of
+    /// sending another.
+    pub(crate) fn out_of_attempts(&self, attempts: u32) -> bool {
+        attempts >= self.connect_attempts
+    }
+}
+
 impl Default for LinkConfig {
     fn default() -> Self {
         Self {
@@ -211,6 +228,36 @@ pub struct LinkStats {
     pub codewords_failed: u64,
 }
 
+/// Where the link stands, for monitoring.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LinkState {
+    /// Not listening and not connected.
+    #[default]
+    Idle,
+    /// Not connected, but answers connect requests.
+    Listening,
+    /// Calling a peer.
+    Connecting,
+    /// Connected to a peer.
+    Connected,
+    /// Connected, but closing: sending what is queued, then the disconnect. After an
+    /// abort, the host has been told the link is down while the disconnect still goes out.
+    Disconnecting,
+}
+
+/// A snapshot of the link for monitoring (see [`Link::view`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LinkView {
+    pub state: LinkState,
+    /// The peer's call sign: the station called while connecting, then the remote end.
+    pub peer: Option<String>,
+    /// Level of our transmissions (the one the peer asked for), while a session exists.
+    pub level: Option<u8>,
+    /// Bytes from the host the peer's cumulative ack has not yet covered, as in BUFFER:
+    /// bytes acked out of order still count.
+    pub tx_queued: u64,
+}
+
 /// The digipeaters of a session, in order from the calling station.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct Route {
@@ -258,8 +305,9 @@ enum Phase {
     Respond { at: f64, kind: Kind, initiated: bool },
     /// Our burst is on the air. `initiated` as for `Respond`.
     Sending { kind: Kind, retry: bool, initiated: bool },
-    /// Waiting for the peer. `retry`: resend if it does not answer.
-    Wait { deadline: f64, retry: bool },
+    /// Waiting for the peer until `deadline`. `retry`: resend if it does not answer. A
+    /// busy channel puts the end off to `recheck`, the latest of the two.
+    Wait { deadline: f64, retry: bool, recheck: f64 },
 }
 
 struct Session {
@@ -356,6 +404,8 @@ enum State {
         digis: Vec<String>,
         attempts: u32,
         next_tx: f64,
+        /// A busy channel puts the next attempt off to `recheck`, if later than `next_tx`.
+        recheck: f64,
         sending: bool,
     },
     Connected(Box<Session>),
@@ -383,6 +433,12 @@ pub struct Link {
     listen: bool,
     state: State,
     events: Vec<LinkEvent>,
+    waits: Waits,
+    /// A due burst has been put off in this stretch of busy channel, and reported.
+    put_off: bool,
+    /// When `poll` first found the channel busy in this stretch. A stretch ends when
+    /// `poll` finds the channel clear, at our own burst, and when `poll` is skipped.
+    busy_since: Option<f64>,
     last_buffer: usize,
     /// Report BUFFER at the next `take_events` even if unchanged (after host data).
     force_buffer: bool,
@@ -449,6 +505,9 @@ impl Link {
             listen: false,
             state: State::Idle,
             events: Vec::new(),
+            waits: Waits::default(),
+            put_off: false,
+            busy_since: None,
             last_buffer: 0,
             force_buffer: false,
             rng: Prng::new(seed),
@@ -490,15 +549,41 @@ impl Link {
         matches!(self.state, State::Idle)
     }
 
+    /// Where the link stands, its peer, level and queue. A CONNECT waiting for an
+    /// aborted session's Disc exchange to end does not show: the view is that of the
+    /// aborted session until then.
+    pub fn view(&self) -> LinkView {
+        match &self.state {
+            State::Idle => LinkView {
+                state: if self.listen { LinkState::Listening } else { LinkState::Idle },
+                ..LinkView::default()
+            },
+            State::Connecting { target, .. } => {
+                LinkView { state: LinkState::Connecting, peer: Some(target.clone()), ..LinkView::default() }
+            }
+            State::Connected(s) if s.closing.is_none() => self.session_view(LinkState::Connected, s),
+            State::Connected(s) | State::Aborting(s) => self.session_view(LinkState::Disconnecting, s),
+        }
+    }
+
+    fn session_view(&self, state: LinkState, s: &Session) -> LinkView {
+        LinkView { state, peer: Some(s.remote.clone()), level: Some(s.peer_level), tx_queued: self.tx_queued() as u64 }
+    }
+
+    /// What BUFFER reports: host bytes the peer's cumulative ack has not covered.
+    fn tx_queued(&self) -> usize {
+        match &self.state {
+            State::Connected(s) => s.tx_buf.len(),
+            _ => 0,
+        }
+    }
+
     pub fn last_tx(&self) -> &TxInfo {
         &self.last_tx
     }
 
     pub fn take_events(&mut self) -> Vec<LinkEvent> {
-        let buf = match &self.state {
-            State::Connected(s) => s.tx_buf.len(),
-            _ => 0,
-        };
+        let buf = self.tx_queued();
         // Take the flag first: behind `||` it would stay set when the length changed,
         // and the next call would send a second report with nothing new.
         let forced = std::mem::take(&mut self.force_buffer);

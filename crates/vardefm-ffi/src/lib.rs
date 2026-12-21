@@ -318,8 +318,8 @@ impl VfmModem {
         let net_bps = |h: &Header| if h.ncw > 0 { engine.station.modem().net_rate(h.level) } else { 0.0 };
         let reports = reports
             .into_iter()
-            .map(|r| match r {
-                Report::Tx { time_s, repeat, header, info, air_s } => BurstReport::Tx(VfmTxReport {
+            .filter_map(|r| match r {
+                Report::Tx { time_s, repeat, header, info, air_s } => Some(BurstReport::Tx(VfmTxReport {
                     time_s,
                     repeat,
                     kind: kind_u8(header.kind),
@@ -330,8 +330,8 @@ impl VfmModem {
                     retry: info.retry,
                     air_s,
                     net_bps: net_bps(&header),
-                }),
-                Report::Rx { time_s, header, codewords_ok, snr_db, level } => BurstReport::Rx(VfmRxReport {
+                })),
+                Report::Rx { time_s, header, codewords_ok, snr_db, level } => Some(BurstReport::Rx(VfmRxReport {
                     time_s,
                     kind: kind_u8(header.kind),
                     level: header.level,
@@ -341,7 +341,9 @@ impl VfmModem {
                     peak_dbfs: level.peak_dbfs,
                     rms_dbfs: level.rms_dbfs,
                     net_bps: net_bps(&header),
-                }),
+                })),
+                // Not in the C interface yet; its log line still reaches the host.
+                Report::Miss { .. } | Report::Wait { .. } => None,
             })
             .collect();
         StepOutput { host, reports, log }
