@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use vardefm_audio::{open_input, open_output, period_note, Channel, RATE};
-use vardefm_modem::{Detector, Modem, OfdmParams, Receiver, RxBurst, LEVELS};
+use vardefm_modem::{Detector, Modem, OfdmParams, Receiver, RxBurst, RxEvent, RxMiss, LEVELS};
 use vardefm_ptt::PttSpec;
 use vardefm_tnc::level::{meter_line, LevelMeter, Verdict};
 
@@ -201,6 +201,10 @@ fn print_burst(t: f64, b: &RxBurst) {
     );
 }
 
+fn print_miss(m: &RxMiss) {
+    println!("{:8.2}s miss  {m}", m.start_sample as f64 / RATE as f64);
+}
+
 /// A receiver for `mode` that finds bursts with `detector`.
 fn receiver(mode: &str, detector: Detector) -> Result<Receiver, String> {
     let params = OfdmParams::by_name(mode).ok_or("mode must be narrow or wide")?;
@@ -223,8 +227,11 @@ pub fn monitor(audio_in: Option<&str>, channel: Channel, mode: &str, detector: D
     while !stop.load(Ordering::Relaxed) {
         let Ok(chunk) = input.rx.recv_timeout(Duration::from_millis(200)) else { continue };
         pos += chunk.len() as u64;
-        for b in rx.push(&chunk) {
-            print_burst(pos as f64 / RATE as f64, &b);
+        for ev in rx.push(&chunk) {
+            match ev {
+                RxEvent::Burst(b) => print_burst(pos as f64 / RATE as f64, &b),
+                RxEvent::Miss(m) => print_miss(&m),
+            }
         }
         if let Some(level) = meter.push(&chunk) {
             println!("{:8.2}s {}", pos as f64 / RATE as f64, meter_line(level));
@@ -239,14 +246,22 @@ pub fn decode(path: &str, mode: &str, detector: Detector) -> Res {
     if fs != RATE {
         return Err(format!("{path} is {fs} Hz; it must be 48000 Hz"));
     }
-    let mut count = 0;
+    let (mut count, mut misses) = (0, 0);
     for chunk in samples.chunks(480).chain(std::iter::once(&vec![0.0; RATE as usize][..])) {
-        for b in rx.push(chunk) {
-            print_burst(b.end_sample as f64 / RATE as f64, &b);
-            count += 1;
+        for ev in rx.push(chunk) {
+            match ev {
+                RxEvent::Burst(b) => {
+                    print_burst(b.end_sample as f64 / RATE as f64, &b);
+                    count += 1;
+                }
+                RxEvent::Miss(m) => {
+                    print_miss(&m);
+                    misses += 1;
+                }
+            }
         }
     }
-    println!("{count} bursts decoded");
+    println!("{count} bursts decoded, {misses} detections given up");
     Ok(())
 }
 

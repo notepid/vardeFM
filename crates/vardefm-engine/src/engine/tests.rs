@@ -605,3 +605,43 @@ fn an_unknown_burst_holds_back_a_connect() {
     let (on, off, ptt) = (pos("BUSY ON"), pos("BUSY OFF"), pos("PTT ON"));
     assert!(on.is_some() && on < off && off < ptt, "host lines: {:?}", host.lines);
 }
+
+/// A burst cut off after its preambles is found but its header fails: it reaches
+/// `reports` as a `Miss` where it starts, with its log line, and as nothing else.
+#[test]
+fn a_cut_off_burst_is_reported_as_a_miss() {
+    use vardefm_modem::{Burst, MissStage};
+    let card: Shared = Arc::default();
+    let mut a = engine(&card, 8);
+    let c = Modem::new(OfdmParams::narrow(), 0.0);
+    let p = &c.ofdm.p;
+    let start = 20 * CHUNK;
+    let mut air = vec![0.0f32; start];
+    let burst = Burst { header: Header::default(), payload: Vec::new() };
+    air.extend(c.modulate_preambles(&burst).iter().map(|x| x * 0.5));
+    air.resize(air.len() + 100 * CHUNK, 0.0);
+    // The engine clock runs on without the receiver, as while transmitting.
+    let gap = 30 * CHUNK;
+    a.advance(gap as u64, Vec::new());
+    for chunk in air.chunks(CHUNK) {
+        a.step(Some(chunk), Vec::new());
+        card.lock().unwrap().tick();
+    }
+    let misses: Vec<(f64, &RxMiss)> = a
+        .reports
+        .iter()
+        .filter_map(|r| match r {
+            Report::Miss { start_s, miss, .. } => Some((*start_s, miss)),
+            _ => None,
+        })
+        .collect();
+    assert!(!misses.is_empty(), "no miss; reports: {:?}", a.reports);
+    assert_eq!(misses.len(), a.reports.len(), "reports: {:?}", a.reports);
+    let (start_s, first) = misses[0];
+    assert_eq!(first.stage, MissStage::Header);
+    assert!(first.start_sample.abs_diff(start as u64) <= p.ncp as u64, "{first:?} vs {start}");
+    let want = (gap + start) as f64 / RATE as f64;
+    assert!((start_s - want).abs() <= p.ncp as f64 / RATE as f64, "{start_s} vs {want}");
+    let lines = a.log.iter().filter(|l| l.contains(" miss header ")).count();
+    assert_eq!(lines, misses.len(), "log: {:?}", a.log);
+}

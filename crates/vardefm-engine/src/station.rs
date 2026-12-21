@@ -7,7 +7,7 @@ use crate::host::{parse, Command};
 use crate::VERSION;
 use std::sync::Arc;
 use vardefm_link::{Link, LinkConfig, LinkEvent, LinkView, Node, TxInfo};
-use vardefm_modem::{Header, Modem, Receiver, RxBurst};
+use vardefm_modem::{Header, Modem, Receiver, RxEvent};
 
 /// Output for the host application.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -180,18 +180,30 @@ impl Station {
         self.rx.position()
     }
 
+    /// Time of receiver sample `sample` (as in [`RxMiss::start_sample`]) on the caller's
+    /// clock, which reads `end_s` at `rx_position()`. The receiver's clock stops while we
+    /// transmit, so a sample's time cannot be read off its index alone.
+    ///
+    /// [`RxMiss::start_sample`]: vardefm_modem::RxMiss::start_sample
+    pub fn rx_time(&self, sample: u64, end_s: f64) -> f64 {
+        let end = self.rx_position();
+        debug_assert!(sample <= end, "sample {sample} is past the receiver's position {end}");
+        end_s - end.saturating_sub(sample) as f64 / self.modem.fs() as f64
+    }
+
     /// Where the link stands, for monitoring.
     pub fn link_view(&self) -> LinkView {
         self.node.link.view()
     }
 
-    /// Received audio. Returns any bursts decoded (for logging).
-    pub fn rx_audio(&mut self, now: f64, samples: &[f32]) -> Vec<RxBurst> {
+    /// Received audio. Returns the bursts decoded and the detections given up (for
+    /// logging).
+    pub fn rx_audio(&mut self, now: f64, samples: &[f32]) -> Vec<RxEvent> {
         if self.transmitting {
             return Vec::new();
         }
-        let bursts = self.rx.push(samples);
-        for b in &bursts {
+        let events = self.rx.push(samples);
+        for b in events.iter().filter_map(RxEvent::burst) {
             self.node.on_burst(now, b);
         }
         let busy = self.rx.busy();
@@ -199,7 +211,7 @@ impl Station {
             self.busy_reported = busy;
             self.line(if busy { "BUSY ON" } else { "BUSY OFF" });
         }
-        bursts
+        events
     }
 
     /// Everything for the host since the last call, in order.
@@ -271,7 +283,7 @@ mod tests {
         let air = air();
         let (mut on, mut off, mut decoded) = (false, false, 0);
         for (step, chunk) in air.chunks(CHUNK).enumerate() {
-            for b in st.rx_audio(step as f64 * 0.01, chunk) {
+            for b in st.rx_audio(step as f64 * 0.01, chunk).iter().filter_map(RxEvent::burst) {
                 decoded += 1;
                 assert!(
                     b.end_sample <= st.rx_position() + (params().ncp / 2) as u64,

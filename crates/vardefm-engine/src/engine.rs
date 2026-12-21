@@ -14,7 +14,7 @@ use crate::station::{HostOut, Station};
 use std::io;
 use std::sync::Arc;
 use vardefm_link::{valid_hop_margin, LinkConfig, TxInfo, MAX_HOP_MARGIN_S};
-use vardefm_modem::{AudioLevel, Detector, Header, Modem, OfdmParams, LEVELS};
+use vardefm_modem::{AudioLevel, Detector, Header, Modem, OfdmParams, RxEvent, RxMiss, LEVELS};
 
 /// Sample rate the engine expects for received and transmitted audio (Hz).
 pub const RATE: u32 = 48_000;
@@ -39,10 +39,14 @@ pub trait Ptt: Send {
 }
 
 /// Structured per-burst statistics. Also rendered as lines in [`RadioEngine::log`].
+/// `Miss` is a detection the receiver gave up; noise can cause one too. Its `start_s`
+/// is where preamble A started on the engine clock, unlike `miss.start_sample`, which
+/// stops while we transmit.
 #[derive(Clone, Debug)]
 pub enum Report {
     Tx { time_s: f64, repeat: bool, header: Header, info: TxInfo, air_s: f32 },
     Rx { time_s: f64, header: Header, codewords_ok: usize, snr_db: f32, level: AudioLevel },
+    Miss { time_s: f64, start_s: f64, miss: RxMiss },
 }
 
 impl Report {
@@ -65,6 +69,7 @@ impl Report {
                 h.ncw,
                 level.peak_dbfs
             ),
+            Self::Miss { time_s, start_s, miss } => format!("{time_s:8.2}s miss {miss}  at {start_s:.3} s"),
         }
     }
 }
@@ -336,17 +341,25 @@ impl<S: AudioSink> RadioEngine<S> {
             }
         } else {
             if let Some(c) = chunk {
-                for b in self.station.rx_audio(now, c) {
-                    let ok = b.payload.iter().filter(|p| p.is_some()).count();
-                    let report = Report::Rx {
-                        time_s: now,
-                        header: b.header,
-                        codewords_ok: ok,
-                        snr_db: b.snr_db,
-                        level: b.level,
-                    };
-                    self.level_warning(now, "received burst", b.level);
-                    self.push_report(report);
+                for e in self.station.rx_audio(now, c) {
+                    match e {
+                        RxEvent::Miss(miss) => {
+                            let start_s = self.station.rx_time(miss.start_sample, now);
+                            self.push_report(Report::Miss { time_s: now, start_s, miss });
+                        }
+                        RxEvent::Burst(b) => {
+                            let ok = b.payload.iter().filter(|p| p.is_some()).count();
+                            let report = Report::Rx {
+                                time_s: now,
+                                header: b.header,
+                                codewords_ok: ok,
+                                snr_db: b.snr_db,
+                                level: b.level,
+                            };
+                            self.level_warning(now, "received burst", b.level);
+                            self.push_report(report);
+                        }
+                    }
                 }
                 if let Some(level) = self.meter.push(c) {
                     if self.show_levels {

@@ -31,6 +31,16 @@ fn burst(level: u8, ncw: usize, seed: u32) -> Burst {
 /// Push audio in 10 ms chunks, like a sound card would deliver it, then a second of
 /// silence so that a burst at the very end completes.
 pub(crate) fn receive(rx: &mut Receiver, audio: &[f32]) -> Vec<RxBurst> {
+    receive_events(rx, audio).into_iter().filter_map(RxEvent::into_burst).collect()
+}
+
+/// The bursts [`Receiver::push`] returns for `chunk`, without the misses.
+fn push_bursts(rx: &mut Receiver, chunk: &[f32]) -> Vec<RxBurst> {
+    rx.push(chunk).into_iter().filter_map(RxEvent::into_burst).collect()
+}
+
+/// As [`receive`], but with the misses.
+pub(crate) fn receive_events(rx: &mut Receiver, audio: &[f32]) -> Vec<RxEvent> {
     let fs = rx.fs();
     let mut out = Vec::new();
     for chunk in audio.chunks((fs / 100.0) as usize) {
@@ -415,10 +425,10 @@ fn a_burst_is_received_as_soon_as_its_audio_is_in() {
             // misses the end of the audio, one that demodulates too soon drops the burst.
             let tail = audio.len() - m.ofdm.p.symbol_len();
             let mut rx = Receiver::new(m.clone());
-            let mut got: Vec<RxBurst> = audio[..tail].chunks(480).flat_map(|c| rx.push(c)).collect();
+            let mut got: Vec<RxBurst> = audio[..tail].chunks(480).flat_map(|c| push_bursts(&mut rx, c)).collect();
             let (mut heard, mut clear) = (None, Vec::new());
             for c in audio[tail..].chunks(1) {
-                let new = rx.push(c);
+                let new = push_bursts(&mut rx, c);
                 if !new.is_empty() && heard.is_none() {
                     heard = Some(rx.position());
                 }
@@ -824,15 +834,50 @@ fn lone_preamble(m: &Modem, b: &Burst, gap: usize) -> Vec<f32> {
     out
 }
 
-/// Preambles A and B of `b` on their own, as a burst cut off before its header would
-/// leave them, then `gap` samples of silence. Every detector finds a burst there, and
-/// its header fails. (Preamble A alone is not enough for every detector: Schmidl-Cox
-/// confirms on preamble B, and finds nothing there in narrow mode.)
+/// [`Modem::modulate_preambles`] of `b`, then `gap` samples of silence. (Preamble A
+/// alone is not enough for every detector: Schmidl-Cox confirms on preamble B, and finds
+/// nothing there in narrow mode.)
 fn cut_off_burst(m: &Modem, b: &Burst, gap: usize) -> Vec<f32> {
-    assert_eq!(m.leader_symbols(), 0, "the burst must start with preamble A");
-    let mut out = m.modulate(b)[..2 * m.ofdm.p.symbol_len()].to_vec();
+    let mut out = m.modulate_preambles(b);
     out.extend(vec![0.0; gap]);
     out
+}
+
+/// A detection whose header fails comes out as a `Header` miss where the cut-off burst
+/// starts, between the bursts around it; the clean bursts give none.
+#[test]
+fn a_failed_header_is_reported_as_a_miss() {
+    for mode in ["narrow", "wide"] {
+        for detector in Detector::ALL {
+            let m = modem_without_leader(mode, detector);
+            let ncp = m.ofdm.p.ncp;
+            let (b1, b2) = (burst(2, 1, 11), burst(1, 1, 12));
+            let mut audio = vec![0.0; 10_000];
+            audio.extend(m.modulate(&b1));
+            audio.extend(vec![0.0; 3 * ncp]);
+            let cut_at = audio.len() as u64;
+            audio.extend(cut_off_burst(&m, &b2, ncp / 2));
+            let b2_at = audio.len() as u64;
+            audio.extend(m.modulate(&b2));
+            let at = format!("{mode} {detector}");
+
+            let events = receive_events(&mut Receiver::new(m.clone()), &audio);
+            // A burst, one or more misses, a burst.
+            let kinds: String = events.iter().map(|e| if e.burst().is_some() { 'B' } else { 'M' }).collect();
+            let inner = kinds.strip_prefix('B').and_then(|k| k.strip_suffix('B'));
+            assert!(inner.is_some_and(|k| !k.is_empty() && !k.contains('B')), "{at}: {events:?}");
+            let misses: Vec<&RxMiss> = events.iter().filter_map(RxEvent::miss).collect();
+            for miss in &misses {
+                assert_eq!(miss.stage, MissStage::Header, "{at}");
+                assert!(miss.snr_db.is_some_and(f32::is_finite), "{at}: {miss:?}");
+                assert!(
+                    miss.start_sample + ncp as u64 >= cut_at && miss.start_sample < b2_at,
+                    "{at}: {miss:?}, cut-off burst at {cut_at}, next at {b2_at}"
+                );
+            }
+            assert!(misses[0].start_sample.abs_diff(cut_at) <= ncp as u64, "{at}: {:?} vs {cut_at}", misses[0]);
+        }
+    }
 }
 
 /// A burst whose template starts within a cyclic prefix after the end of the search
@@ -899,7 +944,7 @@ fn chunking_does_not_change_what_is_received() {
                 assert!(hdr.and_then(|f| m.decode_header(&f)).is_none(), "{at}: the cut-off burst's header decoded");
                 let run = |chunk: usize| {
                     let mut rx = Receiver::new(m.clone());
-                    let got: Vec<RxBurst> = audio.chunks(chunk).flat_map(|c| rx.push(c)).collect();
+                    let got: Vec<RxBurst> = audio.chunks(chunk).flat_map(|c| push_bursts(&mut rx, c)).collect();
                     got.iter().map(|g| (g.header, g.payload.clone(), g.end_sample)).collect::<Vec<_>>()
                 };
                 let whole = run(audio.len());
@@ -929,7 +974,7 @@ fn busy_trace(rx: &mut Receiver, audio: &[f32]) -> (Vec<(usize, bool)>, Vec<RxBu
 fn busy_trace_in(rx: &mut Receiver, audio: &[f32], chunk: usize) -> (Vec<(usize, bool)>, Vec<RxBurst>) {
     let (mut trace, mut got) = (Vec::new(), Vec::new());
     for (i, c) in audio.chunks(chunk).enumerate() {
-        got.extend(rx.push(c));
+        got.extend(push_bursts(rx, c));
         trace.push(((i + 1) * chunk, rx.busy()));
     }
     (trace, got)
@@ -1232,6 +1277,24 @@ fn few_header_decodes_inside_a_full_scale_unknown_burst() {
             println!("{mode} {cnr} dB: {n} header decodes attempted");
             assert!(got.is_empty(), "{mode} {cnr} dB: decoded {:?}", got.iter().map(|g| g.header).collect::<Vec<_>>());
             assert!(n <= 10, "{mode} {cnr} dB: {n} header decodes over one unknown burst");
+        }
+    }
+}
+
+/// Audio that starts inside a burst's preambles, as right after the receiver is created
+/// or reset, gives either the burst or nothing: no detector places the frame so early
+/// that it cannot be demodulated. So `MissStage::Demodulate` is only a guard.
+#[test]
+fn a_burst_cut_at_its_start_gives_no_miss() {
+    for mode in ["narrow", "wide"] {
+        for detector in Detector::ALL {
+            let m = modem_without_leader(mode, detector);
+            let p = &m.ofdm.p;
+            let audio = m.modulate(&burst(1, 1, 5));
+            for skip in (0..=p.ncp + p.symbol_len()).step_by(p.ncp / 2) {
+                let events = receive_events(&mut Receiver::new(m.clone()), &audio[skip..]);
+                assert!(events.iter().all(|e| e.miss().is_none()), "{mode} {detector}, {skip} cut: {events:?}");
+            }
         }
     }
 }
