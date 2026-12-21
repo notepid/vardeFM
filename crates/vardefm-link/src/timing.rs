@@ -75,8 +75,8 @@ impl Link {
         RETRY_SLOT_S.max(self.modem.txdelay as f64 + BUSY_LAG_S)
     }
 
-    /// Extra wait before a direct session's Data retry number `retry` (1 = the first),
-    /// on top of the random back-off, with slots of `slot_s`; `draw` is a random
+    /// Retry slots (each `retry_slot_s`) to wait before a direct session's Data retry
+    /// number `retry` (1 = the first), on top of the random back-off; `draw` is a random
     /// number. If both ends start a burst within a slot of each other, neither hears
     /// the other in time, and both would retry after the same wait and collide again,
     /// every time. So the called station always waits a few slots longer than the
@@ -92,13 +92,13 @@ impl Link {
     /// for each role (even for the caller, odd for the called station) would rule that
     /// out, at twice the caller's random wait; in the link simulation at 25 % burst loss
     /// they made no difference to the time or to the sessions lost.
-    pub(crate) fn direct_retry_wait(slot_s: f64, caller: bool, retry: u32, draw: u32) -> f64 {
-        let role = if caller { 0.0 } else { CALLED_RETRY_SLOTS };
+    pub(crate) fn direct_retry_slots(caller: bool, retry: u32, draw: u32) -> u32 {
+        let role = if caller { 0 } else { CALLED_RETRY_SLOTS };
         let random = match retry.checked_sub(2) {
             None => 0,
             Some(i) => (draw as u64 * RETRY_SLOTS[(i as usize).min(RETRY_SLOTS.len() - 1)] as u64) >> 32,
         };
-        (role + random as f64) * slot_s
+        role + random as u32
     }
 
     /// Wait before resending a burst of `own_s` that we started ourselves (not an answer

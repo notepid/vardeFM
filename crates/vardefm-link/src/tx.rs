@@ -36,8 +36,8 @@ impl Link {
             State::Connecting { next_tx, .. } => now >= *next_tx,
             State::Connected(s) | State::Aborting(s) => match s.phase {
                 Phase::Sending { .. } => false,
-                Phase::Wait { deadline, retry: true } => now >= deadline,
-                Phase::Wait { deadline, retry: false } => now >= deadline && s.would_start(now, keepalive, grace),
+                Phase::Wait { deadline, retry: true, .. } => now >= deadline,
+                Phase::Wait { deadline, retry: false, .. } => now >= deadline && s.would_start(now, keepalive, grace),
                 Phase::Respond { at, .. } => now >= at,
                 Phase::Idle => s.would_start(now, keepalive, grace),
             },
@@ -161,12 +161,12 @@ impl Link {
                 // Advance timers.
                 match s.phase {
                     Phase::Sending { .. } => return None,
-                    Phase::Wait { deadline, retry } => {
+                    Phase::Wait { deadline, retry, recheck } => {
                         if busy {
-                            s.phase = Phase::Wait { deadline: deadline.max(now + BUSY_RECHECK_S), retry };
+                            s.phase = Phase::Wait { deadline, retry, recheck: now + BUSY_RECHECK_S };
                             return None;
                         }
-                        if now < deadline {
+                        if now < deadline.max(recheck) {
                             return None;
                         }
                         if retry {
@@ -197,20 +197,19 @@ impl Link {
                             let hops = s.route.hops();
                             let mut at = now + backoff * Self::retry_spread(hops);
                             s.slots_from = f64::INFINITY;
-                            let mut slots = 0.0;
+                            let mut slots = 0;
                             // On a direct session the two ends can start within the time
                             // it takes to hear each other, where giving way does not help:
-                            // see `direct_retry_wait`. Not for a ConnectAck, which the
+                            // see `direct_retry_slots`. Not for a ConnectAck, which the
                             // caller may be waiting for with its request's own timer, nor
                             // for a Disc, whose few tries an abort's deadline counts on.
                             if hops == 0 && kind == Kind::Data {
                                 let (caller, retry, draw) = (s.route.caller, s.retries, self.rng.next_u32());
                                 s.slots_from = at;
-                                let extra = Self::direct_retry_wait(slot_s, caller, retry, draw);
-                                slots = extra / slot_s;
-                                at += extra;
+                                slots = Self::direct_retry_slots(caller, retry, draw);
+                                at += slots as f64 * slot_s;
                             }
-                            let reason = WaitReason::Backoff { slots: slots.round() as u32 };
+                            let reason = WaitReason::Backoff { slots };
                             self.waits.push(Wait { at_s: now, wait_s: Some(at - now), reason });
                             s.phase = Phase::Respond { at, kind, initiated: true };
                         } else {
@@ -241,9 +240,9 @@ impl Link {
                             if s.route.hops() == 0 && s.gave_way && now >= s.ack_until {
                                 let (caller, retry, draw) = (s.route.caller, s.retries + 1, self.rng.next_u32());
                                 s.slots_from = at;
-                                let extra = slot_s + Self::direct_retry_wait(slot_s, caller, retry, draw);
-                                at += extra;
-                                let reason = WaitReason::Backoff { slots: (extra / slot_s).round() as u32 };
+                                let slots = 1 + Self::direct_retry_slots(caller, retry, draw);
+                                at += slots as f64 * slot_s;
+                                let reason = WaitReason::Backoff { slots };
                                 self.waits.push(Wait { at_s: now, wait_s: Some(at - now), reason });
                             }
                             s.phase = Phase::Respond { at, kind: Kind::Data, initiated: true };
@@ -334,7 +333,7 @@ impl Link {
                             s.phase = if echo > 0.0 {
                                 let reason = WaitReason::DigiEcho;
                                 self.waits.push(Wait { at_s: now, wait_s: Some(echo), reason });
-                                Phase::Wait { deadline: now + echo, retry: false }
+                                Phase::Wait { deadline: now + echo, retry: false, recheck: f64::NEG_INFINITY }
                             } else {
                                 Phase::Idle
                             };
@@ -342,7 +341,7 @@ impl Link {
                         _ => {
                             let reason = if retry { WaitReason::Answer } else { WaitReason::PeerTurn };
                             self.waits.push(Wait { at_s: now, wait_s: Some(wait), reason });
-                            s.phase = Phase::Wait { deadline: now + wait, retry };
+                            s.phase = Phase::Wait { deadline: now + wait, retry, recheck: f64::NEG_INFINITY };
                         }
                     }
                 }

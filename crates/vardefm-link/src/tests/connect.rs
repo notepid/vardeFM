@@ -359,7 +359,7 @@ fn another_callers_request_does_not_disturb_a_data_retry() {
     b.send_data(&data(500, 1));
     assert_eq!(next_tx(&mut b, &mut t), Kind::Data);
     let State::Connected(s) = &b.state else { panic!("not connected") };
-    let Phase::Wait { deadline, retry: true } = s.phase else { panic!("not waiting to retry: {:?}", s.phase) };
+    let Phase::Wait { deadline, retry: true, .. } = s.phase else { panic!("not waiting to retry: {:?}", s.phase) };
     b.on_burst((t + deadline) / 2.0, &connect_burst(Kind::ConnectReq, 9, ("LA5CCC", "LA9ZZZ"), &[], false, 0));
     t = (t + deadline) / 2.0;
     assert_eq!(next_tx(&mut b, &mut t), Kind::Data);

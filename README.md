@@ -119,7 +119,7 @@ link chooses before a burst of its own:
     6.00s A wait  1.20 s: let the called station speak first
     6.08s B->A Data       64QAM 2/3 cw 24  4608 B (resent    0) retry 0 air 2.53 s
     8.61s A rx Data       cw 24/24 SNR  17.1 dB
-    8.62s B wait  1.20 s: answer, else retry
+    8.62s B wait  1.20 s: answer, else retry or give up
 ```
 
 ### Measuring the modem

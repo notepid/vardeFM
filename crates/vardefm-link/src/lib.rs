@@ -91,7 +91,7 @@ const RETRY_BACKOFF_S: f64 = 0.4;
 /// caller's burst was the longer one. The called station's wait for an answer then runs
 /// out under that burst and restarts only `BUSY_RECHECK_S` after the channel clears,
 /// while the caller waits its whole `response_timeout_s`.
-const CALLED_RETRY_SLOTS: f64 = 3.0;
+const CALLED_RETRY_SLOTS: u32 = 3;
 /// Shortest retry slot. A slot is longer than the time from one station's decision to
 /// send until the other hears the channel busy. It does not cover the random back-off
 /// that each retry also has: see [`Link::retry_slot_s`].
@@ -297,8 +297,9 @@ enum Phase {
     Respond { at: f64, kind: Kind, initiated: bool },
     /// Our burst is on the air. `initiated` as for `Respond`.
     Sending { kind: Kind, retry: bool, initiated: bool },
-    /// Waiting for the peer. `retry`: resend if it does not answer.
-    Wait { deadline: f64, retry: bool },
+    /// Waiting for the peer until `deadline`. `retry`: resend if it does not answer. A
+    /// busy channel puts the end off to `recheck`, the latest of the two.
+    Wait { deadline: f64, retry: bool, recheck: f64 },
 }
 
 struct Session {

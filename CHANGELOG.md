@@ -51,8 +51,9 @@ sooner.
   digipeaters to repeat a ConnectAck, a retry's back-off and retry slots, or a due
   burst put off by a busy channel (once for each stretch of busy channel). The radio
   log and `sim-pair` print a `wait` line for each, and `RadioEngine::reports` gets a
-  `Report::Wait`. The turnaround before an answer and the short random wait before a
-  burst on a quiet channel are left out. Not a host line: host-protocol clients see
+  `Report::Wait`. Left out: the turnaround before an answer, the short random wait
+  before a burst on a quiet channel, and the last Disc of a session that a busy
+  channel ended, held back until the channel is clear. Not a host line: host-protocol clients see
   no change. Not in the C API's reports; its log callback gets the lines.
   `Link::take_waits` and `Station::take_waits` hand them out. (#125)
 
