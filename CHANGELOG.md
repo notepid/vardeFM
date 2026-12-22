@@ -95,8 +95,9 @@ sooner.
   reports. So `--txtail` no longer loses time to the sound card's buffer, or to a sound
   server such as PipeWire, which adds 10-50 ms. `modem`, `monitor` and `tone` print
   the sound card period at startup.
-- `vardefm sim` and `sweep` accept a negative `--ppm` (`--ppm -20`), as `sim-pair`
-  already did.
+- `vardefm sim`, `sweep` and `sim-pair` accept a negative `--ppm`, `--cnr` and `--tilt`
+  (where they take them) after a space, such as `--ppm -20`. Only `sim-pair --ppm` did;
+  the others needed `--ppm=-20`.
 - **`vardefm sim`, `sweep` and `sim-pair` refuse a `--ppm`, `--cnr` or `--keyup` that
   is not finite or is out of range**, instead of panicking, running out of memory or
   giving NaN or empty output. `sim` and `sweep` now also refuse a `--keyup` that is not

@@ -32,7 +32,7 @@ struct ModemArgs {
     /// TX spectral tilt in dB/octave (negative tilts down the high carriers). When
     /// receiving with the matched filter it also shapes what the receiver looks for:
     /// audio sent with another tilt loses weak frames
-    #[arg(long)]
+    #[arg(long, allow_negative_numbers = true)]
     tilt: Option<f32>,
     /// TX RMS level, 0..1
     #[arg(long)]
@@ -85,12 +85,12 @@ enum Cmd {
         #[command(flatten)]
         det: DetectorArg,
         /// Carrier-to-noise ratio in dB (omit for no noise)
-        #[arg(long)]
+        #[arg(long, allow_negative_numbers = true)]
         cnr: Option<f32>,
         #[arg(long, default_value_t = 10)]
         frames: usize,
         /// Receiver sound-card clock error in ppm
-        #[arg(long, default_value_t = 0.0, allow_hyphen_values = true)]
+        #[arg(long, default_value_t = 0.0, allow_negative_numbers = true)]
         ppm: f32,
         /// Simulated radio key-up time, seconds
         #[arg(long, default_value_t = 0.05)]
@@ -108,7 +108,7 @@ enum Cmd {
         #[arg(long, default_value_t = 5)]
         frames: usize,
         /// Receiver sound-card clock error in ppm
-        #[arg(long, default_value_t = 0.0, allow_hyphen_values = true)]
+        #[arg(long, default_value_t = 0.0, allow_negative_numbers = true)]
         ppm: f32,
         /// Simulated radio key-up time, seconds
         #[arg(long, default_value_t = 0.05)]
@@ -263,10 +263,10 @@ enum Cmd {
         #[arg(long, default_value = "narrow")]
         mode: String,
         /// Carrier-to-noise ratio in dB (omit for no noise)
-        #[arg(long)]
+        #[arg(long, allow_negative_numbers = true)]
         cnr: Option<f32>,
         /// Receiver sound-card clock error in ppm (both directions)
-        #[arg(long, default_value_t = 0.0, allow_hyphen_values = true)]
+        #[arg(long, default_value_t = 0.0, allow_negative_numbers = true)]
         ppm: f32,
         /// Radio key-up time, seconds
         #[arg(long, default_value_t = 0.05)]
@@ -633,14 +633,29 @@ mod tests {
         Cli::command().debug_assert();
     }
 
+    /// A negative value is taken as one, and an option whose value is missing does not
+    /// take the option after it instead.
     #[test]
-    fn ppm_takes_a_negative_value() {
-        for cmd in ["sim", "sweep", "sim-pair"] {
-            let cli = Cli::try_parse_from(["vardefm", cmd, "--ppm", "-20"]).unwrap_or_else(|e| panic!("{cmd}: {e}"));
-            let (Cmd::Sim { ppm, .. } | Cmd::Sweep { ppm, .. } | Cmd::SimPair { ppm, .. }) = cli.cmd else {
-                panic!("{cmd} takes no --ppm");
-            };
-            assert_eq!(ppm, -20.0, "{cmd}");
+    fn signed_options_take_a_negative_value_but_not_the_next_option() {
+        let value = |cmd: &str, opt: &str, args: &[&str]| -> Result<Option<f32>, clap::Error> {
+            let cli = Cli::try_parse_from(["vardefm", cmd, opt].iter().chain(args))?;
+            Ok(match (cli.cmd, opt) {
+                (Cmd::Sim { ppm, .. } | Cmd::Sweep { ppm, .. } | Cmd::SimPair { ppm, .. }, "--ppm") => Some(ppm),
+                (Cmd::Sim { cnr, .. } | Cmd::SimPair { cnr, .. }, "--cnr") => cnr,
+                (Cmd::Sim { modem, .. } | Cmd::Sweep { modem, .. }, "--tilt") => modem.tilt,
+                _ => panic!("{cmd} takes no {opt}"),
+            })
+        };
+        for (opt, cmds) in [
+            ("--ppm", &["sim", "sweep", "sim-pair"][..]),
+            ("--cnr", &["sim", "sim-pair"]),
+            ("--tilt", &["sim", "sweep"]),
+        ] {
+            for cmd in cmds {
+                assert_eq!(value(cmd, opt, &["-2.5"]).unwrap(), Some(-2.5), "{cmd} {opt}");
+                let err = value(cmd, opt, &["--mode", "wide"]).unwrap_err();
+                assert_eq!(err.kind(), clap::error::ErrorKind::InvalidValue, "{cmd} {opt}: {err}");
+            }
         }
     }
 
