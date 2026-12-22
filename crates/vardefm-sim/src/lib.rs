@@ -547,6 +547,29 @@ mod tests {
         }
     }
 
+    /// The level is restored ahead of the pre-emphasis: through a matched pair of
+    /// emphasis networks the audio comes out at the RMS it had. Restored after the
+    /// pre-emphasis, the level would depend on which tones the tilt favours.
+    #[test]
+    fn tx_tilt_keeps_the_level_ahead_of_the_pre_emphasis() {
+        let input = tones(&[500.0, 2000.0], 0.05);
+        let rms = |tilt: f32| {
+            let cfg = FmChannelConfig {
+                tx_tilt_db_per_octave: tilt,
+                lead_silence_s: 0.0,
+                keyup_delay_s: 0.0,
+                ..FmChannelConfig::narrow()
+            };
+            let out = transmit(&cfg, &input);
+            (out[24_000..44_000].iter().map(|x| x * x).sum::<f32>() / 20_000.0).sqrt()
+        };
+        let flat = rms(0.0);
+        for slope in [-6.0, 6.0] {
+            let change = 20.0 * (rms(slope) / flat).log10();
+            assert!(change.abs() < 0.5, "{slope} dB/oct changed the level by {change:.2} dB");
+        }
+    }
+
     #[test]
     fn a_tilt_of_silence_is_silence() {
         assert_eq!(at_same_rms(Chain::tilt(48_000.0, 3.0, 300.0, 3_000.0).unwrap(), &[0.0; 100]), [0.0; 100]);

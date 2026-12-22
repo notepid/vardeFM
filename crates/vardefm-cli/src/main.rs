@@ -100,7 +100,7 @@ enum Cmd {
         fading: Option<Fading>,
         /// Tilt of the sending radio's audio response in dB/octave, -6 to 6: a mismatch
         /// between the radios (--tilt changes the modem at both ends instead)
-        #[arg(long, default_value_t = 0.0, allow_hyphen_values = true)]
+        #[arg(long, default_value_t = 0.0, allow_negative_numbers = true)]
         tx_tilt: f32,
     },
     /// BER table over CNR for every modulation
@@ -121,7 +121,7 @@ enum Cmd {
         fading: Option<Fading>,
         /// Tilt of the sending radio's audio response in dB/octave, -6 to 6: a mismatch
         /// between the radios (--tilt changes the modem at both ends instead)
-        #[arg(long, default_value_t = 0.0, allow_hyphen_values = true)]
+        #[arg(long, default_value_t = 0.0, allow_negative_numbers = true)]
         tx_tilt: f32,
     },
     /// Write test frames to a WAV file (play it into a radio)
@@ -288,7 +288,7 @@ enum Cmd {
         #[arg(long)]
         fading: Option<Fading>,
         /// Tilt of the sending radio's audio response in dB/octave, -6 to 6 (both directions)
-        #[arg(long, default_value_t = 0.0, allow_hyphen_values = true)]
+        #[arg(long, default_value_t = 0.0, allow_negative_numbers = true)]
         tx_tilt: f32,
         /// Simulated seconds per real second (0 = as fast as possible)
         #[arg(long, default_value_t = 1.0)]

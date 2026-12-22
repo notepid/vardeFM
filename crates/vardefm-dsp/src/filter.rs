@@ -113,9 +113,9 @@ impl Chain {
     }
 
     /// A response that rises by `db_per_octave` (falls, if negative) from `lo` to `hi`
-    /// Hz. It levels off over about an octave below `lo`, but keeps rising (or falling)
-    /// for one to two octaves above `hi`, where the last shelf ends. Its gain keeps the
-    /// power of a signal with a flat spectrum from `lo` to `hi`.
+    /// Hz, with unity gain at DC. It levels off over about an octave below `lo`, but keeps
+    /// rising (or falling) above `hi` to where the last shelf ends: up to two octaves,
+    /// less for a shallow tilt.
     ///
     /// Built from one first-order shelf per octave, each stepping the gain by
     /// `db_per_octave`, so the slope ripples by a fraction of a dB around the target.
@@ -161,21 +161,7 @@ impl Chain {
                 }
             })
             .collect();
-        // Mean power gain over `lo..hi` on a fine linear grid; the prewarp makes the
-        // analog response at warp(f) the digital response at f.
-        const GRID: usize = 512;
-        let power = (0..GRID)
-            .map(|i| {
-                let w = warp(lo + (hi - lo) * (i as f32 + 0.5) / GRID as f32);
-                corners.iter().map(|&(wz, wp)| (1.0 + (w / wz).powi(2)) / (1.0 + (w / wp).powi(2))).product::<f32>()
-            })
-            .sum::<f32>()
-            / GRID as f32;
-        let gain = power.sqrt().recip();
-        for (i, &(wz, wp)) in corners.iter().enumerate() {
-            let g = if i == 0 { gain } else { 1.0 };
-            c.first.push(FirstOrder::from_analog(fs, g, g / wz, 1.0, 1.0 / wp));
-        }
+        c.first.extend(corners.iter().map(|&(wz, wp)| FirstOrder::from_analog(fs, 1.0, 1.0 / wz, 1.0, 1.0 / wp)));
         Ok(c)
     }
 
@@ -362,7 +348,7 @@ mod tests {
     }
 
     #[test]
-    fn tilt_has_its_slope_across_the_band_and_keeps_a_flat_signals_power() {
+    fn tilt_has_its_slope_across_the_band() {
         let fs = 48_000.0;
         let db = |c: &Chain, freq: f32| {
             let mut c = c.clone();
@@ -384,14 +370,6 @@ mod tests {
                         "{lo}..{hi} {slope} dB/oct at {freq} Hz: {got:.2} dB, want {want:.2}"
                     );
                 }
-                // Equal tones spread evenly over the band keep their total power.
-                let n = 32;
-                let power = (0..n)
-                    .map(|i| 10f32.powf(db(&c, lo + (hi - lo) * (i as f32 + 0.5) / n as f32) / 10.0))
-                    .sum::<f32>()
-                    / n as f32;
-                let power_db = 10.0 * power.log10();
-                assert!(power_db.abs() < 0.3, "{lo}..{hi} {slope} dB/oct: power {power_db:.2} dB");
             }
         }
         assert!(Chain::tilt(fs, 0.0, 300.0, 3000.0).unwrap().first.is_empty());
