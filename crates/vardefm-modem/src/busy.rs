@@ -164,8 +164,9 @@ impl BusyDetector {
         (self.sum, self.sq, self.n) = (0.0, 0.0, 0);
         if !power.is_finite() {
             // A NaN, an Inf or a sample far beyond full scale (the receiver drops those)
-            // got into the filter, whose state would stay NaN for good. Start it again,
-            // and read busy for the hold time: safer than not hearing anything.
+            // got into the filter. Start it again, so that its ringing after a huge
+            // sample is not taken for a signal, and read busy for the hold time: safer
+            // than not hearing anything.
             self.band.reset();
             self.quiet = 0;
             return;

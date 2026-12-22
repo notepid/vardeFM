@@ -931,8 +931,8 @@ fn pre_b_template(body: &[f32], fs: f32, lo: f32) -> Vec<f32> {
 /// `lp` (when the band has an upper edge) the high- then low-passed copy, each
 /// covering `src[..filled]`. Filtering sample by sample from the start gives the same
 /// values as filtering all of `src` at once. A NaN goes in as 0 and a huge or infinite
-/// sample clamped (see [`sanitize`]), so neither can leave the filters' state NaN and
-/// hide every burst after it.
+/// sample clamped (see [`sanitize`]), so neither puts a NaN in the copies, nor leaves the
+/// filters ringing so loudly that it hides the bursts after it.
 ///
 /// The filters are run over up to [`detect_warmup`] samples before `src` first, so a
 /// search does not start on their start-up transient: in a strong tone, the high-pass
