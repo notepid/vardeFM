@@ -336,6 +336,50 @@ impl Cmd {
             ..FmChannelConfig::by_name(&modem.mode).unwrap_or_else(|| die("unknown mode"))
         })
     }
+
+    /// The configuration of the sim-pair command; `None` for the others.
+    fn into_sim_pair(self) -> Option<SimPairConfig> {
+        let Cmd::SimPair {
+            mode,
+            cnr,
+            ppm,
+            keyup,
+            txdelay,
+            seed,
+            fading,
+            tx_tilt,
+            speed,
+            host,
+            a_port,
+            b_port,
+            record,
+            digi,
+            hop_margin,
+            det,
+        } = self
+        else {
+            return None;
+        };
+        Some(SimPairConfig {
+            mode,
+            cnr_db: cnr,
+            fading,
+            ppm,
+            keyup_s: keyup,
+            tx_tilt,
+            txdelay_s: txdelay,
+            seed,
+            speed,
+            host,
+            a_port,
+            b_port,
+            record: record.map(Into::into),
+            detector: det.detector,
+            verbose: true,
+            digis: digi_calls(digi, vardefm_modem::MAX_DIGIS),
+            hop_margin_s: checked_hop_margin(hop_margin),
+        })
+    }
 }
 
 /// The leader must outlast the key-up delay, or the receiver misses every preamble.
@@ -535,54 +579,18 @@ fn main() {
             radio_cmds::monitor(audio_in.as_deref(), in_channel, &mode, det.detector).unwrap_or_else(|m| die(&m))
         }
         Cmd::Decode { mode, input, det } => radio_cmds::decode(&input, &mode, det.detector).unwrap_or_else(|m| die(&m)),
-        Cmd::SimPair {
-            mode,
-            cnr,
-            ppm,
-            keyup,
-            txdelay,
-            seed,
-            fading,
-            tx_tilt,
-            speed,
-            host,
-            a_port,
-            b_port,
-            record,
-            digi,
-            hop_margin,
-            det,
-        } => {
-            let digis = digi_calls(digi, vardefm_modem::MAX_DIGIS);
-            let cfg = SimPairConfig {
-                mode,
-                cnr_db: cnr,
-                fading,
-                ppm,
-                keyup_s: keyup,
-                tx_tilt,
-                txdelay_s: txdelay,
-                seed,
-                speed,
-                host,
-                a_port,
-                b_port,
-                record: record.map(Into::into),
-                detector: det.detector,
-                verbose: true,
-                digis,
-                hop_margin_s: checked_hop_margin(hop_margin),
-            };
+        cmd @ Cmd::SimPair { .. } => {
+            let cfg = cmd.into_sim_pair().expect("sim-pair has a configuration");
             let sp = SimPair::start(cfg.clone()).unwrap_or_else(|e| die(&e.to_string()));
             println!(
                 "sim-pair: {} mode, CNR {}, fading {}, TX tilt {} dB/octave, {} ppm, key-up {} s, speed {}x, detector {}",
                 cfg.mode,
-                cnr.map_or("none".into(), |c| format!("{c} dB")),
-                fading.map_or("none".into(), |f| f.to_string()),
-                tx_tilt,
-                ppm,
-                keyup,
-                speed,
+                cfg.cnr_db.map_or("none".into(), |c| format!("{c} dB")),
+                cfg.fading.map_or("none".into(), |f| f.to_string()),
+                cfg.tx_tilt,
+                cfg.ppm,
+                cfg.keyup_s,
+                cfg.speed,
                 cfg.detector
             );
             for (name, (c, d)) in ["A", "B"].iter().zip(sp.addrs) {
@@ -671,6 +679,17 @@ mod tests {
             assert_eq!((c.fading, c.tx_tilt_db_per_octave), (Some(Fading::rayleigh(20.0)), -3.0), "{cmd}");
             assert_eq!(c.deviation_hz, FmChannelConfig::wide().deviation_hz, "{cmd}");
         }
+    }
+
+    /// Every channel option of sim-pair reaches the configuration it starts with.
+    #[test]
+    fn sim_pair_options_reach_its_configuration() {
+        let args = ["vardefm", "sim-pair", "--mode", "wide", "--cnr", "12.5", "--ppm=-20", "--keyup", "0.3"];
+        let more = ["--txdelay", "0.4", "--fading", "rayleigh:20", "--tx-tilt", "-3"];
+        let c = Cli::try_parse_from(args.into_iter().chain(more)).unwrap().cmd.into_sim_pair().unwrap();
+        assert_eq!((c.mode.as_str(), c.cnr_db, c.ppm), ("wide", Some(12.5), -20.0));
+        assert_eq!((c.keyup_s, c.txdelay_s), (0.3, 0.4));
+        assert_eq!((c.fading, c.tx_tilt), (Some(Fading::rayleigh(20.0)), -3.0));
     }
 
     /// The detector `args` (after `vardefm`) choose, for every command that takes one.

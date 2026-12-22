@@ -315,12 +315,20 @@ impl FmChannelConfig {
 const TILT_LOW_HZ: f32 = 300.0;
 
 /// `audio` through `filter`, scaled back to the RMS it had.
+///
+/// The level is taken over the samples that are finite both before and after the filter:
+/// a single NaN or infinite one would otherwise leave the level as it is, or make the
+/// whole transmission NaN.
 fn at_same_rms(mut filter: Chain, audio: &[f32]) -> Vec<f32> {
     let mut out: Vec<f32> = audio.iter().map(|&x| filter.process(x)).collect();
-    let power = |v: &[f32]| v.iter().map(|&x| (x as f64).powi(2)).sum::<f64>();
-    let after = power(&out);
+    let square = |x: f32| (x as f64).powi(2);
+    let (before, after) = audio
+        .iter()
+        .zip(&out)
+        .filter(|(x, y)| x.is_finite() && y.is_finite())
+        .fold((0.0, 0.0), |(before, after), (&x, &y)| (before + square(x), after + square(y)));
     if after > 0.0 {
-        let g = (power(audio) / after).sqrt() as f32;
+        let g = (before / after).sqrt() as f32;
         out.iter_mut().for_each(|x| *x *= g);
     }
     out
@@ -483,6 +491,10 @@ mod tests {
         assert!((de_only + 11.3).abs() < 1.5, "rx de-emphasis only: {de_only:+.1} dB");
     }
 
+    fn rms(v: &[f32]) -> f32 {
+        (v.iter().map(|x| x * x).sum::<f32>() / v.len() as f32).sqrt()
+    }
+
     /// The wide channel without noise or delays, from a radio that tilts by `tilt`.
     fn tilted_wide(tilt: f32) -> FmChannelConfig {
         FmChannelConfig {
@@ -510,7 +522,6 @@ mod tests {
     fn tx_tilt_shapes_tones_by_the_octave_at_the_same_level() {
         let input = tones(&[100.0, 300.0, 500.0, 1000.0, 4000.0], 0.05);
         let seg = 24_000..44_000;
-        let rms = |v: &[f32]| (v[seg.clone()].iter().map(|x| x * x).sum::<f32>() / seg.len() as f32).sqrt();
         let flat = transmit(&tilted_wide(0.0), &input);
         for slope in [-6.0f32, -3.0, 3.0, 6.0] {
             let out = transmit(&tilted_wide(slope), &input);
@@ -523,7 +534,7 @@ mod tests {
             // The full slope would put 100 Hz 1.6 octaves of it from 300 Hz.
             let below = (db(300.0) - db(100.0)) / slope;
             assert!((0.3..1.1).contains(&below), "{slope} dB/oct: 100 Hz is {below:.2} octaves' worth from 300 Hz");
-            let change = 20.0 * (rms(&out) / rms(&flat)).log10();
+            let change = 20.0 * (rms(&out[seg.clone()]) / rms(&flat[seg.clone()])).log10();
             assert!(change.abs() < 0.3, "{slope} dB/oct changed the level by {change:.2} dB");
         }
     }
@@ -553,19 +564,18 @@ mod tests {
     #[test]
     fn tx_tilt_keeps_the_level_ahead_of_the_pre_emphasis() {
         let input = tones(&[500.0, 2000.0], 0.05);
-        let rms = |tilt: f32| {
+        let level = |tilt: f32| {
             let cfg = FmChannelConfig {
                 tx_tilt_db_per_octave: tilt,
                 lead_silence_s: 0.0,
                 keyup_delay_s: 0.0,
                 ..FmChannelConfig::narrow()
             };
-            let out = transmit(&cfg, &input);
-            (out[24_000..44_000].iter().map(|x| x * x).sum::<f32>() / 20_000.0).sqrt()
+            rms(&transmit(&cfg, &input)[24_000..44_000])
         };
-        let flat = rms(0.0);
+        let flat = level(0.0);
         for slope in [-6.0, 6.0] {
-            let change = 20.0 * (rms(slope) / flat).log10();
+            let change = 20.0 * (level(slope) / flat).log10();
             assert!(change.abs() < 0.5, "{slope} dB/oct changed the level by {change:.2} dB");
         }
     }
@@ -573,6 +583,21 @@ mod tests {
     #[test]
     fn a_tilt_of_silence_is_silence() {
         assert_eq!(at_same_rms(Chain::tilt(48_000.0, 3.0, 300.0, 3_000.0).unwrap(), &[0.0; 100]), [0.0; 100]);
+    }
+
+    /// A bad sample does not change the level of the audio before it, nor spread into it.
+    #[test]
+    fn a_non_finite_sample_does_not_defeat_the_level_restore() {
+        let input = tones(&[3000.0], 0.1);
+        for slope in [-6.0, 6.0] {
+            for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+                let mut audio = input.clone();
+                audio[24_000] = bad;
+                let out = at_same_rms(Chain::tilt(48_000.0, slope, 300.0, 7_000.0).unwrap(), &audio);
+                let change = 20.0 * (rms(&out[..24_000]) / rms(&input[..24_000])).log10();
+                assert!(change.abs() < 0.2, "{slope} dB/oct, {bad}: level before it changed by {change:.2} dB");
+            }
+        }
     }
 
     #[test]

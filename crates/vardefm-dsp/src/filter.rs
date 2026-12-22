@@ -391,6 +391,31 @@ mod tests {
         }
     }
 
+    /// After a minute of signal the tilt decays to exact zero in silence, with no
+    /// subnormal numbers left in its state, and then passes a tone as a fresh one does.
+    #[test]
+    fn tilt_settles_in_silence_after_a_long_run() {
+        let fs = 48_000.0;
+        for slope in [-MAX_TILT_DB_PER_OCTAVE, MAX_TILT_DB_PER_OCTAVE] {
+            let fresh = Chain::tilt(fs, slope, 300.0, 7000.0).unwrap();
+            let (mut a, mut b) = (fresh.clone(), fresh);
+            let want = tone_gain(&mut |x| a.process(x), 1000.0, fs);
+            let mut second = || {
+                let square = (0..48_000).map(|i| if i % 96 < 48 { 1.0 } else { -1.0 });
+                square.map(|x| b.process(x).abs()).fold(0.0f32, f32::max)
+            };
+            second(); // The start-up transient.
+            let first = second();
+            let last = (2..60).map(|_| second()).last().unwrap();
+            assert!((last / first - 1.0).abs() < 0.01, "{slope} dB/oct: peak {first} at first, {last} after a minute");
+            for _ in 0..48_000 {
+                b.process(0.0);
+            }
+            assert!(b.first.iter().all(|f| f.z == 0.0), "{slope} dB/oct: state left after silence: {:?}", b.first);
+            assert_eq!(tone_gain(&mut |x| b.process(x), 1000.0, fs), want, "{slope} dB/oct");
+        }
+    }
+
     #[test]
     fn then_is_the_two_chains_in_series() {
         let fs = 48_000.0;
