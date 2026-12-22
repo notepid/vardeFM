@@ -7,16 +7,19 @@ use std::f32::consts::PI;
 /// the state into subnormal numbers, which are very slow on x86 and stay there.
 const FLUSH: f32 = 1e-30;
 
-/// The filter state `z`, or zero when it is tiny (see [`FLUSH`]) or not finite. A NaN
-/// or infinite input would otherwise stay in the state for good; this way the output
-/// is bad only while the bad input lasts, plus the filter's own ringing.
+/// The state `z` of one filter section, with tiny values set to zero (see [`FLUSH`]), or
+/// all zero when any of it is not finite. A NaN or infinite input would otherwise stay in
+/// the state for good; this way the output is bad only while the bad input lasts, plus
+/// the filter's own ringing.
+///
+/// The whole section is cleared, not just the value that overflowed: after a huge finite
+/// sample, the value left over would keep the section overflowing and ringing for good.
 #[inline]
-fn settle(z: f32) -> f32 {
-    // NaN fails the comparison, so it is zeroed too.
-    if z.abs() >= FLUSH && z.is_finite() {
-        z
+fn settle<const N: usize>(z: [f32; N]) -> [f32; N] {
+    if z.iter().all(|v| v.is_finite()) {
+        z.map(|v| if v.abs() < FLUSH { 0.0 } else { v })
     } else {
-        0.0
+        [0.0; N]
     }
 }
 
@@ -54,8 +57,7 @@ impl Biquad {
     #[inline]
     pub fn process(&mut self, x: f32) -> f32 {
         let y = self.b0 * x + self.z1;
-        self.z1 = settle(self.b1 * x - self.a1 * y + self.z2);
-        self.z2 = settle(self.b2 * x - self.a2 * y);
+        [self.z1, self.z2] = settle([self.b1 * x - self.a1 * y + self.z2, self.b2 * x - self.a2 * y]);
         y
     }
 }
@@ -189,7 +191,7 @@ impl FirstOrder {
     #[inline]
     pub fn process(&mut self, x: f32) -> f32 {
         let y = self.b0 * x + self.z;
-        self.z = settle(self.b1 * x - self.a1 * y);
+        [self.z] = settle([self.b1 * x - self.a1 * y]);
         y
     }
 }
@@ -293,8 +295,10 @@ mod tests {
         }
     }
 
-    /// A NaN or infinite sample does not stay in a filter: once its ringing has died
-    /// away, the filter passes a tone as a fresh one does.
+    /// A NaN, an infinite or an overflowing finite sample, or a run of them, does not stay
+    /// in a filter: once the ringing has died away, the filter passes a tone as a fresh one
+    /// does. After a NaN or an infinity, the output is finite from the next good sample on;
+    /// the ringing after a huge finite sample may itself overflow.
     #[test]
     fn filters_recover_from_bad_input() {
         let fs = 48_000.0;
@@ -302,17 +306,22 @@ mod tests {
         emphasis.push_first_order(FirstOrder::preemphasis(fs, 750e-6));
         emphasis.push_first_order(FirstOrder::deemphasis(fs, 750e-6));
         for (name, fresh) in [("bandpass", Chain::bandpass4(fs, 20.0, 7000.0)), ("emphasis", emphasis)] {
-            for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
-                let (mut a, mut b) = (fresh.clone(), fresh.clone());
-                b.process(bad);
-                for _ in 0..48_000 {
-                    b.process(0.0);
+            let mut reference = fresh.clone();
+            let want = tone_gain(&mut |x| reference.process(x), 1000.0, fs);
+            for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, f32::MAX, f32::MIN] {
+                for run in [1, 100] {
+                    let mut f = fresh.clone();
+                    for _ in 0..run {
+                        f.process(bad);
+                    }
+                    // Five seconds: the 20 Hz edge takes over three to ring down from f32::MAX to nothing.
+                    for i in 0..5 * 48_000 {
+                        let y = f.process(0.0);
+                        assert!(y.is_finite() || bad.is_finite(), "{name}, {run} x {bad}: {y} after {i} samples");
+                    }
+                    let got = tone_gain(&mut |x| f.process(x), 1000.0, fs);
+                    assert!((got - want).abs() < 1e-4, "{name}, {run} x {bad}: 1 kHz gain {got}, fresh {want}");
                 }
-                let want = tone_gain(&mut |x| a.process(x), 1000.0, fs);
-                let got = tone_gain(&mut |x| b.process(x), 1000.0, fs);
-                assert!((got - want).abs() < 1e-4, "{name} after {bad}: 1 kHz gain {got}, fresh {want}");
-                // `tone_gain` takes a maximum, which skips NaN.
-                assert!(b.process(0.1).is_finite(), "{name} after {bad}: output not finite");
             }
         }
     }
