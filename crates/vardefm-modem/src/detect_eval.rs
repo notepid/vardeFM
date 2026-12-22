@@ -47,10 +47,10 @@
 //! `NOISE_SEED` (1, up to 2^32 - 1, for other noise in that pass), `CSV` (file to
 //! append the burst results to). Three more change the bursts' path, not the noise
 //! cases: `CHANNEL`, the radio audio response (matched, tx-pre-only or rx-de-only,
-//! see [`CHANNELS`]), `TX_TILT`, dB/octave the sender tilts its audio by beyond
-//! what the receiver expects (0), and `CTCSS`, the deviation in Hz of a CTCSS tone
-//! the sending radio adds at its modulator, after the deviation limiter (0 = none;
-//! wide mode only, as the narrow receive audio path filters sub-tones out).
+//! see [`CHANNELS`]), `TX_TILT`, dB/octave the sending radio tilts its audio by, -6 to
+//! 6 (0; the simulator's `tx_tilt_db_per_octave`), and `CTCSS`, the deviation in Hz of a
+//! CTCSS tone the sending radio adds at its modulator, after the deviation limiter (0 =
+//! none; wide mode only, as the narrow receive audio path filters sub-tones out).
 //!
 //! The separate CTCSS pass takes `CTCSS_TRIALS` per tone and deviation (10; 0 skips
 //! the pass; trial `t` has the same noise in every row, so the rows are paired and
@@ -80,15 +80,12 @@ const REFERENCE: Detector = Detector::SchmidlCox;
 const TXDELAY: f32 = 0.15;
 
 pub(crate) fn modem(mode: &str) -> Arc<Modem> {
-    eval_modem(mode, 0.0, Detector::default())
+    eval_modem(mode, Detector::default())
 }
 
-/// A modem whose TX tilt is `tilt` dB/octave more than the mode's and whose receiver
-/// uses `detector`.
-fn eval_modem(mode: &str, tilt: f32, detector: Detector) -> Arc<Modem> {
-    let mut p = OfdmParams::by_name(mode).unwrap();
-    p.tilt_db_per_octave += tilt;
-    let mut m = Modem::new(p, TXDELAY).with_detector(detector);
+/// The `mode` modem whose receiver uses `detector`.
+fn eval_modem(mode: &str, detector: Detector) -> Arc<Modem> {
+    let mut m = Modem::new(OfdmParams::by_name(mode).unwrap(), TXDELAY).with_detector(detector);
     // Trials already run on every core.
     m.decode_threads = 1;
     Arc::new(m)
@@ -101,9 +98,10 @@ fn eval_modem(mode: &str, tilt: f32, detector: Detector) -> Arc<Modem> {
 /// narrow channel's 750 us in either mode.
 const CHANNELS: [&str; 3] = ["matched", "tx-pre-only", "rx-de-only"];
 
-/// The FM channel of `mode` with response `channel` from [`CHANNELS`].
-fn channel(mode: &str, channel: &str) -> FmChannelConfig {
-    let base = FmChannelConfig::by_name(mode).unwrap();
+/// The FM channel of `mode` with response `channel` from [`CHANNELS`] and a sending
+/// radio that tilts its audio by `tx_tilt` dB/octave.
+fn channel(mode: &str, channel: &str, tx_tilt: f32) -> FmChannelConfig {
+    let base = FmChannelConfig { tx_tilt_db_per_octave: tx_tilt, ..FmChannelConfig::by_name(mode).unwrap() };
     let us = FmChannelConfig::narrow().tx_emphasis_us;
     match channel {
         "matched" => base,
@@ -113,24 +111,22 @@ fn channel(mode: &str, channel: &str) -> FmChannelConfig {
     }
 }
 
-/// What a trial sends through and receives with: the receiving modem, whose detectors
-/// are evaluated, the sending modem, which may tilt its audio differently, the
-/// channel between them, without noise, and the deviation of a CTCSS tone the sending
-/// radio adds at its modulator, after the deviation limiter (0 for none).
+/// What a trial sends through and receives with: the modem at both ends, the channel
+/// between them, without noise, which holds every mismatch of the two radios' audio
+/// responses, and the deviation of a CTCSS tone the sending radio adds at its
+/// modulator, after the deviation limiter (0 for none).
 struct Link {
-    rx: Arc<Modem>,
-    /// The receiving modem once per detector of [`Detector::ALL`], in that order.
+    modem: Arc<Modem>,
+    /// The modem once per detector of [`Detector::ALL`], in that order.
     receivers: Vec<Arc<Modem>>,
-    tx: Arc<Modem>,
     chan: FmChannelConfig,
     ctcss_deviation_hz: f32,
 }
 
 impl Link {
     fn new(mode: &str, chan: &str, tx_tilt: f32) -> Self {
-        let tx = eval_modem(mode, tx_tilt, Detector::default());
-        let receivers = Detector::ALL.iter().map(|&d| eval_modem(mode, 0.0, d)).collect();
-        Self { rx: modem(mode), receivers, tx, chan: channel(mode, chan), ctcss_deviation_hz: 0.0 }
+        let receivers = Detector::ALL.iter().map(|&d| eval_modem(mode, d)).collect();
+        Self { modem: modem(mode), receivers, chan: channel(mode, chan, tx_tilt), ctcss_deviation_hz: 0.0 }
     }
 
     fn matched(mode: &str) -> Self {
@@ -146,7 +142,11 @@ impl Link {
     /// path passes sub-tones, as busy_eval models it: wide mode.
     fn with_ctcss(self, deviation_hz: f32) -> Self {
         let passes = self.chan.rx_band.0 < CTCSS_HZ[0];
-        assert!(deviation_hz == 0.0 || passes, "CTCSS: the {} receive audio path filters it out", self.rx.ofdm.p.name);
+        assert!(
+            deviation_hz == 0.0 || passes,
+            "CTCSS: the {} receive audio path filters it out",
+            self.modem.ofdm.p.name
+        );
         Self { ctcss_deviation_hz: deviation_hz, ..self }
     }
 
@@ -332,9 +332,9 @@ fn with_ctcss_on(
 }
 
 fn trial(link: &Link, cnr: f32, level: u8, ncw: usize, truth: usize, t: u32) -> Trial {
-    let m = &*link.rx;
+    let m = &*link.modem;
     let sent = burst(level, ncw, payload_seed(t));
-    let rx = transmit(&link.trial_channel(cnr, t), &link.tx.modulate(&sent));
+    let rx = transmit(&link.trial_channel(cnr, t), &link.modem.modulate(&sent));
     let tol = m.ofdm.p.ncp / 4;
     let det = Detector::ALL
         .iter()
@@ -354,8 +354,8 @@ fn trial(link: &Link, cnr: f32, level: u8, ncw: usize, truth: usize, t: u32) -> 
 /// top, a few samples before the cliff: in narrow mode 0.5 dB put the cleanest timing
 /// 16-32 samples before where noisy bursts stop decoding. 3 dB spans the top. Its
 /// middle is still not the middle of the timings that decode in noise on every link (41
-/// samples later in narrow mode with de-emphasis alone, 28 earlier in wide mode with a
-/// TX tilt of +6 dB/octave), so it is only where [`decode_centre`] starts.
+/// samples later in narrow mode with de-emphasis alone, 5 earlier with pre-emphasis alone
+/// and a TX tilt of +6 dB/octave), so it is only where [`decode_centre`] starts.
 const BEST_TIMING_MARGIN_DB: f32 = 3.0;
 
 /// Noiseless copies, each with its own payload, that [`best_timing`] averages over.
@@ -382,8 +382,8 @@ fn header_error(m: &Modem, rx: &[f32], b: usize, known: &[Vec<Complex32>]) -> Op
 /// `Err` if none demodulates, or if the run reaches the first or last timing searched:
 /// `nominal` leaves out the channel's group delay, so a link that delays or tilts the
 /// burst enough moves the run past the edge, and the middle of what is left of it would
-/// be early or late without a sign of it (in wide mode, either emphasis mismatch with a
-/// TX tilt of +6 dB/octave). A search two cyclic prefixes wide either side was tried and is no
+/// be early or late without a sign of it (in wide mode, pre-emphasis alone with a TX tilt
+/// of -6 dB/octave). A search two cyclic prefixes wide either side was tried and is no
 /// way out: on a link that clips (wide mode, pre-emphasis alone) the noiseless header
 /// came out cleanest more than half a cyclic prefix later than where Schmidl-Cox and
 /// this search put the burst, and the genie decoded fewer noisy bursts from there than
@@ -458,11 +458,11 @@ fn best_timing(m: &Modem, rxs: &[Vec<f32>], nominal: usize, h: &Header) -> Resul
 /// knee is found; no timing searched decodes a quarter of the noisy bursts; or the
 /// timings that decode reach the edge of their search. Without
 /// noise a link that loses a burst loses it whatever the detector, so its rows would
-/// say nothing about detection. Strong TX tilts do that: -18 dB/octave in wide mode, +24
-/// in narrow mode (narrow mode at ±18 and wide mode at +18 are still measured).
+/// say nothing about detection. In wide mode, pre-emphasis alone with a TX tilt of
+/// +6 dB/octave does that.
 fn link_position(link: &Link, level: u8, ncw: usize) -> Result<(usize, Vec<Option<usize>>), String> {
-    let placed = placed_position(&link.tx, &link.rx, &link.clean(), level, ncw)?;
-    let found = Detector::ALL.iter().map(|&d| link.rx.ofdm.detect_with(d, &placed.noiseless, 0).at).collect();
+    let placed = placed_position(&link.modem, &link.clean(), level, ncw)?;
+    let found = Detector::ALL.iter().map(|&d| link.modem.ofdm.detect_with(d, &placed.noiseless, 0).at).collect();
     Ok((placed.truth, found))
 }
 
@@ -512,11 +512,11 @@ type Recording = (Burst, Vec<f32>);
 
 /// Trial `t` of the trials that place the true position: what it sends and what the
 /// receiver gets over `clean` with noise at `cnr` dB.
-fn position_trial(tx: &Modem, clean: &FmChannelConfig, cnr: f32, level: u8, ncw: usize, t: u32) -> Recording {
+fn position_trial(m: &Modem, clean: &FmChannelConfig, cnr: f32, level: u8, ncw: usize, t: u32) -> Recording {
     let t = POSITION_TRIAL + t;
     let sent = burst(level, ncw, payload_seed(t));
     let cfg = FmChannelConfig { cnr_db: Some(cnr), seed: channel_seed(cnr, t), ..clean.clone() };
-    let rx = transmit(&cfg, &tx.modulate(&sent));
+    let rx = transmit(&cfg, &m.modulate(&sent));
     (sent, rx)
 }
 
@@ -531,8 +531,7 @@ fn position_trial(tx: &Modem, clean: &FmChannelConfig, cnr: f32, level: u8, ncw:
 /// that side of the knee without running the rest: most of the CNRs tried are far from
 /// it.
 fn knee_trials(
-    tx: &Modem,
-    rx: &Modem,
+    m: &Modem,
     clean: &FmChannelConfig,
     level: u8,
     ncw: usize,
@@ -548,8 +547,8 @@ fn knee_trials(
         // Trials `from..to`: whether the genie decodes each, and the trial.
         let run = |from: u32, to: u32| {
             on_every_core(to - from, |t| {
-                let (sent, audio) = position_trial(tx, clean, cnr, level, ncw, from + t);
-                (genie_ok(rx, &audio, at, &sent), (sent, audio))
+                let (sent, audio) = position_trial(m, clean, cnr, level, ncw, from + t);
+                (genie_ok(m, &audio, at, &sent), (sent, audio))
             })
         };
         let mut trials = run(0, knee.probe);
@@ -686,31 +685,31 @@ fn decode_centre(
     Ok((around as f32 + middle * step as f32).round() as usize)
 }
 
-/// Where preamble B of the burst `tx` sends over `clean` would start if the channel did
+/// Where preamble B of the burst `m` sends over `clean` would start if the channel did
 /// not delay it.
-fn nominal_position(tx: &Modem, clean: &FmChannelConfig) -> usize {
-    let p = &tx.ofdm.p;
-    (clean.lead_silence_s * clean.fs) as usize + (tx.leader_symbols() + 1) * p.symbol_len() + p.ncp
+fn nominal_position(m: &Modem, clean: &FmChannelConfig) -> usize {
+    let p = &m.ofdm.p;
+    (clean.lead_silence_s * clean.fs) as usize + (m.leader_symbols() + 1) * p.symbol_len() + p.ncp
 }
 
-/// The true position of a `level` burst of `ncw` codewords that `tx` sends over the
-/// channel `clean`, which is the link's without its noise, and `rx` receives, as [`link_position`] defines it, with
-/// the knee it was placed at and the first noiseless copy. `Err` when the link cannot
-/// be measured.
+/// The true position of a `level` burst of `ncw` codewords that `m` sends and receives
+/// over the channel `clean`, which is the link's without its noise, as
+/// [`link_position`] defines it, with the knee it was placed at and the first noiseless
+/// copy. `Err` when the link cannot be measured.
 ///
 /// Placing it sends up to 256 noisy bursts and decodes each of the last 32 at a
 /// dozen timings, so each link is placed once per process: the result depends only on
-/// the two modems' parameters, the sender's leader, the channel and the burst's layout,
+/// the modem's parameters, its leader, the channel and the burst's layout,
 /// which make the key.
-fn placed_position(tx: &Modem, rx: &Modem, clean: &FmChannelConfig, level: u8, ncw: usize) -> Result<Placed, String> {
+fn placed_position(m: &Modem, clean: &FmChannelConfig, level: u8, ncw: usize) -> Result<Placed, String> {
     type Cell = Arc<OnceLock<Result<Placed, String>>>;
     static PLACED: Mutex<BTreeMap<String, Cell>> = Mutex::new(BTreeMap::new());
     assert_eq!(clean.cnr_db, None, "takes the channel without noise: the placement adds its own");
-    let key = format!("{:?} {:?} {:?} {clean:?} {level} {ncw}", tx.ofdm.p, tx.txdelay, rx.ofdm.p);
+    let key = format!("{:?} {:?} {clean:?} {level} {ncw}", m.ofdm.p, m.txdelay);
     // The map is held only to find the link's cell, so links are placed side by side
     // and a second caller of one link waits for the first.
     let cell = PLACED.lock().unwrap().entry(key).or_default().clone();
-    cell.get_or_init(|| place(tx, rx, clean, level, ncw)).clone()
+    cell.get_or_init(|| place(m, clean, level, ncw)).clone()
 }
 
 /// Where a link's bursts are, from [`placed_position`].
@@ -726,21 +725,21 @@ struct Placed {
 }
 
 /// [`placed_position`], measured.
-fn place(tx: &Modem, rx: &Modem, clean: &FmChannelConfig, level: u8, ncw: usize) -> Result<Placed, String> {
+fn place(m: &Modem, clean: &FmChannelConfig, level: u8, ncw: usize) -> Result<Placed, String> {
     let sent: Vec<Burst> = (0..BEST_TIMING_COPIES).map(|t| burst(level, ncw, payload_seed(t))).collect();
-    let mut rxs: Vec<Vec<f32>> = sent.iter().map(|b| transmit(clean, &tx.modulate(b))).collect();
+    let mut rxs: Vec<Vec<f32>> = sent.iter().map(|b| transmit(clean, &m.modulate(b))).collect();
     let noiseless = |at: usize, what: &str| {
-        let decoded = sent.iter().zip(&rxs).filter(|(b, a)| genie_ok(rx, a, at, b)).count();
+        let decoded = sent.iter().zip(&rxs).filter(|(b, a)| genie_ok(m, a, at, b)).count();
         if decoded < sent.len() {
             return Err(format!("the genie decodes {decoded} of {} noiseless bursts at {what}", sent.len()));
         }
         Ok(())
     };
-    let cleanest = best_timing(rx, &rxs, nominal_position(tx, clean), &sent[0].header)?;
+    let cleanest = best_timing(m, &rxs, nominal_position(m, clean), &sent[0].header)?;
     // Before the noisy trials: a link that loses the burst without noise has no knee.
     noiseless(cleanest, "the cleanest timing")?;
-    let (knee_db, trials) = knee_trials(tx, rx, clean, level, ncw, cleanest, &PLACE_KNEE)?;
-    let truth = decode_centre(rx, &trials, cleanest, &mut BTreeMap::new())?;
+    let (knee_db, trials) = knee_trials(m, clean, level, ncw, cleanest, &PLACE_KNEE)?;
+    let truth = decode_centre(m, &trials, cleanest, &mut BTreeMap::new())?;
     noiseless(truth, "the true position")?;
     Ok(Placed { truth, knee_db, noiseless: rxs.swap_remove(0) })
 }
@@ -762,7 +761,7 @@ fn far_detections(truth: usize, found: &[Option<usize>], tol: usize) -> Vec<Stri
 /// true position), as in the CI tests.
 fn strict_link_position(link: &Link, level: u8, ncw: usize) -> usize {
     let (truth, found) = link_position(link, level, ncw).unwrap_or_else(|e| panic!("{e}"));
-    let far = far_detections(truth, &found, link.rx.ofdm.p.ncp / 2);
+    let far = far_detections(truth, &found, link.modem.ofdm.p.ncp / 2);
     assert!(far.is_empty(), "{}", far.join("; "));
     truth
 }
@@ -978,9 +977,9 @@ fn ctcss_pass(
     let base = ctcss_channel(&FmChannelConfig::by_name(mode).unwrap(), case);
     let clean = FmChannelConfig { cnr_db: None, ..base.clone() };
     // The true position as in `link_position`, which no detector defines.
-    let truth = placed_position(m, m, &clean, level, ncw)?.truth;
+    let truth = placed_position(m, &clean, level, ncw)?.truth;
     // A receiver per detector, as in the main sweep.
-    let receivers: Vec<Arc<Modem>> = Detector::ALL.iter().map(|&d| eval_modem(mode, 0.0, d)).collect();
+    let receivers: Vec<Arc<Modem>> = Detector::ALL.iter().map(|&d| eval_modem(mode, d)).collect();
     let names: Vec<&str> = Detector::ALL.iter().map(|d| d.name()).chain(["genie"]).collect();
     println!(
         "{mode}, {}: decoded bursts out of {trials} with a CTCSS tone, CNR {cnr} dB, at {CTCSS_DEVIATION_HZ:?} Hz \
@@ -1066,7 +1065,7 @@ fn false_detections(m: &Modem, d: Detector, rx: &[f32]) -> (u32, u32) {
 /// fed in 10 ms chunks. The best of three runs, so that a cold cache or a busy core
 /// does not set the figure.
 fn receiver_load(mode: &str, detector: Detector, audio: &[f32]) -> f64 {
-    let m = eval_modem(mode, 0.0, detector);
+    let m = eval_modem(mode, detector);
     let fs = m.fs() as f64;
     let chunk = (fs / 100.0) as usize;
     (0..3)
@@ -1095,7 +1094,10 @@ fn detector_eval() {
     let chan = chan.trim();
     let tx_tilt: f32 = env_or("TX_TILT", 0.0);
     assert!(CHANNELS.contains(&chan), "CHANNEL: unknown channel {chan:?} (one of {})", CHANNELS.join(", "));
-    assert!(tx_tilt.is_finite(), "TX_TILT={tx_tilt}: must be a finite dB/octave");
+    // Refused here rather than as a link that cannot be measured, which only skips rows.
+    for mode in &modes {
+        channel(mode, chan, tx_tilt).check().unwrap_or_else(|e| panic!("TX_TILT={tx_tilt}: {e}"));
+    }
     assert!(ctcss.is_finite() && ctcss >= 0.0, "CTCSS={ctcss}: must be a deviation in Hz, 0 for none");
     let ctcss_trials: u32 = env_or("CTCSS_TRIALS", 10);
     assert!((level as usize) < LEVELS.len(), "LEVEL {level}: levels are 0 to {}", LEVELS.len() - 1);
@@ -1108,7 +1110,7 @@ fn detector_eval() {
         let link = Link::new(mode, chan, tx_tilt).with_ctcss(ctcss);
         // A longer burst would modulate, but its header would not unpack (MAX_NCW) or
         // the modem would never send it (MAX_PAYLOAD_SECONDS): every trial would fail.
-        let max = link.rx.max_ncw(level);
+        let max = link.modem.max_ncw(level);
         assert!(ncw <= max, "NCW {ncw}: a level {level} burst in {mode} mode holds at most {max} codewords");
     }
     let cnr_list = |mode: &str| -> Vec<f32> {
@@ -1138,7 +1140,9 @@ fn detector_eval() {
         cnr_list(mode);
         ctcss_cnr_list(mode);
     }
-    const CSV_HEADER: &str = "mode,channel,tx_tilt,ctcss_dev_hz,level,ncw,cnr_db,trials,detector,hits,bursts";
+    // Not `tx_tilt`: that column, in older files, is a tilt of the sending modem, and the
+    // header check keeps the two apart.
+    const CSV_HEADER: &str = "mode,channel,radio_tx_tilt,ctcss_dev_hz,level,ncw,cnr_db,trials,detector,hits,bursts";
     // Any path the OS accepts, Unicode or not.
     let mut csv = std::env::var_os("CSV").map(|p| {
         let mut f = std::fs::OpenOptions::new()
@@ -1174,7 +1178,7 @@ fn detector_eval() {
     let mut skipped = Vec::new();
     for &mode in &modes {
         let link = Link::new(mode, chan, tx_tilt).with_ctcss(ctcss);
-        let m = &*link.rx;
+        let m = &*link.modem;
         println!("\n{mode}: hits and decoded bursts out of {trials}; paired test against '{REFERENCE}'");
         // A link that loses the noiseless burst skips its bursts, not the whole run.
         let truth = match link_position(&link, level, ncw) {
@@ -1299,7 +1303,7 @@ fn noise_seeds_are_distinct_within_a_run() {
 fn false_detections_counts_a_header_of_any_kind() {
     for mode in OfdmParams::all().map(|p| p.name) {
         let link = Link::matched(mode);
-        let m = &*link.rx;
+        let m = &*link.modem;
         let clean = link.clean();
         let sent = burst(1, 1, payload_seed(0));
         for (what, known, tx) in
@@ -1323,11 +1327,11 @@ fn false_detections_counts_a_header_of_any_kind() {
 fn best_timing_refuses_a_run_at_the_edge_of_the_search() {
     for mode in OfdmParams::all().map(|p| p.name) {
         let link = Link::matched(mode);
-        let m = &*link.rx;
+        let m = &*link.modem;
         let clean = link.clean();
         let sent = burst(1, 1, payload_seed(0));
-        let rxs = vec![transmit(&clean, &link.tx.modulate(&sent))];
-        let cleanest = best_timing(m, &rxs, nominal_position(&link.tx, &clean), &sent.header).unwrap();
+        let rxs = vec![transmit(&clean, &link.modem.modulate(&sent))];
+        let cleanest = best_timing(m, &rxs, nominal_position(m, &clean), &sent.header).unwrap();
         let ncp = m.ofdm.p.ncp;
         // A search centred on the cleanest timing has the run inside it.
         let centred = best_timing(m, &rxs, cleanest, &sent.header);
@@ -1350,11 +1354,11 @@ fn best_timing_refuses_a_run_at_the_edge_of_the_search() {
 #[test]
 fn decode_centre_finds_the_run_from_either_side_and_refuses_one_out_of_reach() {
     let link = Link::matched("wide");
-    let m = &*link.rx;
+    let m = &*link.modem;
     let clean = link.clean();
     let (truth, _) = link_position(&link, 1, 1).unwrap();
     let ncp = m.ofdm.p.ncp;
-    let (_, trials) = knee_trials(&link.tx, m, &clean, 1, 1, truth, &PLACE_KNEE).unwrap();
+    let (_, trials) = knee_trials(m, &clean, 1, 1, truth, &PLACE_KNEE).unwrap();
     // Every start is a multiple of the search's step from the others, so the searches
     // share most of their timings.
     let mut seen = BTreeMap::new();
@@ -1378,8 +1382,7 @@ fn decode_centre_finds_the_run_from_either_side_and_refuses_one_out_of_reach() {
         assert!(err.contains(why), "from {around}: {err}");
     }
     let nowhere = Knee { steps: 2, ..PLACE_KNEE };
-    let err = knee_trials(&link.tx, m, &clean, 1, 1, truth + 10 * ncp, &nowhere)
-        .expect_err("found a knee where nothing decodes");
+    let err = knee_trials(m, &clean, 1, 1, truth + 10 * ncp, &nowhere).expect_err("found a knee where nothing decodes");
     assert!(err.contains("no knee found"), "{err}");
 }
 
@@ -1416,7 +1419,7 @@ fn matched_filter_stays_below_threshold_on_unseen_noise() {
 fn harness_sees_strong_bursts_and_no_false_headers() {
     for mode in OfdmParams::all().map(|p| p.name) {
         let link = Link::matched(mode);
-        let m = &*link.rx;
+        let m = &*link.modem;
         // The channel's delays must not depend on the payload, or noiseless copies
         // could not give the position for every trial.
         let (truth, found) = link_position(&link, 1, 1).unwrap();
@@ -1441,15 +1444,22 @@ fn harness_sees_strong_bursts_and_no_false_headers() {
 }
 
 /// A link the genie cannot decode without noise is refused for that reason, not
-/// measured: here a TX tilt of -18 dB/octave in wide mode, and +24 in narrow mode
-/// (`mismatched_links_still_carry_strong_bursts` shows the links that are measured).
+/// measured: here pre-emphasis alone with a TX tilt of +6 dB/octave in wide mode, and an
+/// IF filter much narrower than the signal in narrow mode, where no tilt the simulator
+/// takes is enough (`mismatched_links_still_carry_strong_bursts` shows the links that are
+/// measured).
 #[test]
 fn link_position_refuses_a_link_the_genie_cannot_decode() {
-    for (mode, tilt) in [("wide", -18.0), ("narrow", 24.0)] {
-        let r = link_position(&Link::new(mode, "matched", tilt), 1, 1);
+    let narrow = Link::matched("narrow");
+    let narrow_if = FmChannelConfig { if_bandwidth_hz: 1_000.0, ..narrow.chan.clone() };
+    for (what, link) in [
+        ("wide tx-pre-only tilt +6", Link::new("wide", "tx-pre-only", 6.0)),
+        ("narrow with a 1 kHz IF filter", Link { chan: narrow_if, ..narrow }),
+    ] {
+        let r = link_position(&link, 1, 1);
         assert!(
             r.as_ref().is_err_and(|e| e.contains("noiseless bursts")),
-            "{mode} tilt {tilt}: not refused as a link the genie cannot decode: {r:?}"
+            "{what}: not refused as a link the genie cannot decode: {r:?}"
         );
     }
 }
@@ -1487,19 +1497,19 @@ fn room_knee_near(placed_db: f32) -> Knee {
 fn room_both_sides(mode: &str, chan: &str, tilt: f32) -> Result<(f32, f32), String> {
     const TRIALS: u32 = 400;
     let link = Link::new(mode, chan, tilt);
-    let m = &*link.rx;
+    let m = &*link.modem;
     let ncp = m.ofdm.p.ncp as isize;
     let clean = link.clean();
-    let placed = placed_position(&link.tx, m, &clean, 1, 1)?;
+    let placed = placed_position(m, &clean, 1, 1)?;
     let truth = placed.truth;
     // The knee from the true position is near the one from the cleanest timing, as a
     // rule: where no CNR near it lands in the band, the whole range is searched.
-    let knee = |knee: &Knee| knee_trials(&link.tx, m, &clean, 1, 1, truth, knee);
+    let knee = |knee: &Knee| knee_trials(m, &clean, 1, 1, truth, knee);
     let (cnr, _) = knee(&room_knee_near(placed.knee_db)).or_else(|_| knee(&ROOM_KNEE))?;
     let offsets: Vec<isize> = (-4..=4).map(|k| k * ncp / 8).collect();
     let res = on_every_core(TRIALS, |t| {
         let sent = burst(1, 1, payload_seed(t));
-        let rx = transmit(&link.trial_channel(cnr, t), &link.tx.modulate(&sent));
+        let rx = transmit(&link.trial_channel(cnr, t), &link.modem.modulate(&sent));
         offsets.iter().map(|&o| genie_ok(m, &rx, (truth as isize + o) as usize, &sent)).collect::<Vec<bool>>()
     });
     let counts: Vec<usize> = (0..offsets.len()).map(|i| res.iter().filter(|r| r[i]).count()).collect();
@@ -1567,6 +1577,15 @@ fn ci_links() -> impl Iterator<Item = (&'static str, f32)> {
     CHANNELS.iter().map(|&c| (c, 0.0)).chain([("matched", -6.0), ("matched", 6.0)])
 }
 
+/// The links below decode with or without their tilt, so nothing else shows that a
+/// link has it.
+#[test]
+fn tx_tilt_reaches_the_links_channel() {
+    for chan in CHANNELS {
+        assert_eq!(Link::new("wide", chan, -3.0).clean().tx_tilt_db_per_octave, -3.0, "{chan}");
+    }
+}
+
 /// Every radio response, and a TX tilt of ±6 dB/octave on the matched response, still
 /// carries a strong burst to the genie and to every detector. The genie check makes a
 /// detector failure here a failure of detection, not of a channel nothing could
@@ -1596,7 +1615,7 @@ fn ctcss_tone_reaches_the_receiver_and_strong_bursts_get_through() {
     for t in 0..2 {
         let cfg = link.trial_channel(25.0, t);
         let tone = cfg.ctcss.clone().expect("the link adds a tone");
-        let tx = link.tx.modulate(&burst(1, 1, payload_seed(t)));
+        let tx = link.modem.modulate(&burst(1, 1, payload_seed(t)));
         let rx = transmit(&cfg, &tx);
         // While the squelch is open: from key-up to the end of the burst.
         let (lead, keyup) = ((cfg.lead_silence_s * cfg.fs) as usize, (cfg.keyup_delay_s * cfg.fs) as usize);
@@ -1626,7 +1645,7 @@ fn matched_filter_keeps_up_with_schmidl_cox_under_ctcss_on_de_emphasised_audio()
     let mode = "narrow";
     let case = ctcss_cases(mode).iter().find(|c| c.name == "de-emphasised audio").unwrap();
     let base = ctcss_channel(&FmChannelConfig::by_name(mode).unwrap(), case);
-    let (sc, mf) = (eval_modem(mode, 0.0, Detector::SchmidlCox), eval_modem(mode, 0.0, Detector::MatchedFilter));
+    let (sc, mf) = (eval_modem(mode, Detector::SchmidlCox), eval_modem(mode, Detector::MatchedFilter));
     let cnr = 20.0;
     // Trial `t` has tone `t`: every standard tone once, at each deviation.
     let res = on_every_core(CTCSS_HZ.len() as u32, |t| {

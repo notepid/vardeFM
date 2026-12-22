@@ -1,7 +1,7 @@
 //! FM radio channel simulator.
 //!
 //! Models what happens to modem audio between two FM radios:
-//! TX audio filtering, pre-emphasis, deviation limiting, the FM modulator, RF noise,
+//! the sending radio's audio tilt, TX audio filtering, pre-emphasis, deviation limiting, the FM modulator, RF noise,
 //! the IF filter, the discriminator (including threshold "clicks" at low signal),
 //! de-emphasis, RX audio filtering, squelch, TX key-up delay, sound-card clock offset,
 //! and optionally a CTCSS tone on the carrier.
@@ -15,6 +15,7 @@ use rand_distr::{Distribution, Normal};
 use std::f32::consts::PI;
 use std::fmt;
 use std::str::FromStr;
+pub use vardefm_dsp::filter::MAX_TILT_DB_PER_OCTAVE;
 use vardefm_dsp::filter::{design_lowpass_fir, fir_complex, resample_cubic, Chain, FirstOrder};
 
 /// Flat fading of the RF carrier: a moving station sees the sum of many reflections
@@ -125,6 +126,17 @@ pub struct FmChannelConfig {
     /// RX de-emphasis time constant in microseconds. A radio whose value differs from
     /// `tx_emphasis_us` passes the modem audio with a tilted response.
     pub rx_emphasis_us: Option<f32>,
+    /// Tilt of the sending radio's audio response in dB per octave, up to
+    /// [`MAX_TILT_DB_PER_OCTAVE`] either way: a mismatch with the receiving radio other
+    /// than one of emphasis. The slope holds across `tx_band` down to 300 Hz and eases
+    /// off over the octave below.
+    ///
+    /// The tilted audio is scaled back to the RMS it had, as an operator sets the drive
+    /// on the signal the radio sends. So the tilt does not change the RMS level into the
+    /// pre-emphasis and the limiter; it does change the peaks, which the limiter clips.
+    /// It acts before both, as a mismatch in the microphone or audio stage does. A
+    /// mismatch after the limiter, in the modulator, is not modelled.
+    pub tx_tilt_db_per_octave: f32,
     /// TX audio passband in Hz.
     pub tx_band: (f32, f32),
     /// RX audio passband in Hz.
@@ -169,6 +181,7 @@ impl FmChannelConfig {
             deviation_hz: 2_500.0,
             tx_emphasis_us: Some(750.0),
             rx_emphasis_us: Some(750.0),
+            tx_tilt_db_per_octave: 0.0,
             tx_band: (300.0, 3_000.0),
             rx_band: (300.0, 3_000.0),
             if_bandwidth_hz: 11_000.0,
@@ -258,6 +271,7 @@ impl FmChannelConfig {
                 return Err(format!("{name} {us:?}: must be a positive time constant"));
             }
         }
+        self.tx_tilt()?;
         if let Some(f) = &self.fading {
             if !(f.doppler_hz.is_finite() && f.doppler_hz >= 0.0 && f.doppler_hz < fs / 2.0) {
                 return Err(format!(
@@ -284,6 +298,32 @@ impl FmChannelConfig {
         }
         Ok(())
     }
+
+    /// The filter of the sending radio's audio tilt, `None` for no tilt.
+    fn tx_tilt(&self) -> Result<Option<Chain>, String> {
+        if self.tx_tilt_db_per_octave == 0.0 {
+            return Ok(None);
+        }
+        // A radio's response does not keep rising (or falling) down to the 20 Hz edge of
+        // a data port, where a tilt would lift what lies below the carriers by tens of dB.
+        let lo = self.tx_band.0.max(TILT_LOW_HZ);
+        Chain::tilt(self.fs, self.tx_tilt_db_per_octave, lo, self.tx_band.1).map(Some).map_err(|e| format!("TX {e}"))
+    }
+}
+
+/// Lowest frequency the TX tilt holds its slope to, Hz.
+const TILT_LOW_HZ: f32 = 300.0;
+
+/// `audio` through `filter`, scaled back to the RMS it had.
+fn at_same_rms(mut filter: Chain, audio: &[f32]) -> Vec<f32> {
+    let mut out: Vec<f32> = audio.iter().map(|&x| filter.process(x)).collect();
+    let power = |v: &[f32]| v.iter().map(|&x| (x as f64).powi(2)).sum::<f64>();
+    let after = power(&out);
+    if after > 0.0 {
+        let g = (power(audio) / after).sqrt() as f32;
+        out.iter_mut().for_each(|x| *x *= g);
+    }
+    out
 }
 
 /// Pass one transmission (audio at `cfg.fs`, full scale = peak deviation) through the channel.
@@ -304,6 +344,8 @@ pub fn transmit(cfg: &FmChannelConfig, audio: &[f32]) -> Vec<f32> {
     // --- Transmitter audio chain ---
     let mut tx_chain = Chain::bandpass4(fs, cfg.tx_band.0, cfg.tx_band.1);
     let mut pre = cfg.tx_emphasis_us.map(|us| FirstOrder::preemphasis(fs, us * 1e-6));
+    let tilted = cfg.tx_tilt().expect("checked above").map(|f| at_same_rms(f, audio));
+    let audio = tilted.as_deref().unwrap_or(audio);
     let mut tx_audio = vec![0f32; total];
     for (i, &x) in audio.iter().enumerate() {
         let mut v = x;
@@ -439,6 +481,75 @@ mod tests {
         let de_only = tilt(None, us) - matched;
         assert!((pre_only - 11.3).abs() < 1.5, "tx pre-emphasis only: {pre_only:+.1} dB");
         assert!((de_only + 11.3).abs() < 1.5, "rx de-emphasis only: {de_only:+.1} dB");
+    }
+
+    /// The wide channel without noise or delays, from a radio that tilts by `tilt`.
+    fn tilted_wide(tilt: f32) -> FmChannelConfig {
+        FmChannelConfig {
+            tx_tilt_db_per_octave: tilt,
+            lead_silence_s: 0.0,
+            keyup_delay_s: 0.0,
+            ..FmChannelConfig::wide()
+        }
+    }
+
+    /// One second of tones at `freqs`, each of amplitude `amp`.
+    fn tones(freqs: &[f32], amp: f32) -> Vec<f32> {
+        let sample = |i: usize| {
+            let t = i as f64 / 48_000.0;
+            // Phases spread by index keep the peaks of the sum low.
+            let tone = |(k, &f): (usize, &f32)| (2.0 * std::f64::consts::PI * f as f64 * t + k as f64 * 2.4).sin();
+            amp * freqs.iter().enumerate().map(tone).sum::<f64>() as f32
+        };
+        (0..48_000).map(sample).collect()
+    }
+
+    /// Tones sent together come out along the slope, which eases off below its 300 Hz
+    /// floor, at the RMS they had.
+    #[test]
+    fn tx_tilt_shapes_tones_by_the_octave_at_the_same_level() {
+        let input = tones(&[100.0, 300.0, 500.0, 1000.0, 4000.0], 0.05);
+        let seg = 24_000..44_000;
+        let rms = |v: &[f32]| (v[seg.clone()].iter().map(|x| x * x).sum::<f32>() / seg.len() as f32).sqrt();
+        let flat = transmit(&tilted_wide(0.0), &input);
+        for slope in [-6.0f32, -3.0, 3.0, 6.0] {
+            let out = transmit(&tilted_wide(slope), &input);
+            let level = |v: &[f32], f: f32| amplitude(v, seg.clone(), f, 48_000.0);
+            let db = |f: f32| 20.0 * (level(&out, f) / level(&flat, f)).log10() as f32;
+            for (f, octaves) in [(500.0, -1.0), (4000.0, 2.0)] {
+                let got = db(f) - db(1000.0);
+                assert!((got - slope * octaves).abs() < 0.7, "{slope} dB/oct at {f} Hz: {got:.2} dB from 1 kHz");
+            }
+            // The full slope would put 100 Hz 1.6 octaves of it from 300 Hz.
+            let below = (db(300.0) - db(100.0)) / slope;
+            assert!((0.3..1.1).contains(&below), "{slope} dB/oct: 100 Hz is {below:.2} octaves' worth from 300 Hz");
+            let change = 20.0 * (rms(&out) / rms(&flat)).log10();
+            assert!(change.abs() < 0.3, "{slope} dB/oct changed the level by {change:.2} dB");
+        }
+    }
+
+    /// Two tones that clip when sent flat stop clipping once a tilt makes one of them
+    /// dominate at the same RMS, so their intermodulation product goes. A tilt after the
+    /// limiter would reshape audio that had already clipped.
+    #[test]
+    fn tx_tilt_acts_before_the_limiter() {
+        let input = tones(&[300.0, 4000.0], 0.6);
+        let product_db = |slope: f32| {
+            let out = transmit(&tilted_wide(slope), &input);
+            let level = |f: f32| amplitude(&out, 24_000..43_200, f, 48_000.0);
+            20.0 * (level(3400.0) / level(300.0).max(level(4000.0))).log10()
+        };
+        let flat = product_db(0.0);
+        assert!(flat > -40.0, "flat: no clipping to compare with ({flat:.1} dB)");
+        for slope in [-6.0, 6.0] {
+            let got = product_db(slope);
+            assert!(got < -60.0, "{slope} dB/oct: 4000 - 2*300 Hz product at {got:.1} dB");
+        }
+    }
+
+    #[test]
+    fn a_tilt_of_silence_is_silence() {
+        assert_eq!(at_same_rms(Chain::tilt(48_000.0, 3.0, 300.0, 3_000.0).unwrap(), &[0.0; 100]), [0.0; 100]);
     }
 
     #[test]
@@ -582,6 +693,9 @@ mod tests {
             FmChannelConfig { clock_offset_ppm: f32::NAN, ..narrow() },
             FmChannelConfig { tx_emphasis_us: Some(0.0), ..narrow() },
             FmChannelConfig { rx_emphasis_us: Some(f32::NAN), ..narrow() },
+            FmChannelConfig { tx_tilt_db_per_octave: 6.5, ..narrow() },
+            FmChannelConfig { tx_tilt_db_per_octave: f32::NAN, ..narrow() },
+            FmChannelConfig { tx_tilt_db_per_octave: 3.0, tx_band: (20.0, 250.0), ..narrow() },
             FmChannelConfig { fading: Some(Fading { doppler_hz: 5.0, k_factor: f32::NAN }), ..narrow() },
             FmChannelConfig { ctcss: tone(24_000.0, 300.0, 0.0), ..narrow() },
             FmChannelConfig { ctcss: tone(100.0, -1.0, 0.0), ..narrow() },
@@ -611,6 +725,8 @@ mod tests {
             FmChannelConfig { clock_offset_ppm: 99_999.0, ..base.clone() },
             FmChannelConfig { clock_offset_ppm: -99_999.0, ..base.clone() },
             FmChannelConfig { clip_level: 1e-6, cnr_db: Some(20.0), ..base.clone() },
+            FmChannelConfig { tx_tilt_db_per_octave: 6.0, ..base.clone() },
+            FmChannelConfig { tx_tilt_db_per_octave: -6.0, ..FmChannelConfig::wide() },
             FmChannelConfig { fs: 8_000.0, if_bandwidth_hz: 7_999.0, deviation_hz: 3_999.0, ..base.clone() },
             FmChannelConfig { fs: 192_000.0, fading: Some(Fading::rayleigh(95_999.0)), ..base.clone() },
         ] {

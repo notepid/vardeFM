@@ -7,6 +7,11 @@ use std::f32::consts::PI;
 /// the state into subnormal numbers, which are very slow on x86 and stay there.
 const FLUSH: f32 = 1e-30;
 
+/// The steepest [`Chain::tilt`], either way. There its shelves merge into a single zero
+/// or pole; past it a shelf spans more than an octave and the slope no longer holds at
+/// the band edges.
+pub const MAX_TILT_DB_PER_OCTAVE: f32 = 6.0;
+
 /// Second-order IIR section (transposed direct form II).
 #[derive(Clone, Debug)]
 pub struct Biquad {
@@ -105,6 +110,73 @@ impl Chain {
             c.biquads.push(Biquad::highpass(fs, f, q));
         }
         c
+    }
+
+    /// A response that rises by `db_per_octave` (falls, if negative) from `lo` to `hi`
+    /// Hz. It levels off over about an octave below `lo`, but keeps rising (or falling)
+    /// for one to two octaves above `hi`, where the last shelf ends. Its gain keeps the
+    /// power of a signal with a flat spectrum from `lo` to `hi`.
+    ///
+    /// Built from one first-order shelf per octave, each stepping the gain by
+    /// `db_per_octave`, so the slope ripples by a fraction of a dB around the target.
+    ///
+    /// `Err` past [`MAX_TILT_DB_PER_OCTAVE`] either way, for a band that is not rising
+    /// and above 0, and for one whose last shelf would reach fs/2.
+    pub fn tilt(fs: f32, db_per_octave: f32, lo: f32, hi: f32) -> Result<Self, String> {
+        if !(-MAX_TILT_DB_PER_OCTAVE..=MAX_TILT_DB_PER_OCTAVE).contains(&db_per_octave) {
+            return Err(format!(
+                "tilt {db_per_octave} dB/octave: must be from -{MAX_TILT_DB_PER_OCTAVE} to {MAX_TILT_DB_PER_OCTAVE}"
+            ));
+        }
+        if !(lo > 0.0 && lo < hi && hi < fs / 2.0) {
+            return Err(format!("tilt from {lo} to {hi} Hz: must be above 0, rising and below fs/2"));
+        }
+        let mut c = Self::new();
+        if db_per_octave == 0.0 {
+            return Ok(c);
+        }
+        // Bilinear prewarp: the analog frequency that lands on `f` Hz after the transform.
+        let warp = |f: f32| 2.0 * fs * (PI * f / fs).tan();
+        let step = 10f32.powf(db_per_octave.abs() / 20.0);
+        let octaves = (hi / lo).log2().ceil() as i32;
+        // The prewarp diverges at fs/2, so the last shelf must end clear of it.
+        let top = lo * 2f32.powi(octaves) * step;
+        if top >= 0.49 * fs {
+            return Err(format!(
+                "tilt of {db_per_octave} dB/octave from {lo} to {hi} Hz: needs a shelf up to {top:.0} Hz, \
+                 too near fs/2 ({} Hz)",
+                fs / 2.0
+            ));
+        }
+        // One extra shelf past each edge, so the slope holds all the way to `lo` and `hi`.
+        let corners: Vec<(f32, f32)> = (-1..=octaves)
+            .map(|k| {
+                let f = lo * 2f32.powi(k);
+                let (lower, upper) = (warp(f), warp(f * step));
+                // H(s) = (1 + s/wz) / (1 + s/wp): rising when the zero sits below the pole.
+                if db_per_octave > 0.0 {
+                    (lower, upper)
+                } else {
+                    (upper, lower)
+                }
+            })
+            .collect();
+        // Mean power gain over `lo..hi` on a fine linear grid; the prewarp makes the
+        // analog response at warp(f) the digital response at f.
+        const GRID: usize = 512;
+        let power = (0..GRID)
+            .map(|i| {
+                let w = warp(lo + (hi - lo) * (i as f32 + 0.5) / GRID as f32);
+                corners.iter().map(|&(wz, wp)| (1.0 + (w / wz).powi(2)) / (1.0 + (w / wp).powi(2))).product::<f32>()
+            })
+            .sum::<f32>()
+            / GRID as f32;
+        let gain = power.sqrt().recip();
+        for (i, &(wz, wp)) in corners.iter().enumerate() {
+            let g = if i == 0 { gain } else { 1.0 };
+            c.first.push(FirstOrder::from_analog(fs, g, g / wz, 1.0, 1.0 / wp));
+        }
+        Ok(c)
     }
 
     /// 4th-order Butterworth lowpass.
@@ -286,6 +358,58 @@ mod tests {
         for i in 0..20 * 48_000 {
             assert!(c.process(0.0).classify() != std::num::FpCategory::Subnormal, "output, sample {i}");
             assert!(c.biquads.iter().all(|b| ok(b.z1) && ok(b.z2)) && c.first.iter().all(|f| ok(f.z)), "sample {i}");
+        }
+    }
+
+    #[test]
+    fn tilt_has_its_slope_across_the_band_and_keeps_a_flat_signals_power() {
+        let fs = 48_000.0;
+        let db = |c: &Chain, freq: f32| {
+            let mut c = c.clone();
+            20.0 * tone_gain(&mut |x| c.process(x), freq, fs).log10()
+        };
+        for (lo, hi) in [(300.0, 3000.0), (300.0, 7000.0)] {
+            for slope in [-6.0, -3.0, 3.0, 6.0] {
+                let c = Chain::tilt(fs, slope, lo, hi).unwrap();
+                // In eighth-octave steps: within 0.5 dB of the slope from 422 Hz to 6 kHz,
+                // within 1 dB out to the band edges.
+                let at_1k = db(&c, 1000.0);
+                let steps = (8.0 * (hi / lo).log2()).floor() as i32;
+                for freq in (0..=steps).map(|k| lo * 2f32.powf(k as f32 / 8.0)) {
+                    let want = slope * (freq / 1000.0f32).log2();
+                    let got = db(&c, freq) - at_1k;
+                    let tol = if (422.0..=6000.0).contains(&freq) { 0.5 } else { 1.0 };
+                    assert!(
+                        (got - want).abs() < tol,
+                        "{lo}..{hi} {slope} dB/oct at {freq} Hz: {got:.2} dB, want {want:.2}"
+                    );
+                }
+                // Equal tones spread evenly over the band keep their total power.
+                let n = 32;
+                let power = (0..n)
+                    .map(|i| 10f32.powf(db(&c, lo + (hi - lo) * (i as f32 + 0.5) / n as f32) / 10.0))
+                    .sum::<f32>()
+                    / n as f32;
+                let power_db = 10.0 * power.log10();
+                assert!(power_db.abs() < 0.3, "{lo}..{hi} {slope} dB/oct: power {power_db:.2} dB");
+            }
+        }
+        assert!(Chain::tilt(fs, 0.0, 300.0, 3000.0).unwrap().first.is_empty());
+    }
+
+    #[test]
+    fn tilt_refuses_slopes_and_bands_it_cannot_hold() {
+        for (slope, lo, hi) in [
+            (f32::NAN, 300.0, 3000.0),
+            (f32::INFINITY, 300.0, 3000.0),
+            (6.5, 300.0, 3000.0),
+            (-7.0, 300.0, 3000.0),
+            (3.0, 0.0, 3000.0),
+            (3.0, 3000.0, 300.0),
+            (3.0, 300.0, f32::NAN),
+            (6.0, 300.0, 20_000.0),
+        ] {
+            assert!(Chain::tilt(48_000.0, slope, lo, hi).is_err(), "{slope} dB/octave from {lo} to {hi} Hz accepted");
         }
     }
 

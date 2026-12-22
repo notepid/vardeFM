@@ -489,6 +489,14 @@ fn start_refuses_a_doppler_at_or_above_fs_over_2() {
 }
 
 #[test]
+fn start_refuses_a_tilt_the_simulator_does_not_model() {
+    let cfg = SimPairConfig { a_port: 0, b_port: 0, verbose: false, tx_tilt: 7.0, ..SimPairConfig::default() };
+    let err = SimPair::start(cfg).err().expect("started with a tilt of 7 dB/octave");
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    assert!(err.to_string().contains("TX tilt"), "{err}");
+}
+
+#[test]
 fn start_refuses_a_keyup_not_shorter_than_txdelay() {
     for (keyup_s, txdelay_s) in [(0.1, 0.1), (f32::INFINITY, 0.1), (f32::NAN, 0.1), (0.05, f32::NAN)] {
         let cfg =
