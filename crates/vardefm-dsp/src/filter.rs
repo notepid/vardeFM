@@ -126,9 +126,9 @@ impl Chain {
     /// the bad input lasts, plus the filter's own ringing.
     ///
     /// State that is not finite reaches the output within a few samples, so one check here
-    /// does for all sections. A check in every section would make the filters 40 to 60 % slower.
-    /// The reset must clear both values of a biquad: after a huge finite sample, one left
-    /// over would keep it overflowing and ringing for good.
+    /// does for all sections. A check in every section would make the filters 30 to 40 % slower
+    /// on a Raspberry Pi 4. The reset must clear both values of a biquad: after a huge finite
+    /// sample, one left over would keep it overflowing and ringing for good.
     #[inline]
     pub fn process(&mut self, mut x: f32) -> f32 {
         for f in &mut self.first {
