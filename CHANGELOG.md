@@ -35,6 +35,13 @@ sooner.
   `FmChannelConfig::check` refuses a channel that `transmit` cannot simulate; the CLI
   and `SimPair::start` call it before the first burst. Simulator only: nothing on the
   air changes. (#114, #126)
+- **TX tilt in the FM channel simulator.** `FmChannelConfig::tx_tilt_db_per_octave`
+  tilts the sending radio's audio by -6 to 6 dB/octave ahead of the pre-emphasis and the
+  limiter, at the audio's own RMS level. `vardefm sim`, `sweep` and `sim-pair` take it
+  as `--tx-tilt`; unlike `--tilt`, it does not change the modem. `detector_eval` uses it
+  for `TX_TILT`, where it built a second modem before, and its CSV column is now
+  `radio_tx_tilt`. Simulator only: nothing on the air changes. `SimPairConfig` has a new
+  field, `tx_tilt`.
 - **The receiver reports detections it gives up.** A frame the detector finds but
   whose header fails its LDPC decode or CRC, or that cannot be demodulated, comes out
   as an `RxMiss` with its start sample, the stage that failed, the header's pilot SNR

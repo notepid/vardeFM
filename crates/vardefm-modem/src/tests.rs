@@ -594,7 +594,7 @@ fn a_non_finite_sample_does_not_hide_a_burst() {
     }
 }
 
-/// A link, its channel, and the audio of a level 1 burst sent on it.
+/// A link's channel, and the audio of a level 1 burst sent on it.
 struct Link {
     name: &'static str,
     chan: FmChannelConfig,
@@ -615,24 +615,20 @@ impl Link {
 }
 
 /// The matched link of `mode`, and links whose audio response differs from the one the
-/// sender shaped its audio for: emphasis at one end only, and a sender tilted
-/// 6 dB/octave off.
+/// sender shaped its audio for: emphasis at one end only, and a sending radio
+/// that tilts it by 6 dB/octave.
 fn links(mode: &str) -> Vec<Link> {
     let us = FmChannelConfig::narrow().tx_emphasis_us;
     let base = FmChannelConfig::by_name(mode).unwrap();
     let links = [
-        ("matched", base.clone(), 0.0),
-        ("tx-pre-only", FmChannelConfig { tx_emphasis_us: us, rx_emphasis_us: None, ..base.clone() }, 0.0),
-        ("rx-de-only", FmChannelConfig { tx_emphasis_us: None, rx_emphasis_us: us, ..base.clone() }, 0.0),
-        ("tilt -6", base.clone(), -6.0),
-        ("tilt +6", base, 6.0),
+        ("matched", base.clone()),
+        ("tx-pre-only", FmChannelConfig { tx_emphasis_us: us, rx_emphasis_us: None, ..base.clone() }),
+        ("rx-de-only", FmChannelConfig { tx_emphasis_us: None, rx_emphasis_us: us, ..base.clone() }),
+        ("tilt -6", FmChannelConfig { tx_tilt_db_per_octave: -6.0, ..base.clone() }),
+        ("tilt +6", FmChannelConfig { tx_tilt_db_per_octave: 6.0, ..base }),
     ];
-    let sent = |tilt: f32| {
-        let mut p = OfdmParams::by_name(mode).unwrap();
-        p.tilt_db_per_octave += tilt;
-        Modem::new(p, 0.15).modulate(&burst(1, 1, 0))
-    };
-    links.into_iter().map(|(name, chan, tilt)| Link { name, chan, audio: sent(tilt) }).collect()
+    let audio = Modem::new(OfdmParams::by_name(mode).unwrap(), 0.15).modulate(&burst(1, 1, 0));
+    links.into_iter().map(|(name, chan)| Link { name, chan, audio: audio.clone() }).collect()
 }
 
 fn link<'a>(links: &'a [Link], name: &str) -> &'a Link {
@@ -645,11 +641,11 @@ fn is_at(rx_modem: &Modem, at: usize, want: usize) -> bool {
 }
 
 /// A link whose audio response differs from the one the sender shaped its audio for
-/// (emphasis at one end only, or a sender tilted 6 dB/octave off) still has its burst
-/// found, and where the matched link's is. Detection's filters move the Schmidl-Cox
-/// plateau with the audio's tilt, and preamble B used to be looked for only one cyclic
-/// prefix either side of it: the two wide links that tilt down were never found without
-/// noise, and narrow with the sender tilted down was one sample from that.
+/// (emphasis at one end only, or a sending radio that tilts it by 6 dB/octave) still has
+/// its burst found, and where the matched link's is. Detection's filters move the
+/// Schmidl-Cox plateau with the audio's tilt: looked for only one cyclic prefix either
+/// side of it, preamble B is not found on the two wide links that tilt down, even
+/// without noise.
 #[test]
 fn mismatched_links_are_detected_where_the_matched_link_is() {
     for mode in ["narrow", "wide"] {
@@ -671,8 +667,8 @@ fn mismatched_links_are_detected_where_the_matched_link_is() {
     }
 }
 
-/// The two wide links whose audio tilts down are found 2 dB above the sensitivity knee
-/// too. Their plateau mostly puts preamble B more than a cyclic prefix late, so it has
+/// The two wide links whose audio tilts down are found a little above their sensitivity
+/// knee too. Their plateau mostly puts preamble B more than a cyclic prefix late, so it has
 /// to reach the higher correlation asked for out there, and noise lowers what it
 /// reaches: a threshold much above what keeps other plateaus out would lose these links
 /// again.

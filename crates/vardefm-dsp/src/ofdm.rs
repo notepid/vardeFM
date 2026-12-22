@@ -27,8 +27,8 @@ const MIN_PREAMBLE_CORR: f32 = 0.3;
 ///
 /// The plateau is found on the detection band's filtered audio
 /// ([`OfdmParams::detect_band_hz`]), and its middle moves with the filters' delay and
-/// with the audio's tilt: on a noiseless channel it puts preamble B from 0.8 prefixes
-/// early (wide, sender tilted 6 dB/octave up) to 1.6 late (wide, sender tilted
+/// with the audio's tilt: on a noiseless channel it puts preamble B from 0.7 prefixes
+/// early (wide, sender tilted 6 dB/octave up) to 1.4 late (wide, sender tilted
 /// 6 dB/octave down), and noise spreads that further. Within one prefix, the two wide
 /// links whose audio tilts down (de-emphasis on receive only, a sender tilted
 /// 6 dB/octave down) were not found without noise.
@@ -42,9 +42,11 @@ const FINE_TIMING_SPAN_NCP: usize = 3;
 /// that reaches [`MIN_PREAMBLE_CORR`]: such a pick then hides the frame that follows.
 ///
 /// It sits between two things measured in the simulator: the most a place that is not
-/// preamble B reached at such a plateau (0.41), and what preamble B itself reaches out
-/// there near the sensitivity knee, where noise lowers it (below this in at most 5.5%
-/// of the bursts on the worst link).
+/// preamble B reached at such a plateau (0.43), and what preamble B itself reaches out
+/// there near the sensitivity knee, where noise lowers it. At 5 dB CNR in narrow mode and
+/// 7 dB in wide it is below this in at most 3 % of the bursts, except on the wide link
+/// whose sender tilts 6 dB/octave down: up to 22.5 % there, where that link is still
+/// below its own knee, and 2 % at 9 dB.
 ///
 /// At a frame, the shoulder of preamble B's own peak passes this out there when the
 /// peak is just within one prefix, so a place out there must also beat the best within

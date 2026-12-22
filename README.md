@@ -104,6 +104,7 @@ vardefm sim-pair --cnr 18 --ppm -40 --record wavs
 | `--mode narrow\|wide` | mic/speaker audio or 9600 data port |
 | `--cnr <dB>` | carrier-to-noise ratio (omit for no noise) |
 | `--fading <spec>` | flat fading of a mobile or portable path: `rayleigh:<Doppler Hz>` or `rician:<Doppler Hz>:<K dB>`, Doppler below 24 kHz (fs/2); `--cnr` is then the mean CNR. Each transmission fades independently, which is only realistic above a few Hz of Doppler (fades much shorter than a burst); the squelch stays open through fades |
+| `--tx-tilt <dB/oct>` | tilt of the sending radio's audio response, -6 to 6 dB/octave: a mismatch between the two radios, at the audio's own RMS level |
 | `--ppm <n>` | sound-card clock error |
 | `--keyup <s>`, `--txdelay <s>` | radio key-up time and the modem's leader (must be longer) |
 | `--a-port`, `--b-port` | command ports (data = +1); defaults 8300 and 8310 |
@@ -145,7 +146,8 @@ vardefm rx-wav --mode narrow --mod qpsk --in recording.wav
 Useful options: `--txdelay` (leader length; it must exceed the radio's key-up time),
 `--tilt=<dB/oct>`, `--rms <level>`, and on the receiving commands `--detector mf` to
 find bursts with the matched filter instead of Schmidl-Cox. `sim` and `sweep` also take
-`--fading <spec>` (as for `sim-pair`). Set `VARDEFM_DUMP=1` to print per-carrier SNR.
+`--fading <spec>` and `--tx-tilt <dB/oct>` (as for `sim-pair`); `--tilt` instead changes
+the modem at both ends. Set `VARDEFM_DUMP=1` to print per-carrier SNR.
 
 ### Tests
 

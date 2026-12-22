@@ -37,6 +37,9 @@ pub struct SimPairConfig {
     pub ppm: f32,
     /// Radio key-up delay in seconds.
     pub keyup_s: f32,
+    /// Tilt of the sending radio's audio response in dB/octave (both directions), as
+    /// [`FmChannelConfig::tx_tilt_db_per_octave`].
+    pub tx_tilt: f32,
     /// Leader before each burst (must exceed `keyup_s`).
     pub txdelay_s: f32,
     pub seed: u64,
@@ -67,6 +70,7 @@ impl Default for SimPairConfig {
             fading: None,
             ppm: 0.0,
             keyup_s: 0.05,
+            tx_tilt: 0.0,
             txdelay_s: 0.1,
             seed: 1,
             speed: 1.0,
@@ -105,6 +109,21 @@ fn shared_modem(cfg: &SimPairConfig, params: OfdmParams) -> Arc<Modem> {
     Arc::new(Modem::new(params, cfg.txdelay_s).with_detector(cfg.detector))
 }
 
+impl SimPairConfig {
+    /// The FM channel between two stations; `None` for an unknown mode.
+    fn channel(&self) -> Option<FmChannelConfig> {
+        Some(FmChannelConfig {
+            cnr_db: self.cnr_db,
+            fading: self.fading,
+            clock_offset_ppm: self.ppm,
+            keyup_delay_s: self.keyup_s,
+            tx_tilt_db_per_octave: self.tx_tilt,
+            lead_silence_s: 0.0,
+            ..FmChannelConfig::by_name(&self.mode)?
+        })
+    }
+}
+
 impl SimPair {
     pub fn start(cfg: SimPairConfig) -> io::Result<Self> {
         let params = OfdmParams::by_name(&cfg.mode)
@@ -131,14 +150,7 @@ impl SimPair {
         if cfg.keyup_s.partial_cmp(&cfg.txdelay_s) != Some(std::cmp::Ordering::Less) {
             return invalid("txdelay must be longer than the key-up delay");
         }
-        let channel = FmChannelConfig {
-            cnr_db: cfg.cnr_db,
-            fading: cfg.fading,
-            clock_offset_ppm: cfg.ppm,
-            keyup_delay_s: cfg.keyup_s,
-            lead_silence_s: 0.0,
-            ..FmChannelConfig::by_name(&cfg.mode).unwrap()
-        };
+        let channel = cfg.channel().expect("a mode the modem knows has a channel");
         if let Err(e) = channel.check() {
             return invalid(&e);
         }
@@ -462,6 +474,24 @@ mod tests {
             let modem = shared_modem(&cfg, OfdmParams::narrow());
             assert_eq!(modem.ofdm.detector(), detector);
         }
+    }
+
+    #[test]
+    fn the_channel_carries_every_link_setting() {
+        let fading = Some(Fading::rayleigh(20.0));
+        let cfg = SimPairConfig {
+            mode: "wide".into(),
+            cnr_db: Some(12.0),
+            fading,
+            ppm: 30.0,
+            keyup_s: 0.08,
+            tx_tilt: -4.0,
+            ..SimPairConfig::default()
+        };
+        let c = cfg.channel().unwrap();
+        assert_eq!((c.cnr_db, c.fading, c.clock_offset_ppm), (Some(12.0), fading, 30.0));
+        assert_eq!((c.keyup_delay_s, c.tx_tilt_db_per_octave, c.lead_silence_s), (0.08, -4.0, 0.0));
+        assert_eq!(c.deviation_hz, FmChannelConfig::wide().deviation_hz);
     }
 
     /// A miss is logged at the time its preamble A arrived, even when the station's

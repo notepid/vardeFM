@@ -98,6 +98,10 @@ enum Cmd {
         /// Flat fading: rayleigh:<doppler Hz> or rician:<doppler Hz>:<K dB> (CNR is then the mean)
         #[arg(long)]
         fading: Option<Fading>,
+        /// Tilt of the sending radio's audio response in dB/octave, -6 to 6: a mismatch
+        /// between the radios (--tilt changes the modem at both ends instead)
+        #[arg(long, default_value_t = 0.0, allow_negative_numbers = true)]
+        tx_tilt: f32,
     },
     /// BER table over CNR for every modulation
     Sweep {
@@ -115,6 +119,10 @@ enum Cmd {
         /// Flat fading: rayleigh:<doppler Hz> or rician:<doppler Hz>:<K dB> (CNR is then the mean)
         #[arg(long)]
         fading: Option<Fading>,
+        /// Tilt of the sending radio's audio response in dB/octave, -6 to 6: a mismatch
+        /// between the radios (--tilt changes the modem at both ends instead)
+        #[arg(long, default_value_t = 0.0, allow_negative_numbers = true)]
+        tx_tilt: f32,
     },
     /// Write test frames to a WAV file (play it into a radio)
     TxWav {
@@ -279,6 +287,9 @@ enum Cmd {
         /// Flat fading: rayleigh:<doppler Hz> or rician:<doppler Hz>:<K dB> (CNR is then the mean; each transmission fades independently)
         #[arg(long)]
         fading: Option<Fading>,
+        /// Tilt of the sending radio's audio response in dB/octave, -6 to 6 (both directions)
+        #[arg(long, default_value_t = 0.0, allow_negative_numbers = true)]
+        tx_tilt: f32,
         /// Simulated seconds per real second (0 = as fast as possible)
         #[arg(long, default_value_t = 1.0)]
         speed: f64,
@@ -305,6 +316,70 @@ enum Cmd {
         #[arg(long, default_value_t = 0.5)]
         hop_margin: f64,
     },
+}
+
+impl Cmd {
+    /// The simulated FM channel of the sim and sweep commands (without a CNR for sweep,
+    /// which sets each point's); `None` for the others.
+    fn sim_channel(&self) -> Option<FmChannelConfig> {
+        let (modem, cnr_db, ppm, keyup, fading, tx_tilt) = match self {
+            Cmd::Sim { modem, cnr, ppm, keyup, fading, tx_tilt, .. } => (modem, *cnr, ppm, keyup, fading, tx_tilt),
+            Cmd::Sweep { modem, ppm, keyup, fading, tx_tilt, .. } => (modem, None, ppm, keyup, fading, tx_tilt),
+            _ => return None,
+        };
+        Some(FmChannelConfig {
+            cnr_db,
+            fading: *fading,
+            clock_offset_ppm: *ppm,
+            keyup_delay_s: *keyup,
+            tx_tilt_db_per_octave: *tx_tilt,
+            ..FmChannelConfig::by_name(&modem.mode).unwrap_or_else(|| die("unknown mode"))
+        })
+    }
+
+    /// The configuration of the sim-pair command; `None` for the others.
+    fn into_sim_pair(self) -> Option<SimPairConfig> {
+        let Cmd::SimPair {
+            mode,
+            cnr,
+            ppm,
+            keyup,
+            txdelay,
+            seed,
+            fading,
+            tx_tilt,
+            speed,
+            host,
+            a_port,
+            b_port,
+            record,
+            digi,
+            hop_margin,
+            det,
+        } = self
+        else {
+            return None;
+        };
+        Some(SimPairConfig {
+            mode,
+            cnr_db: cnr,
+            fading,
+            ppm,
+            keyup_s: keyup,
+            tx_tilt,
+            txdelay_s: txdelay,
+            seed,
+            speed,
+            host,
+            a_port,
+            b_port,
+            record: record.map(Into::into),
+            detector: det.detector,
+            verbose: true,
+            digis: digi_calls(digi, vardefm_modem::MAX_DIGIS),
+            hop_margin_s: checked_hop_margin(hop_margin),
+        })
+    }
 }
 
 /// The leader must outlast the key-up delay, or the receiver misses every preamble.
@@ -360,24 +435,22 @@ fn raw_rate(ofdm: &Ofdm, m: Modulation, nsym: usize) -> f32 {
 
 fn main() {
     let cli = Cli::parse();
+    let channel = cli.cmd.sim_channel();
     match cli.cmd {
-        Cmd::Sim { modem, det, cnr, frames, ppm, keyup, fading } => {
+        Cmd::Sim { modem, det, cnr, frames, ppm, keyup, fading, tx_tilt } => {
             let (ofdm, m) = modem.build_rx(&det);
-            let mut cfg = FmChannelConfig::by_name(&modem.mode).unwrap();
-            cfg.cnr_db = cnr;
-            cfg.fading = fading;
-            cfg.clock_offset_ppm = ppm;
-            cfg.keyup_delay_s = keyup;
+            let cfg = channel.expect("sim has a channel");
             check_keyup(keyup, modem.txdelay);
             cfg.check().unwrap_or_else(|e| die(&e));
             let st = run_sim(&ofdm, m, modem.symbols, modem.txdelay, &cfg, frames);
             println!(
-                "mode={} mod={} cnr={} ppm={} fading={}  raw={:.0} bit/s",
+                "mode={} mod={} cnr={} ppm={} fading={} tx_tilt={}  raw={:.0} bit/s",
                 modem.mode,
                 m.name(),
                 cnr.map_or("none".into(), |c| format!("{c} dB")),
                 ppm,
                 fading.map_or("none".into(), |f| f.to_string()),
+                tx_tilt,
                 raw_rate(&ofdm, m, modem.symbols)
             );
             println!(
@@ -388,26 +461,22 @@ fn main() {
                 st.snr_sum / st.snr_n.max(1) as f32
             );
         }
-        Cmd::Sweep { modem, det, frames, ppm, keyup, fading } => {
+        Cmd::Sweep { modem, det, frames, ppm, keyup, fading, tx_tilt } => {
             let (ofdm, _) = modem.build_rx(&det);
             let cnrs = [6.0, 8.0, 10.0, 12.0, 15.0, 20.0, 25.0, 30.0, 40.0];
-            let base = FmChannelConfig {
-                fading,
-                clock_offset_ppm: ppm,
-                keyup_delay_s: keyup,
-                ..FmChannelConfig::by_name(&modem.mode).unwrap()
-            };
+            let base = channel.expect("sweep has a channel");
             check_keyup(keyup, modem.txdelay);
             let cfgs = cnrs.map(|c| FmChannelConfig { cnr_db: Some(c), ..base.clone() });
             for cfg in &cfgs {
                 cfg.check().unwrap_or_else(|e| die(&e));
             }
             println!(
-                "mode={} symbols/frame={} ppm={} fading={} frames/point={}",
+                "mode={} symbols/frame={} ppm={} fading={} tx_tilt={} frames/point={}",
                 modem.mode,
                 modem.symbols,
                 ppm,
                 fading.map_or("none".into(), |f| f.to_string()),
+                tx_tilt,
                 frames
             );
             print!("{:>8} {:>8}", "mod", "raw b/s");
@@ -510,51 +579,18 @@ fn main() {
             radio_cmds::monitor(audio_in.as_deref(), in_channel, &mode, det.detector).unwrap_or_else(|m| die(&m))
         }
         Cmd::Decode { mode, input, det } => radio_cmds::decode(&input, &mode, det.detector).unwrap_or_else(|m| die(&m)),
-        Cmd::SimPair {
-            mode,
-            cnr,
-            ppm,
-            keyup,
-            txdelay,
-            seed,
-            fading,
-            speed,
-            host,
-            a_port,
-            b_port,
-            record,
-            digi,
-            hop_margin,
-            det,
-        } => {
-            let digis = digi_calls(digi, vardefm_modem::MAX_DIGIS);
-            let cfg = SimPairConfig {
-                mode,
-                cnr_db: cnr,
-                fading,
-                ppm,
-                keyup_s: keyup,
-                txdelay_s: txdelay,
-                seed,
-                speed,
-                host,
-                a_port,
-                b_port,
-                record: record.map(Into::into),
-                detector: det.detector,
-                verbose: true,
-                digis,
-                hop_margin_s: checked_hop_margin(hop_margin),
-            };
+        cmd @ Cmd::SimPair { .. } => {
+            let cfg = cmd.into_sim_pair().expect("sim-pair has a configuration");
             let sp = SimPair::start(cfg.clone()).unwrap_or_else(|e| die(&e.to_string()));
             println!(
-                "sim-pair: {} mode, CNR {}, fading {}, {} ppm, key-up {} s, speed {}x, detector {}",
+                "sim-pair: {} mode, CNR {}, fading {}, TX tilt {} dB/octave, {} ppm, key-up {} s, speed {}x, detector {}",
                 cfg.mode,
-                cnr.map_or("none".into(), |c| format!("{c} dB")),
-                fading.map_or("none".into(), |f| f.to_string()),
-                ppm,
-                keyup,
-                speed,
+                cfg.cnr_db.map_or("none".into(), |c| format!("{c} dB")),
+                cfg.fading.map_or("none".into(), |f| f.to_string()),
+                cfg.tx_tilt,
+                cfg.ppm,
+                cfg.keyup_s,
+                cfg.speed,
                 cfg.detector
             );
             for (name, (c, d)) in ["A", "B"].iter().zip(sp.addrs) {
@@ -630,6 +666,30 @@ mod tests {
     #[test]
     fn cli_definition_is_valid() {
         Cli::command().debug_assert();
+    }
+
+    /// Every channel option of sim and sweep reaches the channel the command runs on.
+    #[test]
+    fn sim_and_sweep_options_reach_their_channel() {
+        let shared = ["--mode", "wide", "--ppm=-20", "--keyup", "0.3", "--fading", "rayleigh:20", "--tx-tilt", "-3"];
+        for (cmd, own, cnr) in [("sim", &["--cnr", "12.5"][..], Some(12.5)), ("sweep", &[], None)] {
+            let args = ["vardefm", cmd].into_iter().chain(shared).chain(own.iter().copied());
+            let c = Cli::try_parse_from(args).unwrap().cmd.sim_channel().unwrap();
+            assert_eq!((c.cnr_db, c.clock_offset_ppm, c.keyup_delay_s), (cnr, -20.0, 0.3), "{cmd}");
+            assert_eq!((c.fading, c.tx_tilt_db_per_octave), (Some(Fading::rayleigh(20.0)), -3.0), "{cmd}");
+            assert_eq!(c.deviation_hz, FmChannelConfig::wide().deviation_hz, "{cmd}");
+        }
+    }
+
+    /// Every channel option of sim-pair reaches the configuration it starts with.
+    #[test]
+    fn sim_pair_options_reach_its_configuration() {
+        let args = ["vardefm", "sim-pair", "--mode", "wide", "--cnr", "12.5", "--ppm=-20", "--keyup", "0.3"];
+        let more = ["--txdelay", "0.4", "--fading", "rayleigh:20", "--tx-tilt", "-3"];
+        let c = Cli::try_parse_from(args.into_iter().chain(more)).unwrap().cmd.into_sim_pair().unwrap();
+        assert_eq!((c.mode.as_str(), c.cnr_db, c.ppm), ("wide", Some(12.5), -20.0));
+        assert_eq!((c.keyup_s, c.txdelay_s), (0.3, 0.4));
+        assert_eq!((c.fading, c.tx_tilt), (Some(Fading::rayleigh(20.0)), -3.0));
     }
 
     /// The detector `args` (after `vardefm`) choose, for every command that takes one.
