@@ -7,6 +7,19 @@ use std::f32::consts::PI;
 /// the state into subnormal numbers, which are very slow on x86 and stay there.
 const FLUSH: f32 = 1e-30;
 
+/// The filter state `z`, or zero when it is tiny (see [`FLUSH`]) or not finite. A NaN
+/// or infinite input would otherwise stay in the state for good; this way the output
+/// is bad only while the bad input lasts, plus the filter's own ringing.
+#[inline]
+fn settle(z: f32) -> f32 {
+    // NaN fails the comparison, so it is zeroed too.
+    if z.abs() >= FLUSH && z.is_finite() {
+        z
+    } else {
+        0.0
+    }
+}
+
 /// Second-order IIR section (transposed direct form II).
 #[derive(Clone, Debug)]
 pub struct Biquad {
@@ -41,14 +54,8 @@ impl Biquad {
     #[inline]
     pub fn process(&mut self, x: f32) -> f32 {
         let y = self.b0 * x + self.z1;
-        self.z1 = self.b1 * x - self.a1 * y + self.z2;
-        self.z2 = self.b2 * x - self.a2 * y;
-        if self.z1.abs() < FLUSH {
-            self.z1 = 0.0;
-        }
-        if self.z2.abs() < FLUSH {
-            self.z2 = 0.0;
-        }
+        self.z1 = settle(self.b1 * x - self.a1 * y + self.z2);
+        self.z2 = settle(self.b2 * x - self.a2 * y);
         y
     }
 }
@@ -182,10 +189,7 @@ impl FirstOrder {
     #[inline]
     pub fn process(&mut self, x: f32) -> f32 {
         let y = self.b0 * x + self.z;
-        self.z = self.b1 * x - self.a1 * y;
-        if self.z.abs() < FLUSH {
-            self.z = 0.0;
-        }
+        self.z = settle(self.b1 * x - self.a1 * y);
         y
     }
 }
@@ -286,6 +290,30 @@ mod tests {
         for i in 0..20 * 48_000 {
             assert!(c.process(0.0).classify() != std::num::FpCategory::Subnormal, "output, sample {i}");
             assert!(c.biquads.iter().all(|b| ok(b.z1) && ok(b.z2)) && c.first.iter().all(|f| ok(f.z)), "sample {i}");
+        }
+    }
+
+    /// A NaN or infinite sample does not stay in a filter: once its ringing has died
+    /// away, the filter passes a tone as a fresh one does.
+    #[test]
+    fn filters_recover_from_bad_input() {
+        let fs = 48_000.0;
+        let mut emphasis = Chain::new();
+        emphasis.push_first_order(FirstOrder::preemphasis(fs, 750e-6));
+        emphasis.push_first_order(FirstOrder::deemphasis(fs, 750e-6));
+        for (name, fresh) in [("bandpass", Chain::bandpass4(fs, 20.0, 7000.0)), ("emphasis", emphasis)] {
+            for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+                let (mut a, mut b) = (fresh.clone(), fresh.clone());
+                b.process(bad);
+                for _ in 0..48_000 {
+                    b.process(0.0);
+                }
+                let want = tone_gain(&mut |x| a.process(x), 1000.0, fs);
+                let got = tone_gain(&mut |x| b.process(x), 1000.0, fs);
+                assert!((got - want).abs() < 1e-4, "{name} after {bad}: 1 kHz gain {got}, fresh {want}");
+                // `tone_gain` takes a maximum, which skips NaN.
+                assert!(b.process(0.1).is_finite(), "{name} after {bad}: output not finite");
+            }
         }
     }
 
