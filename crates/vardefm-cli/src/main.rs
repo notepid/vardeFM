@@ -90,7 +90,7 @@ enum Cmd {
         #[arg(long, default_value_t = 10)]
         frames: usize,
         /// Receiver sound-card clock error in ppm
-        #[arg(long, default_value_t = 0.0)]
+        #[arg(long, default_value_t = 0.0, allow_hyphen_values = true)]
         ppm: f32,
         /// Simulated radio key-up time, seconds
         #[arg(long, default_value_t = 0.05)]
@@ -107,7 +107,8 @@ enum Cmd {
         det: DetectorArg,
         #[arg(long, default_value_t = 5)]
         frames: usize,
-        #[arg(long, default_value_t = 0.0)]
+        /// Receiver sound-card clock error in ppm
+        #[arg(long, default_value_t = 0.0, allow_hyphen_values = true)]
         ppm: f32,
         /// Simulated radio key-up time, seconds
         #[arg(long, default_value_t = 0.05)]
@@ -630,6 +631,17 @@ mod tests {
     #[test]
     fn cli_definition_is_valid() {
         Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn ppm_takes_a_negative_value() {
+        for cmd in ["sim", "sweep", "sim-pair"] {
+            let cli = Cli::try_parse_from(["vardefm", cmd, "--ppm", "-20"]).unwrap_or_else(|e| panic!("{cmd}: {e}"));
+            let (Cmd::Sim { ppm, .. } | Cmd::Sweep { ppm, .. } | Cmd::SimPair { ppm, .. }) = cli.cmd else {
+                panic!("{cmd} takes no --ppm");
+            };
+            assert_eq!(ppm, -20.0, "{cmd}");
+        }
     }
 
     /// The detector `args` (after `vardefm`) choose, for every command that takes one.
