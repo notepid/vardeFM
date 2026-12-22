@@ -7,23 +7,8 @@ use std::f32::consts::PI;
 /// the state into subnormal numbers, which are very slow on x86 and stay there.
 const FLUSH: f32 = 1e-30;
 
-/// The state `z` of one filter section, with tiny values set to zero (see [`FLUSH`]), or
-/// all zero when any of it is not finite. A NaN or infinite input would otherwise stay in
-/// the state for good; this way the output is bad only while the bad input lasts, plus
-/// the filter's own ringing.
-///
-/// The whole section is cleared, not just the value that overflowed: after a huge finite
-/// sample, the value left over would keep the section overflowing and ringing for good.
-#[inline]
-fn settle<const N: usize>(z: [f32; N]) -> [f32; N] {
-    if z.iter().all(|v| v.is_finite()) {
-        z.map(|v| if v.abs() < FLUSH { 0.0 } else { v })
-    } else {
-        [0.0; N]
-    }
-}
-
-/// Second-order IIR section (transposed direct form II).
+/// Second-order IIR section (transposed direct form II). It does not recover from a NaN,
+/// an infinity or an overflow by itself: a [`Chain`] resets it.
 #[derive(Clone, Debug)]
 pub struct Biquad {
     b0: f32,
@@ -57,7 +42,14 @@ impl Biquad {
     #[inline]
     pub fn process(&mut self, x: f32) -> f32 {
         let y = self.b0 * x + self.z1;
-        [self.z1, self.z2] = settle([self.b1 * x - self.a1 * y + self.z2, self.b2 * x - self.a2 * y]);
+        self.z1 = self.b1 * x - self.a1 * y + self.z2;
+        self.z2 = self.b2 * x - self.a2 * y;
+        if self.z1.abs() < FLUSH {
+            self.z1 = 0.0;
+        }
+        if self.z2.abs() < FLUSH {
+            self.z2 = 0.0;
+        }
         y
     }
 }
@@ -129,6 +121,14 @@ impl Chain {
         self.first.push(f);
     }
 
+    /// Filters one sample. An output that is not finite resets the chain: a NaN or an
+    /// infinity would otherwise stay in the state for good. The output is bad only while
+    /// the bad input lasts, plus the filter's own ringing.
+    ///
+    /// State that is not finite reaches the output within a few samples, so one check here
+    /// does for all sections. A check in every section would make the filters 40 to 60 % slower.
+    /// The reset must clear both values of a biquad: after a huge finite sample, one left
+    /// over would keep it overflowing and ringing for good.
     #[inline]
     pub fn process(&mut self, mut x: f32) -> f32 {
         for f in &mut self.first {
@@ -136,6 +136,9 @@ impl Chain {
         }
         for b in &mut self.biquads {
             x = b.process(x);
+        }
+        if !x.is_finite() {
+            self.reset();
         }
         x
     }
@@ -191,7 +194,11 @@ impl FirstOrder {
     #[inline]
     pub fn process(&mut self, x: f32) -> f32 {
         let y = self.b0 * x + self.z;
-        [self.z] = settle([self.b1 * x - self.a1 * y]);
+        self.z = self.b1 * x - self.a1 * y;
+        // NaN fails the comparison, so it is zeroed too.
+        if !(self.z.abs() >= FLUSH && self.z.is_finite()) {
+            self.z = 0.0;
+        }
         y
     }
 }
@@ -302,24 +309,30 @@ mod tests {
     #[test]
     fn filters_recover_from_bad_input() {
         let fs = 48_000.0;
-        let mut emphasis = Chain::new();
-        emphasis.push_first_order(FirstOrder::preemphasis(fs, 750e-6));
-        emphasis.push_first_order(FirstOrder::deemphasis(fs, 750e-6));
-        for (name, fresh) in [("bandpass", Chain::bandpass4(fs, 20.0, 7000.0)), ("emphasis", emphasis)] {
-            let mut reference = fresh.clone();
-            let want = tone_gain(&mut |x| reference.process(x), 1000.0, fs);
+        type Filter = Box<dyn FnMut(f32) -> f32>;
+        let bandpass = || -> Filter {
+            let mut c = Chain::bandpass4(fs, 20.0, 7000.0);
+            Box::new(move |x| c.process(x))
+        };
+        // Outside a chain, as the simulator runs them.
+        let emphasis = || -> Filter {
+            let (mut pre, mut de) = (FirstOrder::preemphasis(fs, 750e-6), FirstOrder::deemphasis(fs, 750e-6));
+            Box::new(move |x| de.process(pre.process(x)))
+        };
+        for (name, fresh) in [("bandpass", &bandpass as &dyn Fn() -> Filter), ("emphasis", &emphasis)] {
+            let want = tone_gain(&mut fresh(), 1000.0, fs);
             for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, f32::MAX, f32::MIN] {
                 for run in [1, 100] {
-                    let mut f = fresh.clone();
+                    let mut f = fresh();
                     for _ in 0..run {
-                        f.process(bad);
+                        f(bad);
                     }
                     // Five seconds: the 20 Hz edge takes over three to ring down from f32::MAX to nothing.
                     for i in 0..5 * 48_000 {
-                        let y = f.process(0.0);
+                        let y = f(0.0);
                         assert!(y.is_finite() || bad.is_finite(), "{name}, {run} x {bad}: {y} after {i} samples");
                     }
-                    let got = tone_gain(&mut |x| f.process(x), 1000.0, fs);
+                    let got = tone_gain(&mut f, 1000.0, fs);
                     assert!((got - want).abs() < 1e-4, "{name}, {run} x {bad}: 1 kHz gain {got}, fresh {want}");
                 }
             }

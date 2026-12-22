@@ -9,8 +9,7 @@ pub mod qam;
 pub use num_complex::Complex32;
 
 /// A received sample beyond this is a glitch: full scale is 1. An IIR filter rings after
-/// one, the louder the larger the sample, and that can hide or pass for a signal. So the
-/// receive filters do not take one.
+/// one, and that can hide a signal or pass for one. So the receive filters do not take one.
 pub const MAX_SAMPLE: f32 = 4.0;
 
 /// The EIA CTCSS tones, Hz.

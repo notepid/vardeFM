@@ -331,8 +331,9 @@ mod tests {
                 d.push(&[bad]);
                 d.push(&vec![0.0; 480]);
                 assert!(d.busy(), "{}: {bad} does not read busy", p.name);
-                d.push(&vec![0.0; FS as usize]);
-                assert!(!d.busy(), "{}: still busy a second after {bad}", p.name);
+                // Without the detector's own reset, the ringing after 1e38 would still read busy here.
+                d.push(&vec![0.0; 210 * 48]);
+                assert!(!d.busy(), "{}: still busy 220 ms after {bad}", p.name);
                 d.push(&tone(0.3, 0.1));
                 assert!(d.busy(), "{}: deaf after {bad}", p.name);
             }
