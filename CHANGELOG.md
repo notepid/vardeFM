@@ -57,6 +57,11 @@ sooner.
   channel ended, held back until the channel is clear. Not a host line:
   host-protocol clients see no change. Not in the C API's reports; its log callback
   gets the lines. `Link::take_waits` and `Station::take_waits` hand them out. (#125)
+- **`Ofdm::demodulate_header`**: demodulates a burst's header with the header's channel
+  fit (see Changed). `Ofdm::demodulate` keeps the smoothed estimate. (#14)
+- **`Chain::chebyshev_highpass`**, a Chebyshev type I highpass, to simulate a voice
+  radio's steep CTCSS filter. `header_estimator_eval` takes one after the channel
+  (`RX_HP`). (#14)
 
 ### Changed
 - `Receiver::push` and `Station::rx_audio` return `Vec<RxEvent>`, a burst or a
@@ -82,6 +87,23 @@ sooner.
   burst. The turnaround counts from decoding, so replies now start that much sooner
   after the other station's burst. The burst format is unchanged, and older versions
   work at the other end. (#117)
+- **Headers decode about 1.7 dB lower.** The receiver estimated the channel for the header
+  from preamble B alone, one symbol, and the header limited level 0 in both modes. The
+  header's estimate is now a low-order fit across carriers to preamble B and the pilots
+  of every header symbol, after removing the timing slope found by a coherent search.
+  In the channel simulator, 10 % of headers fail at about 2.0 dB CNR in narrow mode
+  (was 3.7) and 4.1 dB in wide mode (was 5.9), now below level 0's codewords, and the
+  error curve is much steeper. Measured in the simulator only. A radio whose CTCSS
+  high-pass is steep just below the lowest carrier bends the channel there faster
+  than the fit follows, and gains less: behind an 8th-order Chebyshev high-pass at
+  330 Hz, 10 % of narrow-mode headers fail at about 2.3 dB (was 3.75). Receiver only:
+  on-air compatible. (#14)
+- **A `miss` line for a header that failed to decode reports about 1 dB more SNR**
+  for the same audio (`RxMiss::snr_db`). The SNR counts the noise of the channel
+  estimate, and the header's fit adds less of it than the estimate from preamble B
+  did. The SNR of decoded bursts is unchanged. (#14)
+- **`Ofdm::new` also panics with no more pilots than the header fit's order (4).**
+  The built-in modes have 9 (narrow) and 12 (wide). (#14)
 
 ### Fixed
 - **No more "audio input/output error: A buffer underrun or overrun occurred."** On

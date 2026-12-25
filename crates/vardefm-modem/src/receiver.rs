@@ -304,7 +304,7 @@ impl Receiver {
                 }
                 #[cfg(test)]
                 HEADER_DECODES.with(|n| n.set(n.get() + 1));
-                let decoded = match m.ofdm.demodulate(&self.buf, b, hdr_syms) {
+                let decoded = match m.ofdm.demodulate_header(&self.buf, b, hdr_syms) {
                     None => Err((MissStage::Demodulate, None)),
                     Some(f) => match m.decode_header(&f) {
                         Some(h) => Ok((h, f)),

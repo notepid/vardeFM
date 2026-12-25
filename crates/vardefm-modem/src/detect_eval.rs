@@ -176,7 +176,7 @@ pub(crate) fn burst(level: u8, ncw: usize, seed: u32) -> Burst {
 
 /// The header of the burst whose preamble B starts at `b`, if it decodes.
 pub(crate) fn header_at(m: &Modem, rx: &[f32], b: usize) -> Option<Header> {
-    m.ofdm.demodulate(rx, b, m.header_symbols()).and_then(|f| m.decode_header(&f)?.known())
+    m.ofdm.demodulate_header(rx, b, m.header_symbols()).and_then(|f| m.decode_header(&f)?.known())
 }
 
 /// Whether the burst at `b`, whose header `h` has decoded, is the one sent: header
@@ -831,7 +831,7 @@ pub(crate) fn env_or<T: std::str::FromStr>(name: &str, default: T) -> T {
 
 /// Environment variable `name`, or `None` when unset. A value that is not Unicode
 /// stops the run rather than reading as unset.
-fn env_var(name: &str) -> Option<String> {
+pub(crate) fn env_var(name: &str) -> Option<String> {
     match std::env::var(name) {
         Ok(v) => Some(v),
         Err(std::env::VarError::NotPresent) => None,
@@ -1054,7 +1054,7 @@ fn false_detections(m: &Modem, d: Detector, rx: &[f32]) -> (u32, u32) {
     // It ends: `detect_with` checks that a detection resumes past where it searched from.
     while let Some(b) = found.at {
         dets += 1;
-        if m.ofdm.demodulate(rx, b, m.header_symbols()).and_then(|f| m.decode_header(&f)).is_some() {
+        if m.ofdm.demodulate_header(rx, b, m.header_symbols()).and_then(|f| m.decode_header(&f)).is_some() {
             headers += 1;
         }
         found = m.ofdm.detect_with(d, rx, found.resume);
@@ -1650,7 +1650,7 @@ fn matched_filter_keeps_up_with_schmidl_cox_under_ctcss_on_de_emphasised_audio()
 
 /// Where bursts start to decode, the matched filter decodes all but at most one of what
 /// the genie decodes; a threshold of 0.6 fails this. In `detector_eval` (200 trials)
-/// Schmidl-Cox misses 27, 3 and 11 of the genie's bursts at these points.
+/// Schmidl-Cox misses 27, 3 and 13 of the genie's bursts at these points.
 #[test]
 fn matched_filter_holds_its_sensitivity_where_bursts_start_to_decode() {
     let mf = Detector::ALL.iter().position(|&d| d == Detector::MatchedFilter).unwrap();
