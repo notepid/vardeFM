@@ -103,7 +103,7 @@ vardefm sim-pair --cnr 18 --ppm -40 --record wavs
 |---|---|
 | `--mode narrow\|wide` | mic/speaker audio or 9600 data port |
 | `--cnr <dB>` | carrier-to-noise ratio (omit for no noise) |
-| `--fading <spec>` | flat fading of a mobile or portable path: `rayleigh:<Doppler Hz>` or `rician:<Doppler Hz>:<K dB>`; `--cnr` is then the mean CNR. Each transmission fades independently, which is only realistic above a few Hz of Doppler (fades much shorter than a burst); the squelch stays open through fades |
+| `--fading <spec>` | flat fading of a mobile or portable path: `rayleigh:<Doppler Hz>` or `rician:<Doppler Hz>:<K dB>`, Doppler below 24 kHz (fs/2); `--cnr` is then the mean CNR. Each transmission fades independently, which is only realistic above a few Hz of Doppler (fades much shorter than a burst); the squelch stays open through fades |
 | `--ppm <n>` | sound-card clock error |
 | `--keyup <s>`, `--txdelay <s>` | radio key-up time and the modem's leader (must be longer) |
 | `--a-port`, `--b-port` | command ports (data = +1); defaults 8300 and 8310 |
@@ -113,10 +113,13 @@ vardefm sim-pair --cnr 18 --ppm -40 --record wavs
 | `--digi <call>` | put a digipeater between A and B (repeat for up to 2); A and B then hear only their neighbours |
 | `--hop-margin <s>` | extra wait per digipeater on A and B (default 0.5, at most 10) |
 
-It prints one line per transmission and per reception:
+It prints one line per transmission and per reception, and one for each wait the
+link chooses before a burst of its own:
 ```
-   20.97s B->A Data       64QAM 2/3 cw  7  1338 B (resent    0) retry 0 air 2.09 s
-   23.08s A rx Data       cw  7/7  SNR  17.6 dB
+    6.00s A wait  1.20 s: let the called station speak first
+    6.08s B->A Data       64QAM 2/3 cw 24  4608 B (resent    0) retry 0 air 2.53 s
+    8.61s A rx Data       cw 24/24 SNR  17.1 dB
+    8.62s B wait  1.20 s: expecting answer
 ```
 
 ### Measuring the modem

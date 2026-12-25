@@ -198,8 +198,8 @@ impl Dead {
                         on_air = Some(OnAir { key, wait: after_tx_s });
                         Some(now)
                     }
-                    Phase::Wait { deadline, .. } => {
-                        e.wait_until = deadline;
+                    Phase::Wait { deadline, recheck, .. } => {
+                        e.wait_until = deadline.max(recheck);
                         Some(now)
                     }
                     Phase::Idle => Some(now),
@@ -216,7 +216,7 @@ impl Dead {
 
     /// A connect attempt whose ConnectReqs went out has ended (#86): a late ConnectAck gets
     /// a Disc. `on_air`: the wait after the ConnectReq on the air, if one is. Otherwise
-    /// `wait_until`: when the next ConnectReq was due, as the last one's wait runs until then.
+    /// `wait_until`: when the next ConnectReq could go, as the last one's wait runs until then.
     pub(crate) fn on_connect_end(
         &mut self,
         now: f64,

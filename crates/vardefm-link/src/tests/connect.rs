@@ -6,24 +6,27 @@ use super::*;
 fn connect_to_absent_station_gives_up() {
     let mut net = Net::new(4, 0.0, 0.0);
     net.nodes[1].dead = true;
-    net.nodes[0].node.link.connect(0.0, "LA1AAA", "LA2BBB-1", &[]).unwrap();
+    net.connect(0, "LA1AAA", "LA2BBB-1", &[]);
     let t = net.run_until(60.0, |n| n.nodes[0].node.link.is_idle());
     assert!(t < 25.0, "took {t} s");
     assert_eq!(net.nodes[0].events, vec![LinkEvent::Disconnected]);
+    net.settle(60.0);
 }
 
 #[test]
 fn not_listening_or_wrong_call_is_ignored() {
     let mut net = Net::new(5, 0.0, 0.0);
     net.nodes[1].node.link.set_listen(false);
-    net.nodes[0].node.link.connect(0.0, "LA1AAA", "LA2BBB-1", &[]).unwrap();
+    net.connect(0, "LA1AAA", "LA2BBB-1", &[]);
     net.run_until(60.0, |n| n.nodes[0].node.link.is_idle());
     assert!(net.nodes[1].events.is_empty());
+    net.settle(60.0);
 
     let mut net = Net::new(6, 0.0, 0.0);
-    net.nodes[0].node.link.connect(0.0, "LA1AAA", "LA9ZZZ", &[]).unwrap();
+    net.connect(0, "LA1AAA", "LA9ZZZ", &[]);
     net.run_until(60.0, |n| n.nodes[0].node.link.is_idle());
     assert!(net.nodes[1].events.is_empty());
+    net.settle(60.0);
 }
 
 /// B (LA2BBB-1) on its own, listening.
@@ -58,8 +61,8 @@ fn connect_request_must_arrive_as_its_path_says() {
 #[test]
 fn connect_ack_must_name_our_request() {
     let mut net = Net::new(41, 0.0, 0.0);
+    net.connect(A, "LA1AAA", "LA2BBB-1", &["LA3DDD"]);
     let link = &mut net.nodes[A].node.link;
-    link.connect(0.0, "LA1AAA", "LA2BBB-1", &via(&["LA3DDD"])).unwrap();
     let State::Connecting { session, .. } = &link.state else { panic!("not connecting") };
     let id = *session;
     // The header is the called station's, through one digipeater. The payload is not ours.
@@ -168,7 +171,7 @@ fn caller_does_not_join_a_session_it_hears() {
     // C's random generator is set so that a random pick alone would give it A and B's
     // id: C would then take their Data as LA9ZZZ's answer and break their session.
     let mut net = Net::new(5, 0.0, 0.0);
-    net.nodes[A].node.link.connect(0.0, "LA1AAA", "LA2BBB-1", &[]).unwrap();
+    net.connect(A, "LA1AAA", "LA2BBB-1", &[]);
     let State::Connecting { session: id, .. } = net.nodes[A].node.link.state else { panic!("not connecting") };
     let mut peer = Peer {
         name: "C".into(),
@@ -187,8 +190,8 @@ fn caller_does_not_join_a_session_it_hears() {
 
     net.run_until(60.0, |n| n.both_connected());
     let (to_b, to_a) = (data(3000, 1), data(3000, 2));
-    net.nodes[A].node.link.send_data(&to_b);
-    net.nodes[b].node.link.send_data(&to_a);
+    net.write(A, &to_b);
+    net.write(b, &to_a);
     // Every poll draws from the generator, so set it just before the pick. The seed is
     // one with which a caller that has heard nothing picks A and B's id.
     let unaware_pick = |seed| {
@@ -200,7 +203,7 @@ fn caller_does_not_join_a_session_it_hears() {
     };
     let seed = (0..10_000).find(|&s| unaware_pick(s) == id).expect("no seed picks the id");
     net.nodes[c].node.link.rng = Prng::new(seed);
-    net.nodes[c].node.link.connect(net.now, "LA5CCC", "LA9ZZZ", &[]).unwrap();
+    net.connect(c, "LA5CCC", "LA9ZZZ", &[]);
     let State::Connecting { session, .. } = net.nodes[c].node.link.state else { panic!("not connecting") };
     assert_ne!(session, id, "C took the id of the session it hears");
 
@@ -232,16 +235,15 @@ fn call_colliding_with_a_session_on_air_does_not_join_it() {
     net.nodes[c].node.link.set_mycalls(vec!["LA5CCC".into()]);
     net.hears = (0..3).map(|to| (0..3).map(|from| to != from).collect()).collect();
 
-    net.nodes[A].node.link.connect(0.0, "LA1AAA", "LA2BBB-1", &[]).unwrap();
+    net.connect(A, "LA1AAA", "LA2BBB-1", &[]);
     net.run_until(60.0, |n| n.both_connected());
     let State::Connected(s) = &net.nodes[A].node.link.state else { panic!("A not connected") };
     let id = s.id;
     let (to_b, to_a) = (data(3000, 1), data(3000, 2));
-    net.nodes[A].node.link.send_data(&to_b);
-    net.nodes[b].node.link.send_data(&to_a);
-    let link = &mut net.nodes[c].node.link;
-    link.connect(net.now, "LA5CCC", "LA9ZZZ", &[]).unwrap();
-    let State::Connecting { session, .. } = &mut link.state else { panic!("C not connecting") };
+    net.write(A, &to_b);
+    net.write(b, &to_a);
+    net.connect(c, "LA5CCC", "LA9ZZZ", &[]);
+    let State::Connecting { session, .. } = &mut net.nodes[c].node.link.state else { panic!("C not connecting") };
     *session = id;
 
     net.run_until(400.0, |n| n.nodes[A].host_rx.len() >= to_a.len() && n.nodes[b].host_rx.len() >= to_b.len());
@@ -311,14 +313,14 @@ fn lost_connect_ack_rarely_leaves_a_half_open_session() {
     for seed in 0..100 {
         let mut net = Net::new(seed, 0.25, 0.0);
         let b = net.b();
-        net.nodes[A].node.link.connect(0.0, "LA1AAA", "LA2BBB-1", &[]).unwrap();
+        net.connect(A, "LA1AAA", "LA2BBB-1", &[]);
         let gave_up = |n: &Net| n.has(A, &LinkEvent::Disconnected);
         net.run_until(120.0, |n| n.nodes[n.b()].node.link.is_connected() || gave_up(n));
         if gave_up(&net) {
             continue; // B never heard a request: nothing half open.
         }
         let banner = data(500, seed);
-        net.nodes[b].node.link.send_data(&banner);
+        net.write(b, &banner);
         net.run_until(400.0, |n| n.nodes[A].host_rx.len() >= banner.len() || gave_up(n));
         if gave_up(&net) && net.nodes[b].node.link.is_connected() {
             half_open.push(seed);
@@ -359,7 +361,7 @@ fn another_callers_request_does_not_disturb_a_data_retry() {
     b.send_data(&data(500, 1));
     assert_eq!(next_tx(&mut b, &mut t), Kind::Data);
     let State::Connected(s) = &b.state else { panic!("not connected") };
-    let Phase::Wait { deadline, retry: true } = s.phase else { panic!("not waiting to retry: {:?}", s.phase) };
+    let Phase::Wait { deadline, retry: true, .. } = s.phase else { panic!("not waiting to retry: {:?}", s.phase) };
     b.on_burst((t + deadline) / 2.0, &connect_burst(Kind::ConnectReq, 9, ("LA5CCC", "LA9ZZZ"), &[], false, 0));
     t = (t + deadline) / 2.0;
     assert_eq!(next_tx(&mut b, &mut t), Kind::Data);

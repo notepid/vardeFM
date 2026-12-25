@@ -5,8 +5,8 @@
 //! covers it):
 //! - per level, the codeword error rate (CER), with the sent header as channel
 //!   training, as `Receiver::step` decodes the payload once the header has decoded;
-//! - per mode and drive, the header error rate (HER): the header decoded from
-//!   preamble B alone, as `Receiver::step` does first. The header is coded and
+//! - per mode and drive, the header error rate (HER): the header decoded with
+//!   `Ofdm::demodulate_header`, as `Receiver::step` does first. The header is coded and
 //!   modulated the same at every level, but `Modem::modulate` scales the whole
 //!   burst to its level's drive (`Modem::tx_rms`), so the header of a high level
 //!   goes out quieter. One point per mode and drive covers it, measured on
@@ -25,10 +25,11 @@
 //! `HEADER_REFERENCE_SNR_DB`) agrees within `HEADER_LEVEL_TOLERANCE_DB` at every
 //! drive.
 //!
-//! A burst decodes only if both its header and its codewords do. At level 0's drive
-//! the header's point lies above level 0's, so there the header limits a burst, and
-//! its curve is far shallower than any level's: at level 1's point a few per cent of
-//! headers still fail.
+//! A burst decodes only if both its header and its codewords do. At every drive the
+//! header's point lies below the codewords' of the levels sent at it (about 1 dB
+//! below level 0's), so the codewords, not the header, limit a burst. Its curve
+//! falls by about 2.5 times per 0.25 dB around the point, shallower than level 0's
+//! (4 to 100 times), so near level 0's point a few in a thousand headers still fail.
 //!
 //! The codewords decode in the first pass only, without the later passes of
 //! `Modem::decode_payload_passes` that the receiver runs at 16QAM and 64QAM
@@ -51,9 +52,8 @@
 //!
 //! `perf/levels.toml` holds, per mode and drive, the CNR at which the HER crosses
 //! 10 % and, per mode and level, the CNR at which the CER does. `level_gate` fails
-//! when a point has moved by more than its margin (`GATE_MARGIN_DB`, `HEADER_MARGIN_DB` for the
-//! shallower header curve): the rate must be below 10 % that far above the point and
-//! above 10 % that far below. Each point decodes `GATE_BURSTS` bursts
+//! when a point has moved by more than `GATE_MARGIN_DB`: the rate must be below 10 %
+//! that far above the point and above 10 % that far below. Each point decodes `GATE_BURSTS` bursts
 //! of up to `CODEWORDS` codewords, or `HEADERS_PER_BURST` times as many headers.
 //! Results do not depend on the number of threads. They may differ in the last bits
 //! between platforms whose maths libraries round `ln`, `cos` or `powf` differently,
@@ -80,15 +80,11 @@ use vardefm_dsp::prng::Prng;
 
 /// Error rate at which a point is recorded and gated.
 const TARGET_RATE: f32 = 0.1;
-/// The gate measures this far either side of a level's recorded point, dB.
+/// The gate measures this far either side of a recorded point, dB. The header's curve,
+/// the shallowest, falls by a factor of about 2.5 over it, so the gate's header rate
+/// sits about 7 sigma (0.75 %) or more below 10 % above the point, and about 13 sigma
+/// or more above it below.
 const GATE_MARGIN_DB: f32 = 0.25;
-/// ... and this far for the header. Its curve falls only by about a factor of 1.5
-/// per 0.25 dB around the point, so at `GATE_MARGIN_DB` the gate's rate above the
-/// point would sit about 3 to 5 sigma (0.75 %) below 10 %, too near for a sample
-/// that is not a replay. At 0.35 dB, on the recorded grids, it sits about 4.5 to 6
-/// sigma below (least at wide mode's level 0 drive), and the rate below the point
-/// 8 sigma or more above.
-const HEADER_MARGIN_DB: f32 = 0.35;
 /// Bursts per point of the gate. With 4 codewords per burst (2 at narrow level 0),
 /// the binomial sigma at 10 % CER is 1.5 % (2.1 %). That takes codewords as
 /// independent, which they are not quite: the interleaver spreads each codeword
@@ -121,9 +117,8 @@ const ALL_TARGETS: &str = "h,0,1,2,3,4,5,6";
 /// Codewords per burst, or fewer where a level's burst holds fewer (2 at narrow
 /// level 0).
 const CODEWORDS: usize = 4;
-/// Headers measured for each burst of a level. The header's shallow curve needs
-/// more decisions than a level's: 1600 per gate point put sigma at 0.75 %. Header
-/// trials send bursts of one codeword, so they are cheap.
+/// Headers measured for each burst of a level: 1600 per gate point put sigma at
+/// 0.75 %. Header trials send bursts of one codeword, so they are cheap.
 const HEADERS_PER_BURST: u32 = 16;
 
 /// Seed of the header fields that header trials draw, mixed with the trial.
@@ -235,14 +230,6 @@ impl Target {
         }
     }
 
-    /// How far either side of the recorded point the gate measures, dB.
-    fn margin(self) -> f32 {
-        match self {
-            Target::Header(_) => HEADER_MARGIN_DB,
-            Target::Level(_) => GATE_MARGIN_DB,
-        }
-    }
-
     /// `HER` or `CER`, for output.
     fn rate_name(self) -> &'static str {
         match self {
@@ -341,7 +328,7 @@ impl<'a> Case<'a> {
 
 /// The burst that trial `t` sends: `ncw` codewords of payload at `level`, under
 /// [`trial_header`].
-fn trial_burst(level: u8, ncw: usize, t: u32) -> Burst {
+pub(crate) fn trial_burst(level: u8, ncw: usize, t: u32) -> Burst {
     Burst { header: trial_header(level, ncw, t), ..burst(level, ncw, payload_seed(t)) }
 }
 
@@ -375,7 +362,7 @@ fn trial_header(level: u8, ncw: usize, t: u32) -> Header {
 /// `None` when the grid does not bracket the target. A waterfall bends down in log
 /// scale, so the chord lies below it and the crossing comes out slightly low; on
 /// the recorded grids the bias is well inside the gate's margin.
-fn crossing(grid: &[f32], rates: &[f32], target: f32) -> Option<f32> {
+pub(crate) fn crossing(grid: &[f32], rates: &[f32], target: f32) -> Option<f32> {
     let i = rates.windows(2).position(|w| w[0] >= target && w[1] < target)?;
     let (x0, x1, y0, y1) = (grid[i], grid[i + 1], rates[i], rates[i + 1]);
     let t =
@@ -484,7 +471,7 @@ fn sweep(case: &Case, start: i32, bursts: u32) -> (Point, i32) {
     // on few bursts, so its crossing can be off by more than the grid allows, and
     // `fine_grid` moves the grid until it carries the gate. A grid that cannot stops
     // the run here, not after the whole sweep.
-    let margin = case.target.margin();
+    let margin = GATE_MARGIN_DB;
     let measured = fine_grid(c * 4 + 2, 4.0, FINE_STEPS, TARGET_RATE, margin, |g| case.rate(g, 0, bursts));
     let (grid, rates, cnr_db) = measured.unwrap_or_else(|(grid, rates)| {
         panic!("{label}: the fine grid {grid:?} does not carry the gate: {rate_name} {rates:?}")
@@ -550,11 +537,9 @@ fn level_sweep() {
     }
     if write {
         // A grid that cannot carry the gate stops the run instead of reaching the file.
-        for (points, margin) in [(&header, HEADER_MARGIN_DB), (&level, GATE_MARGIN_DB)] {
-            for p in points {
-                let at = format!("{} L{} {}", p.mode, p.level, p.name);
-                check_point(&at, &p.grid_db, &p.rate, p.cnr_db, TARGET_RATE, margin);
-            }
+        for p in header.iter().chain(&level) {
+            let at = format!("{} L{} {}", p.mode, p.level, p.name);
+            check_point(&at, &p.grid_db, &p.rate, p.cnr_db, TARGET_RATE, GATE_MARGIN_DB);
         }
         let b = Baseline {
             source: Source {
@@ -577,7 +562,7 @@ fn level_sweep() {
 }
 
 /// Fails when a header or level point has moved from `perf/levels.toml` by more
-/// than its margin.
+/// than `GATE_MARGIN_DB`.
 #[test]
 #[ignore]
 fn level_gate() {
@@ -593,7 +578,7 @@ fn level_gate() {
         for target in Target::all(&m, &specs) {
             let p = base.point(mode, target);
             let case = Case::new(&m, mode, target);
-            let margin = target.margin();
+            let margin = GATE_MARGIN_DB;
             let (below, above, ok) = gate(p.cnr_db, margin, TARGET_RATE, |c| case.rate(c, GATE_FIRST_TRIAL, bursts));
             println!(
                 "{} at {:.2} dB: {} {below:.3} at -{margin} dB, {above:.3} at +{margin} dB {}",
@@ -619,17 +604,15 @@ fn gate(point: f32, margin: f32, target: f32, mut rate: impl FnMut(f32) -> f32) 
 }
 
 /// The gate passes a point at the curve's crossing and fails one shifted by twice
-/// the margin, on either side, for both margins.
+/// the margin, on either side.
 #[test]
 fn gate_fails_a_shifted_point() {
     // Crosses 10 % at 5.5 dB.
     let curve = waterfall(5.0);
-    for margin in [GATE_MARGIN_DB, HEADER_MARGIN_DB] {
-        let ok = |point| gate(point, margin, TARGET_RATE, &curve).2;
-        assert!(ok(5.5), "margin {margin}");
-        assert!(!ok(5.5 - 2.0 * margin), "margin {margin}: a point recorded too low passed");
-        assert!(!ok(5.5 + 2.0 * margin), "margin {margin}: a point recorded too high passed");
-    }
+    let ok = |point| gate(point, GATE_MARGIN_DB, TARGET_RATE, &curve).2;
+    assert!(ok(5.5));
+    assert!(!ok(5.5 - 2.0 * GATE_MARGIN_DB), "a point recorded too low passed");
+    assert!(!ok(5.5 + 2.0 * GATE_MARGIN_DB), "a point recorded too high passed");
 }
 
 /// Every mode and target decodes nearly everything far above its point and nearly
@@ -719,15 +702,15 @@ fn targets_parse() {
 
 /// How far the header's effective level may differ, at one drive, between the
 /// bursts the gate measures and any other level or codeword count, dB. Well inside
-/// `HEADER_MARGIN_DB`.
+/// `GATE_MARGIN_DB`.
 const HEADER_LEVEL_TOLERANCE_DB: f32 = 0.1;
 /// Header trials averaged per level and codeword count by
 /// `header_level_depends_only_on_drive`.
 const HEADER_LEVEL_TRIALS: u32 = 32;
 /// SNR at which clipping distortion is weighed against channel noise, dB. The
-/// receiver's estimate on the header at the recorded header points is about -2 dB
-/// (median) and at most about 1 dB (90th percentile); a higher value weighs the
-/// distortion more.
+/// receiver's estimate on the header at the recorded header points is below that;
+/// a higher value weighs the distortion more, so 3 dB makes the check stricter than
+/// the points need.
 const HEADER_REFERENCE_SNR_DB: f32 = 3.0;
 
 /// What the receiver gets of the header's symbol bodies (the cyclic prefix is
@@ -852,7 +835,7 @@ fn baseline_covers_every_mode_and_level() {
             assert_eq!(p.name, target.name(), "{at} is named {:?}", p.name);
             // A changed drive table moves the points: record them again.
             assert_eq!(p.drive, m.tx_rms(target.level()), "{at} was recorded at another drive");
-            check_point(&at, &p.grid_db, &p.rate, p.cnr_db, TARGET_RATE, target.margin());
+            check_point(&at, &p.grid_db, &p.rate, p.cnr_db, TARGET_RATE, GATE_MARGIN_DB);
         }
     }
     assert_eq!(base.header.len(), headers, "{BASELINE}: header entries for unknown modes or drives");

@@ -2,7 +2,7 @@
 //!
 //! Time is the input sound card's sample clock. While transmitting, received
 //! audio is ignored (half duplex). PTT is keyed before a burst's audio is
-//! queued, and released only after the sound card has taken the last sample
+//! queued, and released only after the sound card has played the last sample
 //! plus `txtail_s`. A watchdog unkeys the radio if a transmission runs far
 //! longer than expected.
 //!
@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
-use vardefm_audio::{open_input, open_output, AudioIn, AudioOut, Channel, RATE};
+use vardefm_audio::{open_input, open_output, period_note, AudioIn, AudioOut, Channel, RATE};
 use vardefm_engine::{EngineConfig, HostOut, LEVEL_WINDOW_S};
 use vardefm_modem::{Detector, Modem, OfdmParams, LEVELS};
 use vardefm_ptt::PttSpec;
@@ -172,8 +172,20 @@ pub fn run(cfg: RadioConfig, stop: Arc<AtomicBool>) -> io::Result<()> {
         std::fs::create_dir_all(d)?;
     }
     println!("VardeFM {} mode", cfg.mode);
-    println!("  audio in : {} ({} Hz{})", input.name, input.device_rate, resample_note(input.device_rate));
-    println!("  audio out: {} ({} Hz{})", output.name, output.device_rate, resample_note(output.device_rate));
+    println!(
+        "  audio in : {} ({} Hz{}{})",
+        input.name,
+        input.device_rate,
+        resample_note(input.device_rate),
+        period_note(input.period_frames, input.device_rate)
+    );
+    println!(
+        "  audio out: {} ({} Hz{}{})",
+        output.name,
+        output.device_rate,
+        resample_note(output.device_rate),
+        period_note(output.period_frames, output.device_rate)
+    );
     println!("  PTT      : {ptt_desc}");
     println!("  detector : {}", cfg.detector);
     if (cfg.max_level as usize) < LEVELS.len() - 1 {

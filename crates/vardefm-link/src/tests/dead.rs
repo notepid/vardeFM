@@ -11,7 +11,7 @@ fn an_abort_while_connecting_closes_a_peer_that_answered() {
     for (seed, digis) in [(860, &[][..]), (861, &["LA3DDD"][..])] {
         let mut net = Net::chain(seed, 0.0, digis, LinkConfig::default());
         let b = net.b();
-        net.nodes[A].node.link.connect(0.0, "LA1AAA", "LA2BBB-1", &via(digis)).unwrap();
+        net.connect(A, "LA1AAA", "LA2BBB-1", digis);
         net.run_until(30.0, |n| !sent_by(n, b, Kind::ConnectAck, 0.0).is_empty());
         // A's neighbour's next burst to A, B's ConnectAck or its repeat, is lost.
         net.lose_next = Some((1, A));
@@ -46,9 +46,9 @@ fn a_late_data_burst_gets_a_disc_after_a_link_loss_but_not_after_disconnect() {
         let t0 = net.now;
         if lost {
             net.nodes[b].dead = true;
-            net.nodes[A].node.link.send_data(&data(100, seed));
+            net.write(A, &data(100, seed));
         } else {
-            net.nodes[A].node.link.disconnect(t0);
+            net.disconnect(A);
         }
         net.run_until(300.0, |n| disconnects(n, A) == 1 && n.nodes.iter().all(|x| x.tx.is_none()));
         assert_eq!(sent_by(&net, b, Kind::DiscAck, t0).len(), usize::from(!lost), "link lost {lost}");

@@ -5,6 +5,7 @@ use super::*;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
+use vardefm_link::WaitReason;
 
 const CHUNK: usize = 480; // 10 ms
 const KEYUP_STEPS: usize = 5; // radio needs 50 ms after PTT before it transmits
@@ -245,6 +246,10 @@ fn session(hiss: f32, slow_off: usize) {
     assert_eq!(host[0].data, to_a, "A's received data");
     assert_eq!(host[1].data, to_b, "B's received data");
     assert!(host[0].has("DISCONNECTED") && host[1].has("DISCONNECTED"), "A: {:?}", host[0].lines);
+    let first =
+        eng[0].reports.iter().find(|r| matches!(r, Report::Wait { wait, .. } if wait.reason == WaitReason::PeerFirst));
+    let first = first.unwrap_or_else(|| panic!("A did not wait for B after connecting: {:?}", eng[0].log));
+    assert!(eng[0].log.contains(&first.log_line()), "{:?}", eng[0].log);
     // The case a slow `set(false)` is about: A gets the start of a reply late.
     assert!(slow_off == 0 || started_in_backlog > 0, "none of B's bursts began while A was blocked");
     for (i, c) in cards.iter().enumerate() {
@@ -261,6 +266,8 @@ fn session(hiss: f32, slow_off: usize) {
         assert!(!eng[i].log.iter().any(|l| l.contains("watchdog")), "{:?}", eng[i].log);
         // Without noise nothing is lost on the way: no burst has to be sent again.
         let retried = eng[i].reports.iter().any(|r| matches!(r, Report::Tx { info, .. } if info.retry > 0));
+        // Waits go to the log, never to the host.
+        assert!(!host[i].lines.iter().any(|l| l.contains("wait")), "{:?}", host[i].lines);
         assert!(hiss > 0.0 || !retried, "station {i} repeated a burst: {:?}", eng[i].log);
         let ptt_lines = host[i].lines.iter().filter(|l| l.starts_with("PTT")).count();
         assert_eq!(ptt_lines, cards[i].lock().unwrap().ptt_events, "PTT lines to host match the real PTT");
@@ -604,4 +611,44 @@ fn an_unknown_burst_holds_back_a_connect() {
     let pos = |l: &str| host.lines.iter().position(|x| x == l);
     let (on, off, ptt) = (pos("BUSY ON"), pos("BUSY OFF"), pos("PTT ON"));
     assert!(on.is_some() && on < off && off < ptt, "host lines: {:?}", host.lines);
+}
+
+/// A burst cut off after its preambles is found but its header fails: it reaches
+/// `reports` as a `Miss` where it starts, with its log line, and as nothing else.
+#[test]
+fn a_cut_off_burst_is_reported_as_a_miss() {
+    use vardefm_modem::{Burst, MissStage};
+    let card: Shared = Arc::default();
+    let mut a = engine(&card, 8);
+    let c = Modem::new(OfdmParams::narrow(), 0.0);
+    let p = &c.ofdm.p;
+    let start = 20 * CHUNK;
+    let mut air = vec![0.0f32; start];
+    let burst = Burst { header: Header::default(), payload: Vec::new() };
+    air.extend(c.modulate_preambles(&burst).iter().map(|x| x * 0.5));
+    air.resize(air.len() + 100 * CHUNK, 0.0);
+    // The engine clock runs on without the receiver, as while transmitting.
+    let gap = 30 * CHUNK;
+    a.advance(gap as u64, Vec::new());
+    for chunk in air.chunks(CHUNK) {
+        a.step(Some(chunk), Vec::new());
+        card.lock().unwrap().tick();
+    }
+    let misses: Vec<(f64, &RxMiss)> = a
+        .reports
+        .iter()
+        .filter_map(|r| match r {
+            Report::Miss { start_s, miss, .. } => Some((*start_s, miss)),
+            _ => None,
+        })
+        .collect();
+    assert!(!misses.is_empty(), "no miss; reports: {:?}", a.reports);
+    assert_eq!(misses.len(), a.reports.len(), "reports: {:?}", a.reports);
+    let (start_s, first) = misses[0];
+    assert_eq!(first.stage, MissStage::Header);
+    assert!(first.start_sample.abs_diff(start as u64) <= p.ncp as u64, "{first:?} vs {start}");
+    let want = (gap + start) as f64 / RATE as f64;
+    assert!((start_s - want).abs() <= p.ncp as f64 / RATE as f64, "{start_s} vs {want}");
+    let lines = a.log.iter().filter(|l| l.contains(" miss header ")).count();
+    assert_eq!(lines, misses.len(), "log: {:?}", a.log);
 }

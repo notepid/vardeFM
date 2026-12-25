@@ -2,7 +2,8 @@
 //!
 //! A pure state machine: the caller passes in the current time, received bursts,
 //! host commands and whether the channel is busy. It asks [`Node::poll`] what to
-//! transmit, and reads host notifications from [`Link::take_events`]. A [`Node`] is a
+//! transmit, and reads host notifications from [`Link::take_events`] and the waits it
+//! chose, for the log, from [`Link::take_waits`]. A [`Node`] is a
 //! [`Link`] with the radio's side of it: bursts in, bursts out.
 //!
 //! # Protocol summary
@@ -42,9 +43,12 @@ mod rx;
 mod session;
 mod timing;
 mod tx;
+mod wait;
 mod wire;
 pub use digi::Digipeater;
 pub use node::Node;
+use wait::Waits;
+pub use wait::{Wait, WaitReason};
 
 use dead::{Dead, End};
 use std::collections::{BTreeMap, VecDeque};
@@ -92,7 +96,7 @@ const RETRY_BACKOFF_S: f64 = 0.4;
 /// caller's burst was the longer one. The called station's wait for an answer then runs
 /// out under that burst and restarts only `BUSY_RECHECK_S` after the channel clears,
 /// while the caller waits its whole `response_timeout_s`.
-const CALLED_RETRY_SLOTS: f64 = 3.0;
+const CALLED_RETRY_SLOTS: u32 = 3;
 /// Shortest retry slot. A slot is longer than the time from one station's decision to
 /// send until the other hears the channel busy. It does not cover the random back-off
 /// that each retry also has: see [`Link::retry_slot_s`].
@@ -158,6 +162,14 @@ pub struct LinkConfig {
     /// once a busy channel has held it back for the floor.
     /// [`Link::new`] panics on a negative or NaN value.
     pub busy_timeout_s: f64,
+}
+
+impl LinkConfig {
+    /// True if a caller that has sent `attempts` connect requests gives up instead of
+    /// sending another.
+    pub(crate) fn out_of_attempts(&self, attempts: u32) -> bool {
+        attempts >= self.connect_attempts
+    }
 }
 
 impl Default for LinkConfig {
@@ -293,8 +305,9 @@ enum Phase {
     Respond { at: f64, kind: Kind, initiated: bool },
     /// Our burst is on the air. `initiated` as for `Respond`.
     Sending { kind: Kind, retry: bool, initiated: bool },
-    /// Waiting for the peer. `retry`: resend if it does not answer.
-    Wait { deadline: f64, retry: bool },
+    /// Waiting for the peer until `deadline`. `retry`: resend if it does not answer. A
+    /// busy channel puts the end off to `recheck`, the latest of the two.
+    Wait { deadline: f64, retry: bool, recheck: f64 },
 }
 
 struct Session {
@@ -374,6 +387,8 @@ enum State {
         digis: Vec<String>,
         attempts: u32,
         next_tx: f64,
+        /// A busy channel puts the next attempt off to `recheck`, if later than `next_tx`.
+        recheck: f64,
         sending: bool,
     },
     Connected(Box<Session>),
@@ -386,6 +401,12 @@ pub struct Link {
     listen: bool,
     state: State,
     events: Vec<LinkEvent>,
+    waits: Waits,
+    /// A due burst has been put off in this stretch of busy channel, and reported.
+    put_off: bool,
+    /// When `poll` first found the channel busy in this stretch. A stretch ends when
+    /// `poll` finds the channel clear, at our own burst, and when `poll` is skipped.
+    busy_since: Option<f64>,
     last_buffer: usize,
     /// Report BUFFER at the next `take_events` even if unchanged (after host data).
     force_buffer: bool,
@@ -439,6 +460,9 @@ impl Link {
             listen: false,
             state: State::Idle,
             events: Vec::new(),
+            waits: Waits::default(),
+            put_off: false,
+            busy_since: None,
             last_buffer: 0,
             force_buffer: false,
             rng: Prng::new(seed),

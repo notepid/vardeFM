@@ -15,3 +15,4 @@ vardefm-sim.workspace = true
 vardefm-audio.workspace = true
 vardefm-ptt.workspace = true
 [dev-dependencies]
+vardefm-modem = { workspace = true, features = ["testing"] }

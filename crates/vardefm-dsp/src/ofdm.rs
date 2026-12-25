@@ -10,6 +10,7 @@
 //!   (sound-card clocks differ by tens of ppm).
 
 use crate::filter::Chain;
+use crate::fit::poly_fit;
 use crate::params::OfdmParams;
 use crate::prng::Prng;
 use num_complex::Complex32;
@@ -60,6 +61,11 @@ const SCALE_THRESHOLD: f32 = 2.0;
 /// template correlates more strongly with noise, so a new mode must pass
 /// `matched_filter_stays_below_threshold_on_unseen_noise`.
 pub const MF_THRESHOLD: f32 = 0.4;
+/// Order of the header's channel fit. Orders 2 to 6 differ by under 0.1 dB in the
+/// channel simulator, whose audio filters are 4th-order. A steep CTCSS high-pass
+/// just below the band (8th-order Chebyshev at 330 Hz in narrow mode) bends the
+/// channel on the lowest carriers faster than any of these orders follow.
+const HEADER_FIT_ORDER: usize = 4;
 /// TX low-pass cutoff relative to the top carrier frequency.
 const TX_LOWPASS_FACTOR: f32 = 1.15;
 /// Clip-and-filter passes before the final clamp.
@@ -251,7 +257,8 @@ impl PlateauPeaks {
 }
 
 impl Ofdm {
-    /// Panics if the cyclic prefix is longer than 4/11 (0.36) of the FFT length.
+    /// Panics if the cyclic prefix is longer than 4/11 (0.36) of the FFT length, or
+    /// with too few pilots for the header's channel fit: its order or fewer.
     pub fn new(p: OfdmParams) -> Self {
         // Detection waits for `nfft + 2 symbol_len()` samples past a plateau's end. The
         // plateau puts preamble B at most `nfft + 1.75 ncp` past it (the shortest
@@ -273,6 +280,12 @@ impl Ofdm {
 
         let (pilot_idx, data_idx): (Vec<usize>, Vec<usize>) =
             (0..nc).partition(|&k| k % p.pilot_spacing == 0 || k == nc - 1);
+        assert!(
+            pilot_idx.len() > HEADER_FIT_ORDER,
+            "{nc} carriers with pilot spacing {} have {} pilots: the header's channel fit needs more than {HEADER_FIT_ORDER}",
+            p.pilot_spacing,
+            pilot_idx.len()
+        );
 
         let mut rng = Prng::new(0x5eed_0001);
         let pilot_table = (0..PILOT_TABLE_LEN).map(|_| pilot_idx.iter().map(|_| rng.bpsk()).collect()).collect();
@@ -756,54 +769,122 @@ impl Ofdm {
         PlateauPeaks { expected, near, far }
     }
 
+    /// How far each FFT window starts before a symbol's body. Centring the window in the
+    /// cyclic prefix leaves ncp/2 samples of slack each way for sound-card clock drift
+    /// without ever moving the window.
+    fn window_lead(&self) -> usize {
+        self.p.ncp / 2
+    }
+
+    /// Sample index just past the last of `nsym` data symbols after preamble B's body at
+    /// `b_start`: [`Frame::end`].
+    pub fn frame_end(&self, b_start: usize, nsym: usize) -> usize {
+        b_start + nsym * self.p.symbol_len() + self.p.nfft
+    }
+
+    /// Length of `rx` that [`demodulate`](Self::demodulate) needs for `nsym` symbols
+    /// after preamble B's body at `b_start`: up to the end of the last FFT window, which
+    /// lies ncp/2 before [`frame_end`](Self::frame_end).
+    pub fn frame_needs(&self, b_start: usize, nsym: usize) -> usize {
+        self.frame_end(b_start, nsym) - self.window_lead()
+    }
+
     /// Demodulate `nsym` data symbols of a frame whose preamble B starts at `b_start`.
-    /// Returns `None` if `nsym` is 0 or the frame runs past the end of `rx`.
+    /// Returns `None` if `nsym` is 0 or `rx` is shorter than
+    /// [`frame_needs`](Self::frame_needs).
     pub fn demodulate(&self, rx: &[f32], b_start: usize, nsym: usize) -> Option<Frame> {
         self.demodulate_known(rx, b_start, nsym, &[])
+    }
+
+    /// Like [`demodulate`](Self::demodulate), for a burst's header: nothing is known
+    /// yet but preamble B and the pilots, and the channel estimate is a low-order fit
+    /// across carriers to both (see `estimate_fit`). Its small bias at the band edges
+    /// is far below the header's noise, but would limit dense constellations, so
+    /// payload symbols use [`demodulate_known`](Self::demodulate_known).
+    pub fn demodulate_header(&self, rx: &[f32], b_start: usize, nsym: usize) -> Option<Frame> {
+        self.demodulate_with(rx, b_start, nsym, &[], Estimator::HEADER)
     }
 
     /// Like [`demodulate`](Self::demodulate), but the data-carrier values of the first
     /// `known.len()` symbols are known (for example a header that has already been
     /// decoded). Those symbols train the channel estimate together with preamble B.
     pub fn demodulate_known(&self, rx: &[f32], b_start: usize, nsym: usize, known: &[Vec<Complex32>]) -> Option<Frame> {
+        let known: Vec<Option<&[Complex32]>> = known.iter().map(|d| Some(d.as_slice())).collect();
+        self.demodulate_with(rx, b_start, nsym, &known, Estimator::Smooth)
+    }
+
+    /// Demodulate with an explicit training set and estimator. `known[i]`, where
+    /// present and `Some`, holds the data-carrier values of symbol `i`. For the
+    /// modem's estimator evaluation, not a stable API.
+    #[doc(hidden)]
+    pub fn demodulate_with(
+        &self,
+        rx: &[f32],
+        b_start: usize,
+        nsym: usize,
+        known: &[Option<&[Complex32]>],
+        est: Estimator,
+    ) -> Option<Frame> {
         if nsym == 0 {
             return None;
         }
-        let n = self.p.nfft;
-        let l = self.p.symbol_len() as isize;
-        let nc = self.p.num_carriers;
-        // Centre the FFT window in the cyclic prefix. That leaves ncp/2 samples of
-        // slack each way for sound-card clock drift without ever moving the window.
-        let base = b_start as isize - (self.p.ncp / 2) as isize;
+        let (yb, ys) = self.frame_carriers(rx, b_start, nsym)?;
+        let (hb, est_noise) = self.estimate(&yb, &ys, known, est);
+        Some(self.equalize(&ys, &hb, &est_noise, b_start))
+    }
 
+    /// Channel estimate with `est` and, per carrier, its noise relative to one
+    /// symbol's.
+    fn estimate(
+        &self,
+        yb: &[Complex32],
+        ys: &[Vec<Complex32>],
+        known: &[Option<&[Complex32]>],
+        est: Estimator,
+    ) -> (Vec<Complex32>, Vec<f32>) {
+        match est {
+            Estimator::Smooth => self.estimate_smooth(yb, ys, known),
+            Estimator::Fit { order } => self.estimate_fit(yb, ys, known, order),
+        }
+    }
+
+    /// The carriers of preamble B and of `nsym` symbols after it, for a frame whose
+    /// preamble B body starts at `b_start`.
+    fn frame_carriers(&self, rx: &[f32], b_start: usize, nsym: usize) -> Option<(Vec<Complex32>, Vec<Vec<Complex32>>)> {
+        let l = self.p.symbol_len() as isize;
+        let base = b_start as isize - self.window_lead() as isize;
         let yb = self.carriers_at(rx, base)?;
         let ys: Vec<Vec<Complex32>> =
             (0..nsym).map(|i| self.carriers_at(rx, base + (i as isize + 1) * l)).collect::<Option<_>>()?;
+        debug_assert_eq!((base + nsym as isize * l) as usize + self.p.nfft, self.frame_needs(b_start, nsym));
+        Some((yb, ys))
+    }
 
-        // Channel estimate: preamble B averaged with the known symbols. Clock drift moves
-        // the timing by at most a sample or so over the header; the pilot tracking below
-        // takes that out, so the symbols are simply averaged. (Removing each symbol's own
-        // phase slope instead costs up to 2 dB at low SNR: the slope estimate is noisy and
-        // its error grows across the band.)
-        let nk = known.len().min(nsym);
-        let mut obs: Vec<Vec<Complex32>> = Vec::with_capacity(nk + 1);
+    /// Channel estimate from preamble B and the known symbols, averaged and smoothed
+    /// [1 2 1]/4 across carriers. Returns the estimate and, per carrier, its noise
+    /// relative to one symbol's.
+    fn estimate_smooth(
+        &self,
+        yb: &[Complex32],
+        ys: &[Vec<Complex32>],
+        known: &[Option<&[Complex32]>],
+    ) -> (Vec<Complex32>, Vec<f32>) {
+        let nc = self.p.num_carriers;
+        // Clock drift moves the timing by at most a sample or so over the header; the
+        // pilot tracking in `equalize` takes that out, so the symbols are simply
+        // averaged. (Removing each symbol's own phase slope instead costs up to 2 dB at
+        // low SNR: the slope estimate is noisy and its error grows across the band.)
+        let mut obs: Vec<Vec<Complex32>> = Vec::with_capacity(known.len() + 1);
         obs.push((0..nc).map(|k| yb[k] / self.pre_b[k]).collect());
-        for (i, d) in known[..nk].iter().enumerate() {
-            assert_eq!(d.len(), self.data_idx.len(), "wrong number of known symbols");
-            let mut o = vec![Complex32::new(0.0, 0.0); nc];
-            for (j, &k) in self.data_idx.iter().enumerate() {
-                o[k] = ys[i][k] / d[j];
-            }
-            for (m, &k) in self.pilot_idx.iter().enumerate() {
-                o[k] = ys[i][k] * self.pilot_value(i, m);
-            }
-            obs.push(o);
+        for (i, d) in known.iter().enumerate().take(ys.len()) {
+            let Some(d) = d else { continue };
+            obs.push(self.known_obs(&ys[i], i, d));
         }
         // A header symbol hit by an FM click can still decode (the header code is rate
         // 0.24) and so be offered as training. At full weight it would corrupt the
-        // estimate for every carrier of the burst, which the per-symbol noise scale
-        // below cannot undo. So each training symbol is weighted by the inverse of its
-        // noise, and `ntrain` is the effective number of symbols averaged.
+        // estimate for every carrier of the burst, which the per-symbol noise scale in
+        // `equalize` cannot undo. So each training symbol is weighted by the inverse of
+        // its noise, and `ntrain` is the effective number of symbols averaged.
         let weights = training_weights(&obs);
         let ntrain: f32 = weights.iter().sum();
         let acc: Vec<Complex32> =
@@ -813,17 +894,90 @@ impl Ofdm {
         // 0.5 dB in wide mode. Remove the linear phase from the timing offset first, or
         // smoothing would average over a rotating phase.
         let (slope, flat) = remove_slope(&acc);
-        let hb: Vec<Complex32> = (0..nc)
-            .map(|k| {
-                let lo = flat[k.saturating_sub(1)];
-                let hi = flat[(k + 1).min(nc - 1)];
-                (lo + flat[k] * 2.0 + hi) * 0.25 * Complex32::from_polar(1.0, slope * k as f32)
-            })
-            .collect();
+        let hb = rotate(&smooth_121(&flat), slope);
         // Noise the estimate adds to every equalized symbol, relative to one symbol's:
         // the kernel passes 3/8 of the noise of the `ntrain` averaged symbols.
-        let est_noise = 0.375 / ntrain;
+        (hb, vec![0.375 / ntrain; nc])
+    }
 
+    /// The pilots of symbol `i`, received as `y`, as channel observations: (carrier,
+    /// value).
+    fn pilot_obs<'a>(&'a self, y: &'a [Complex32], i: usize) -> impl Iterator<Item = (usize, Complex32)> + 'a {
+        self.pilot_idx.iter().enumerate().map(move |(m, &k)| (k, y[k] * self.pilot_value(i, m)))
+    }
+
+    /// Channel observation of symbol `i` with known data-carrier values `d`: the
+    /// received carriers divided by what was sent, pilots included.
+    fn known_obs(&self, y: &[Complex32], i: usize, d: &[Complex32]) -> Vec<Complex32> {
+        assert_eq!(d.len(), self.data_idx.len(), "wrong number of known symbols");
+        let mut o = vec![Complex32::new(0.0, 0.0); self.p.num_carriers];
+        for (j, &k) in self.data_idx.iter().enumerate() {
+            o[k] = y[k] / d[j];
+        }
+        for (k, v) in self.pilot_obs(y, i) {
+            o[k] = v;
+        }
+        o
+    }
+
+    /// Channel estimate as a low-order fit across carriers: a polynomial of `order` in
+    /// carrier index with complex coefficients, after removing the linear phase of the
+    /// timing offset. Observations: preamble B on every carrier, the known symbols on
+    /// every carrier and the pilots of the other symbols. Returns the estimate and,
+    /// per carrier, its noise relative to one symbol's.
+    ///
+    /// The audio channel's response is smooth across the band, so a few coefficients
+    /// describe it, and the fit averages every observation into each of them. Before
+    /// the header has decoded, that brings in the pilots of every header symbol,
+    /// which an average per carrier could not use on the data carriers. Where a filter
+    /// bends the channel faster than the polynomial follows (see `HEADER_FIT_ORDER`),
+    /// the bias is not in the returned noise.
+    ///
+    /// The fit takes the noise as equal on every carrier, so on a carrier quieter
+    /// than the band's average the estimate's noise relative to the carrier's own is
+    /// understated. It stays small: at order 4 the estimate's noise on a data
+    /// carrier is at most 0.05 of one symbol's in both modes, so even a carrier 3
+    /// times quieter than the average sees about 0.15, against its own 1.
+    ///
+    /// The fit's error is smooth across carriers, and the pilot tracking in `equalize`
+    /// divides most of a smooth error out. So the returned noise is an upper bound on
+    /// what reaches the equalized symbols, and the observations need no weighting
+    /// against clicks, as `training_weights` does for the smoothed estimate. The
+    /// tracking's own noise is not counted anywhere.
+    fn estimate_fit(
+        &self,
+        yb: &[Complex32],
+        ys: &[Vec<Complex32>],
+        known: &[Option<&[Complex32]>],
+        order: usize,
+    ) -> (Vec<Complex32>, Vec<f32>) {
+        let nc = self.p.num_carriers;
+        // The pilots alone must pin every coefficient; more would leave the fit to
+        // preamble B's noise between them, and from nc on it is singular.
+        assert!(order < self.pilot_idx.len(), "fit order {order} needs more than the {} pilots", self.pilot_idx.len());
+        // Per carrier: the sum of its observations and their number.
+        let mut sum: Vec<Complex32> = (0..nc).map(|k| yb[k] / self.pre_b[k]).collect();
+        let mut cnt = vec![1f32; nc];
+        let mut add = |(k, o): (usize, Complex32)| {
+            sum[k] += o;
+            cnt[k] += 1.0;
+        };
+        for (i, y) in ys.iter().enumerate() {
+            match known.get(i).copied().flatten() {
+                Some(d) => self.known_obs(y, i, d).into_iter().enumerate().for_each(&mut add),
+                None => self.pilot_obs(y, i).for_each(&mut add),
+            }
+        }
+        let mean: Vec<Complex32> = sum.iter().zip(&cnt).map(|(s, c)| s / c).collect();
+        let slope = delay_search(&mean, &cnt);
+        let (fit, noise) = poly_fit(&rotate(&mean, -slope), &cnt, order);
+        (rotate(&fit, slope), noise)
+    }
+
+    /// Equalize `ys` with channel estimate `hb` (whose noise per carrier, relative to
+    /// one symbol's, is `est_noise`) and the pilot tracking.
+    fn equalize(&self, ys: &[Vec<Complex32>], hb: &[Complex32], est_noise: &[f32], b_start: usize) -> Frame {
+        let nsym = ys.len();
         // Pilot ratios against the channel estimate.
         let cs: Vec<Vec<Complex32>> = ys
             .iter()
@@ -855,7 +1009,7 @@ impl Ofdm {
             .iter()
             .map(|&k| {
                 let (m, t) = self.pilot_pos(k);
-                (pilot_var[m] * (1.0 - t) + pilot_var[m + 1] * t) * (1.0 + est_noise)
+                (pilot_var[m] * (1.0 - t) + pilot_var[m + 1] * t) * (1.0 + est_noise[k])
             })
             .collect();
         let noise_var: Vec<f32> = raw_var.iter().map(|v| v.max(1e-6)).collect();
@@ -865,13 +1019,13 @@ impl Ofdm {
         let mean_var = raw_var.iter().sum::<f32>() / raw_var.len() as f32;
         let mean_scale = scale.iter().sum::<f32>() / nsym.max(1) as f32;
 
-        Some(Frame {
+        Frame {
             symbols,
             noise_var,
             symbol_noise_scale: scale,
             snr_db: -10.0 * (mean_var * mean_scale.max(1.0)).max(1e-6).log10(),
-            end: b_start + nsym * self.p.symbol_len() + n,
-        })
+            end: self.frame_end(b_start, nsym),
+        }
     }
 
     /// Index of the pilot at or below carrier `k` and the fractional position towards the next one.
@@ -889,6 +1043,64 @@ impl Ofdm {
         let dphi = (b * a.conj()).arg();
         Complex32::from_polar(mag, a.arg() + dphi * t)
     }
+}
+
+/// How [`Ofdm::demodulate_with`] estimates the channel. Not a stable API.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Estimator {
+    /// Preamble B and the known symbols averaged, smoothed [1 2 1]/4.
+    Smooth,
+    /// Polynomial fit of this order across carriers, the pilots of the unknown
+    /// symbols included.
+    Fit { order: usize },
+}
+
+impl Estimator {
+    /// The receiver's estimate for the header: the fit of order `HEADER_FIT_ORDER`.
+    pub const HEADER: Self = Self::Fit { order: HEADER_FIT_ORDER };
+}
+
+/// Phase slope per carrier (the timing offset) that best lines up `h` (carrier means,
+/// `w` observations each): the peak of `|Σ w h e^{-j s k}|` over the whole circle, on
+/// a grid 8 times finer than the carriers resolve. It sums the observations
+/// coherently. The phase step between neighbours (as `remove_slope` takes it)
+/// multiplies two noisy observations, and at the header's SNR its error, which grows
+/// across the band, costs most of what the fit gains.
+///
+/// Pilots on every `pilot_spacing`-th carrier look the same at slopes
+/// 2π/`pilot_spacing` apart. The observations between them (preamble B's, in the
+/// header) tell the timing from those aliases. Keeping the search within half that
+/// spacing of the expected slope instead would not need them, but then the header
+/// fails outright once the timing is off by more than nfft/(2·`pilot_spacing`)
+/// samples, 0.7 of a cyclic prefix, where the alias enters the range from the
+/// other side.
+fn delay_search(h: &[Complex32], w: &[f32]) -> f32 {
+    let steps = 8 * h.len();
+    let step = 2.0 * std::f32::consts::PI / steps as f32;
+    let mut best = (0f32, 0f32);
+    for i in 0..steps {
+        let s = step * i as f32 - std::f32::consts::PI;
+        let rot = Complex32::from_polar(1.0, -s);
+        let mut z = Complex32::new(1.0, 0.0);
+        let mut acc = Complex32::new(0.0, 0.0);
+        for (hk, wk) in h.iter().zip(w) {
+            acc += hk * z * wk;
+            z *= rot;
+        }
+        let m = acc.norm_sqr();
+        if m > best.0 {
+            best = (m, s);
+        }
+    }
+    best.1
+}
+
+/// `h` smoothed [1 2 1]/4 across carriers, the edge carriers taken as their own
+/// neighbours.
+fn smooth_121(h: &[Complex32]) -> Vec<Complex32> {
+    let n = h.len();
+    (0..n).map(|k| (h[k.saturating_sub(1)] + h[k] * 2.0 + h[(k + 1).min(n - 1)]) * 0.25).collect()
 }
 
 /// The body of preamble B (`body`) as it comes out of the high-pass at `lo` Hz in
@@ -994,12 +1206,17 @@ fn sanitize(x: f32) -> f32 {
     }
 }
 
+/// `h` with carrier `k` turned by `slope * k` radians.
+fn rotate(h: &[Complex32], slope: f32) -> Vec<Complex32> {
+    h.iter().enumerate().map(|(k, &h)| h * Complex32::from_polar(1.0, slope * k as f32)).collect()
+}
+
 /// Split the linear phase (the timing offset) off a per-carrier channel estimate.
 /// Returns the slope in radians per carrier and the estimate without it.
 fn remove_slope(raw: &[Complex32]) -> (f32, Vec<Complex32>) {
     let rot: Complex32 = raw.windows(2).map(|w| w[1] * w[0].conj()).sum();
     let slope = rot.arg();
-    (slope, raw.iter().enumerate().map(|(k, &h)| h * Complex32::from_polar(1.0, -slope * k as f32)).collect())
+    (slope, rotate(raw, -slope))
 }
 
 /// Average each pilot over up to `TRACK_HALF_WINDOW` symbols either side, weighting
@@ -1111,6 +1328,10 @@ mod tests {
         assert!(frame.snr_db > 30.0, "snr {}", frame.snr_db);
         // No symbols is not a frame (the noise model would have no pilots to fit).
         assert!(ofdm.demodulate(&rx, b, 0).is_none());
+        // The audio up to `frame_needs` is enough, and every sample of it is needed.
+        let needs = ofdm.frame_needs(b, nsym);
+        assert!(ofdm.demodulate(&rx[..needs], b, nsym).is_some());
+        assert!(ofdm.demodulate(&rx[..needs - 1], b, nsym).is_none());
     }
 
     #[test]
@@ -1121,6 +1342,289 @@ mod tests {
     #[test]
     fn clean_roundtrip_wide() {
         roundtrip(OfdmParams::wide(), Modulation::Qam64, 1234);
+    }
+
+    #[test]
+    fn delay_search_finds_a_timing_slope() {
+        for slope in [-2.9f32, -0.7, -0.39, 0.1, 1.5, 3.0] {
+            let h: Vec<Complex32> =
+                (0..62).map(|k| Complex32::from_polar(1.0 + 0.01 * k as f32, slope * k as f32)).collect();
+            let s = delay_search(&h, &vec![1.0; 62]);
+            assert!((s - slope).abs() < 0.01, "slope {slope}: found {s}");
+        }
+    }
+
+    /// The header's observations: preamble B once on every carrier and 10 pilot
+    /// observations more on every 6th. The pilots outweigh the rest and look the same
+    /// at slopes 2π/6 apart; the carriers between them must still pick the timing.
+    #[test]
+    fn delay_search_tells_the_timing_from_the_pilots_aliases() {
+        let p = OfdmParams::narrow();
+        let nc = p.num_carriers;
+        let w: Vec<f32> = (0..nc).map(|k| if k % p.pilot_spacing == 0 { 11.0 } else { 1.0 }).collect();
+        for slope in [-2.0f32, -1.2, -0.9, -0.39, 0.0, 0.2, 0.65, 2.0] {
+            let h: Vec<Complex32> = (0..nc).map(|k| Complex32::from_polar(1.0, slope * k as f32)).collect();
+            let s = delay_search(&h, &w);
+            assert!((s - slope).abs() < 0.01, "slope {slope}: found {s}");
+        }
+    }
+
+    /// Slope from products of neighbouring carriers, weighted by the smaller count:
+    /// the alternative `delay_search` is compared against.
+    fn neighbour_slope(h: &[Complex32], w: &[f32]) -> f32 {
+        (1..h.len()).map(|k| h[k] * h[k - 1].conj() * w[k].min(w[k - 1])).sum::<Complex32>().arg()
+    }
+
+    #[test]
+    fn delay_search_holds_up_at_the_headers_snr() {
+        // Narrow mode's header: preamble B on every carrier plus 10 pilot
+        // observations on every 6th, each at Es/N0 -5 dB, at exact timing: the FFT
+        // window opens half a prefix early, which turns every carrier by -0.39 rad
+        // more than the one below. Gaussian noise from the Box-Muller transform.
+        let p = OfdmParams::narrow();
+        let (nc, slope) = (p.num_carriers, -2.0 * std::f32::consts::PI * (p.ncp / 2) as f32 / p.nfft as f32);
+        let w: Vec<f32> = (0..nc).map(|k| if k % 6 == 0 { 11.0 } else { 1.0 }).collect();
+        let sigma = 10f32.powf(5.0 / 20.0) / SQRT_2;
+        let mut rng = Prng::new(77);
+        let mut uniform = || (rng.next_u32() as f32 + 1.0) / 4_294_967_296.0;
+        let pi = std::f32::consts::PI;
+        let wrap = |d: f32| (d + pi).rem_euclid(2.0 * pi) - pi;
+        let (mut search_err, mut neighbour_err) = (0f32, 0f32);
+        let trials = 200;
+        for _ in 0..trials {
+            let h: Vec<Complex32> = (0..nc)
+                .map(|k| {
+                    let r = (-2.0 * uniform().ln()).sqrt() * sigma / w[k].sqrt();
+                    let t = 2.0 * pi * uniform();
+                    Complex32::from_polar(1.0, slope * k as f32) + Complex32::from_polar(r, t)
+                })
+                .collect();
+            search_err += wrap(delay_search(&h, &w) - slope).powi(2);
+            neighbour_err += wrap(neighbour_slope(&h, &w) - slope).powi(2);
+        }
+        let (search, neighbour) = ((search_err / trials as f32).sqrt(), (neighbour_err / trials as f32).sqrt());
+        println!("rms slope error: search {search:.3}, neighbours {neighbour:.3} rad/carrier");
+        // 0.02 rad/carrier is 1 rad at the band's far end. One trial that took an
+        // alias of the pilots, 1.05 rad/carrier away, would alone make it 0.07.
+        assert!(search < 0.02, "search: {search}");
+        assert!(search < neighbour / 3.0, "search {search}, neighbours {neighbour}");
+    }
+
+    #[test]
+    #[should_panic(expected = "needs more than")]
+    fn fit_order_beyond_the_pilots_is_refused() {
+        let ofdm = Ofdm::new(OfdmParams::narrow());
+        let rx = vec![0.0; 40 * ofdm.p.symbol_len()];
+        let _ = ofdm.demodulate_with(&rx, 2 * ofdm.p.symbol_len(), 10, &[], Estimator::Fit { order: 9 });
+    }
+
+    /// A smoke test: the smoothed estimate passes it too. The fit's gain over it is
+    /// tested in the modem crate (`header_fit_decodes_where_the_smoothed_estimate_failed`).
+    #[test]
+    fn the_highest_fit_order_the_pilots_take_is_taken() {
+        // Narrow mode's 9 pilots take order 8.
+        let (ofdm, data, rx, b) = filtered_frame(OfdmParams::narrow(), Chain::new(), 555, 3);
+        let frame = ofdm.demodulate_with(&rx, b, data.len(), &[], Estimator::Fit { order: 8 }).expect("demod failed");
+        assert!(error_db(&frame, &data) < -20.0);
+    }
+
+    #[test]
+    fn header_fit_decodes_a_clean_frame() {
+        for p in [OfdmParams::narrow(), OfdmParams::wide()] {
+            let (ofdm, data, rx, b) = filtered_frame(p, Chain::new(), 555, 3);
+            let frame = ofdm.demodulate_header(&rx, b, data.len()).expect("demod failed");
+            for (got, sent) in frame.symbols.iter().flatten().zip(data.iter().flatten()) {
+                assert!((got - sent).norm() < 0.1, "{}: {got} vs {sent}", ofdm.p.name);
+            }
+            assert!(frame.snr_db > 25.0, "{}: snr {}", ofdm.p.name, frame.snr_db);
+        }
+    }
+
+    /// A 1 ms click of 10 times the signal's RMS a third into the FFT window of
+    /// training group `g` (0 preamble B, then each symbol) of the frame at `b`.
+    fn click(ofdm: &Ofdm, rx: &mut [f32], b: usize, g: usize) {
+        let at = b + g * ofdm.p.symbol_len() - ofdm.window_lead() + ofdm.p.nfft / 3;
+        let width = (ofdm.p.fs / 1000.0) as usize;
+        rx[at..at + width].iter_mut().for_each(|x| *x += 2.5);
+    }
+
+    /// A clean 10-symbol BPSK frame of data `seed`, after `lead` samples of silence,
+    /// through `chain`: the modem, the data, the audio and where preamble B was
+    /// detected.
+    fn filtered_frame(
+        p: OfdmParams,
+        mut chain: Chain,
+        lead: usize,
+        seed: u32,
+    ) -> (Ofdm, Vec<Vec<Complex32>>, Vec<f32>, usize) {
+        let ofdm = Ofdm::new(p);
+        let data = random_frame(&ofdm, Modulation::Bpsk, 10, seed);
+        let mut rx = vec![0.0; lead];
+        rx.extend(ofdm.modulate(&data));
+        rx.extend(vec![0.0; 2000]);
+        chain.process_buf(&mut rx);
+        let b = ofdm.detect(&rx, 0).at.expect("frame not detected");
+        (ofdm, data, rx, b)
+    }
+
+    /// The fit's own noise differs per carrier: it leans most on the edge carriers,
+    /// where fewer observations pin it.
+    #[test]
+    fn header_fit_noise_is_largest_at_the_band_edges() {
+        for p in [OfdmParams::narrow(), OfdmParams::wide()] {
+            let (ofdm, data, rx, b) = filtered_frame(p, Chain::new(), 555, 4);
+            let (yb, ys) = ofdm.frame_carriers(&rx, b, data.len()).unwrap();
+            let (_, noise) = ofdm.estimate(&yb, &ys, &[], Estimator::HEADER);
+            let (name, nc) = (ofdm.p.name, noise.len());
+            let (edge, mid) = (noise[0].min(noise[nc - 1]), noise[nc / 2]);
+            let data_max = ofdm.data_idx.iter().map(|&k| noise[k]).fold(0.0, f32::max);
+            println!("{name}: estimate noise {edge:.3} at the edges, {mid:.3} mid-band, {data_max:.3} on the worst data carrier");
+            assert!(noise.iter().all(|&v| v > 0.005 && v < 0.3), "{name}: noise {noise:?}");
+            assert!(edge > 1.5 * mid, "{name}: noise {noise:?}");
+        }
+    }
+
+    /// The equalizer raises each data carrier's noise by the estimate's noise on
+    /// that carrier, not on another one.
+    #[test]
+    fn estimate_noise_reaches_each_data_carriers_noise() {
+        for p in [OfdmParams::narrow(), OfdmParams::wide()] {
+            let (ofdm, data, mut rx, b) = filtered_frame(p, Chain::new(), 555, 4);
+            // Enough noise to keep every carrier's noise above the equalizer's floor.
+            let mut rng = Prng::new(9);
+            rx.iter_mut().for_each(|v| *v += 0.05 * rng.uniform());
+            let (nc, name) = (ofdm.p.num_carriers, ofdm.p.name);
+            let (yb, ys) = ofdm.frame_carriers(&rx, b, data.len()).unwrap();
+            let (hb, _) = ofdm.estimate(&yb, &ys, &[], Estimator::HEADER);
+            // A different estimate noise on every carrier.
+            let ramp: Vec<f32> = (0..nc).map(|k| k as f32 / nc as f32).collect();
+            let none = ofdm.equalize(&ys, &hb, &vec![0.0; nc], b);
+            let ramped = ofdm.equalize(&ys, &hb, &ramp, b);
+            for (j, &k) in ofdm.data_idx.iter().enumerate() {
+                let ratio = ramped.noise_var[j] / none.noise_var[j];
+                assert!((ratio - (1.0 + ramp[k])).abs() < 1e-3, "{name}: carrier {k}: ratio {ratio}");
+            }
+        }
+    }
+
+    /// The fit does not weight a clicked training group down. What the click adds to
+    /// the estimate is smooth across carriers, and the pilot tracking divides it out:
+    /// the symbols the click did not hit must still come out clean.
+    #[test]
+    fn a_click_on_one_training_group_leaves_the_other_symbols_clean() {
+        for p in [OfdmParams::narrow(), OfdmParams::wide()] {
+            for g in [0, 5] {
+                let (ofdm, data, mut rx, b) = filtered_frame(p.clone(), Chain::new(), 555, 4);
+                click(&ofdm, &mut rx, b, g);
+                let frame = ofdm.demodulate_header(&rx, b, data.len()).expect("demod failed");
+                // Group 0 is preamble B; group g > 0 is symbol g - 1.
+                let error_db = error_db_except(&frame, &data, g.checked_sub(1));
+                println!("{}: click on group {g}: error {error_db:.1} dB on the other symbols", ofdm.p.name);
+                assert!(error_db < -20.0, "{}: click on group {g}: error {error_db:.1} dB", ofdm.p.name);
+            }
+        }
+    }
+
+    /// Mean squared error of `f`'s equalized symbols against `data`, in dB.
+    fn error_db(f: &Frame, data: &[Vec<Complex32>]) -> f32 {
+        error_db_except(f, data, None)
+    }
+
+    /// [`error_db`] without symbol `skip`.
+    fn error_db_except(f: &Frame, data: &[Vec<Complex32>], skip: Option<usize>) -> f32 {
+        let (mut err, mut n) = (0f32, 0usize);
+        for (i, (got, sent)) in f.symbols.iter().zip(data).enumerate() {
+            if Some(i) != skip {
+                err += got.iter().zip(sent).map(|(g, s)| (g - s).norm_sqr()).sum::<f32>();
+                n += sent.len();
+            }
+        }
+        10.0 * (err / n as f32).log10()
+    }
+
+    /// The FFT window sits in the middle of the cyclic prefix, so timing that is off by
+    /// up to half a prefix either way still leaves it inside the prefix. The header fit
+    /// must decode the whole span.
+    #[test]
+    fn header_fit_holds_timing_within_half_a_prefix() {
+        for p in [OfdmParams::narrow(), OfdmParams::wide()] {
+            let (ofdm, data, rx, b) = frame_at_known_start(p);
+            let (ncp, name) = (ofdm.p.ncp as isize, ofdm.p.name);
+            // The TX low-pass smears each symbol into the next by a few samples, so a
+            // window at the very start of the prefix sees some of the symbol before
+            // (the smoothed estimate fails there too).
+            for off in (-ncp / 2 + 4..=ncp / 2 - 4).step_by(ofdm.p.ncp / 16) {
+                let at = (b as isize + off) as usize;
+                let error = error_db(&ofdm.demodulate_header(&rx, at, data.len()).unwrap(), &data);
+                assert!(error < -20.0, "{name}: timing {off}: error {error:.1} dB");
+            }
+        }
+    }
+
+    /// Timing off by more than half a prefix puts the FFT window partly into the
+    /// neighbouring symbol, and the error rises with how far. The fit must lose no
+    /// more there than the smoothed estimate does: its timing search covers the
+    /// whole circle, so no timing error takes it to an alias of the pilots.
+    #[test]
+    fn header_fit_degrades_like_the_smoothed_estimate_beyond_half_a_prefix() {
+        for p in [OfdmParams::narrow(), OfdmParams::wide()] {
+            let (ofdm, data, rx, b) = frame_at_known_start(p);
+            let (ncp, name) = (ofdm.p.ncp as isize, ofdm.p.name);
+            for off in [-ncp, -7 * ncp / 8, -3 * ncp / 4, -5 * ncp / 8, 5 * ncp / 8, 3 * ncp / 4, 7 * ncp / 8, ncp] {
+                let at = (b as isize + off) as usize;
+                let fit = error_db(&ofdm.demodulate_header(&rx, at, data.len()).unwrap(), &data);
+                let smooth = error_db(&ofdm.demodulate(&rx, at, data.len()).unwrap(), &data);
+                println!("{name}: timing {off}: error {fit:.1} dB, smoothed estimate {smooth:.1} dB");
+                assert!(fit < smooth + 1.0, "{name}: timing {off}: error {fit:.1} dB, smoothed {smooth:.1} dB");
+            }
+        }
+    }
+
+    /// A clean 10-symbol BPSK frame after some silence: the modem, the data, the
+    /// audio and where preamble B's body starts.
+    fn frame_at_known_start(p: OfdmParams) -> (Ofdm, Vec<Vec<Complex32>>, Vec<f32>, usize) {
+        let lead = 555;
+        let (ofdm, data, rx, _) = filtered_frame(p, Chain::new(), lead, 4);
+        let b = known_start(&ofdm, lead, 0.0);
+        (ofdm, data, rx, b)
+    }
+
+    /// Equalized error of the header fit and of the smoothed estimate, in dB, on a
+    /// clean channel through `chain`, with a frame that starts at an odd sample.
+    fn band_edge_errors(p: OfdmParams, chain: Chain) -> (f32, f32) {
+        let (ofdm, data, rx, b) = filtered_frame(p, chain, 777, 6);
+        let fit = error_db(&ofdm.demodulate_header(&rx, b, data.len()).expect("demod failed"), &data);
+        let smooth = error_db(&ofdm.demodulate(&rx, b, data.len()).expect("demod failed"), &data);
+        println!("{}: error {fit:.1} dB, smoothed estimate {smooth:.1} dB", ofdm.p.name);
+        (fit, smooth)
+    }
+
+    #[test]
+    fn header_fit_follows_band_edges() {
+        // 4th-order audio filters just outside the carriers, as in the simulator.
+        for (p, lo, hi) in [(OfdmParams::narrow(), 300.0, 3000.0), (OfdmParams::wide(), 200.0, 6500.0)] {
+            let name = p.name;
+            let chain = Chain::bandpass4(p.fs, lo, hi);
+            let (fit, smooth) = band_edge_errors(p, chain);
+            // The polynomial's bias at the band edges: about -31 dB (narrow) and -22 dB
+            // (wide), against -36 and -24 dB for the smoothed estimate. Either is far
+            // below the header's noise at its 10 % point (Es/N0 about -5 dB); the
+            // bound catches a fit that loses the edges, not a change of a dB.
+            assert!(fit < -18.0, "{name}: error {fit:.1} dB, smoothed {smooth:.1} dB");
+        }
+    }
+
+    /// A voice radio's steep CTCSS high-pass below narrow mode's lowest carrier (422
+    /// Hz) turns the low carriers' phase faster than the polynomial follows. The
+    /// fit's bias there must stay well below the header's noise at its 10 % point
+    /// (Es/N0 about -5 dB).
+    #[test]
+    fn header_fit_bias_under_a_steep_ctcss_filter_stays_below_the_headers_noise() {
+        let p = OfdmParams::narrow();
+        let chain = Chain::chebyshev_highpass(p.fs, 330.0, 8, 1.0).then(Chain::lowpass4(p.fs, 3000.0));
+        let (fit, smooth) = band_edge_errors(p, chain);
+        // About -12 dB, against -23 dB for the smoothed estimate.
+        assert!(fit < -9.0, "error {fit:.1} dB, smoothed {smooth:.1} dB");
     }
 
     /// Every EIA CTCSS tone at 1500 Hz deviation (twice the usual), on the mode's
@@ -1750,5 +2254,27 @@ mod tests {
         // 3/8 of the FFT length: just over the 4/11 the search covers.
         let p = OfdmParams::wide();
         Ofdm::new(OfdmParams { ncp: 3 * p.nfft / 8, ..p });
+    }
+
+    #[test]
+    #[should_panic(expected = "have 3 pilots: the header's channel fit needs more than 4")]
+    fn too_few_pilots_for_the_header_fit_are_refused() {
+        // Carriers 0, 6 and 12 are the pilots, fewer than the fit's order; the
+        // message must name both numbers, which a count equal to the order would
+        // not tell apart.
+        Ofdm::new(OfdmParams { num_carriers: 13, ..OfdmParams::wide() });
+    }
+
+    #[test]
+    #[should_panic(expected = "have 4 pilots")]
+    fn as_many_pilots_as_the_header_fits_order_are_refused() {
+        // Carriers 0, 6, 12 and 18.
+        Ofdm::new(OfdmParams { num_carriers: 19, ..OfdmParams::wide() });
+    }
+
+    #[test]
+    fn the_fewest_pilots_the_header_fit_takes_are_taken() {
+        // Carriers 0, 6, 12, 18 and 19.
+        Ofdm::new(OfdmParams { num_carriers: 20, ..OfdmParams::wide() });
     }
 }

@@ -22,6 +22,7 @@ impl Link {
             digis: via.iter().map(|c| norm_call(c)).collect(),
             attempts: 0,
             next_tx: now,
+            recheck: f64::NEG_INFINITY,
             sending: false,
         };
         Ok(())
@@ -96,13 +97,13 @@ impl Link {
                 // We have used the id until now: a new session must not pick it.
                 self.heard_ids[s.id as usize] = now;
             }
-            State::Connecting { session, mycall, target, digis, attempts, sending, next_tx }
+            State::Connecting { session, mycall, target, digis, attempts, sending, next_tx, recheck }
                 if attempts > 0 && end != End::Lost =>
             {
                 let route = Route { digis, caller: true };
                 let life = self.lifetime(&route);
                 let on_air = sending.then(|| self.connect_wait_s(route.hops()));
-                let wait_until = if sending { f64::NEG_INFINITY } else { next_tx };
+                let wait_until = if sending { f64::NEG_INFINITY } else { next_tx.max(recheck) };
                 let calls = Calls { caller: mycall, called: target, path: route.digis };
                 self.dead.on_connect_end(now, session, calls, life, on_air, wait_until);
                 self.heard_ids[session as usize] = now;

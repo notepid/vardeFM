@@ -12,7 +12,7 @@ mod receiver;
 
 use header::Unpacked;
 pub use header::{Header, Kind, FLAG_POLL, FLAG_ROUTED, FLAG_UP, MAX_DIGIS};
-pub use receiver::{AudioLevel, Receiver, RxBurst};
+pub use receiver::{AudioLevel, MissStage, Receiver, RxBurst, RxEvent, RxMiss};
 pub use vardefm_dsp::{Detector, OfdmParams};
 
 use vardefm_dsp::{Complex32, Frame, Modulation, Ofdm};
@@ -253,6 +253,15 @@ impl Modem {
         self.ofdm.modulate_with_leader_rms(&symbols, self.txdelay, self.tx_rms(burst.header.level))
     }
 
+    /// Preambles A and B of `burst` alone, without leader: a burst cut off before its
+    /// header. Every detector finds a frame there, and its header fails.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn modulate_preambles(&self, burst: &Burst) -> Vec<f32> {
+        let sym = self.ofdm.p.symbol_len();
+        let lead = self.leader_symbols() * sym;
+        self.modulate(burst)[lead..lead + 2 * sym].to_vec()
+    }
+
     /// The data-carrier values of a burst's header and payload symbols, as
     /// [`Modem::modulate`] sends them.
     fn symbols(&self, burst: &Burst) -> Vec<Vec<Complex32>> {
@@ -305,7 +314,11 @@ impl Modem {
     /// Decode the header from the first `header_symbols()` symbols of `f`.
     /// A header of a kind this version doesn't know comes back as how long its burst runs.
     fn decode_header(&self, f: &Frame) -> Option<Unpacked> {
-        let slots = Self::llrs(Modulation::Bpsk, f, 0);
+        self.decode_header_slots(&Self::llrs(Modulation::Bpsk, f, 0))
+    }
+
+    /// Decode the header from the LLRs of its bit slots, in transmitted order.
+    fn decode_header_slots(&self, slots: &[f32]) -> Option<Unpacked> {
         let llr: Vec<f32> = (0..HDR_CODE_BITS).map(|j| slots[self.hdr_perm[j]]).collect();
         let mut bits = self.hdr_code.decode(&llr, DECODE_ITERS)?;
         for (b, s) in bits.iter_mut().zip(scramble_bits(SEED_HDR_SCRAMBLE, HDR_INFO_BITS)) {
@@ -450,6 +463,9 @@ mod detect_eval;
 
 #[cfg(test)]
 mod level_eval;
+
+#[cfg(test)]
+mod header_eval;
 
 #[cfg(test)]
 mod rescue_eval;

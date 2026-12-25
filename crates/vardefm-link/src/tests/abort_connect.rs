@@ -16,10 +16,10 @@ fn connect_right_after_abort_starts_at_once_and_follows_the_disc_ack() {
         let ev0 = net.nodes[A].events.len();
         let t0 = net.now;
         let from = net.log.len();
-        net.nodes[A].node.link.abort(t0);
-        net.nodes[A].node.link.connect(t0, "LA1AAA", "LA2BBB-1", &via(digis)).expect("CONNECT refused after ABORT");
+        net.abort(A);
+        net.connect(A, "LA1AAA", "LA2BBB-1", digis);
         assert!(matches!(net.nodes[A].node.link.state, State::Connecting { .. }), "the CONNECT did not start at once");
-        assert!(net.nodes[A].node.link.connect(t0, "LA1AAA", "LA2BBB-1", &via(digis)).is_err(), "a second CONNECT");
+        assert!(!net.try_connect(A, "LA1AAA", "LA2BBB-1", digis), "a second CONNECT");
         let connected = run_for(&mut net, 60.0, |n| n.both_connected());
         let case = format!("seed {seed}, via {digis:?}");
         let discs = sent_by(&net, A, Kind::Disc, t0);
@@ -68,8 +68,8 @@ fn connect_right_after_abort_with_the_peer_gone_waits_one_disc_exchange() {
         let b = net.b();
         net.nodes[b].dead = true;
         let t0 = net.now;
-        net.nodes[A].node.link.abort(t0);
-        net.nodes[A].node.link.connect(t0, "LA1AAA", "LA2BBB-1", &via(digis)).expect("CONNECT refused after ABORT");
+        net.abort(A);
+        net.connect(A, "LA1AAA", "LA2BBB-1", digis);
         net.run_until(200.0, |n| n.now >= t0 + 150.0);
         let case = format!("seed {seed}, via {digis:?}");
         let discs = sent_by(&net, A, Kind::Disc, t0);
@@ -97,12 +97,11 @@ fn a_call_right_after_abort_is_taken() {
     let old = session_id(&net);
     let ev0 = net.nodes[A].events.len();
     let t0 = net.now;
-    net.nodes[A].node.link.abort(t0);
+    net.abort(A);
     net.run_until(30.0, |n| n.now >= t0 + 1.0);
     let other = old.wrapping_add(1).max(1);
     let req = connect_burst(Kind::ConnectReq, other, ("LA9ZZZ", "LA1AAA"), &[], false, 0);
-    let now = net.now;
-    net.nodes[A].node.link.on_burst(now, &req);
+    net.inject(A, STRANGER, &req);
     net.run_until(30.0, |n| n.now >= t0 + 10.0);
     let events = &net.nodes[A].events[ev0..];
     let connected = events.iter().any(|e| matches!(e, LinkEvent::Connected { .. }));
@@ -120,10 +119,9 @@ fn a_connect_after_the_abort_disc_does_not_key_up_into_the_disc_ack() {
             let mut net = quiet_session(seed, digis);
             let b = net.b();
             let t0 = net.now;
-            net.nodes[A].node.link.abort(t0);
+            net.abort(A);
             net.run_until(30.0, |n| !sent_by(n, A, Kind::Disc, t0).is_empty() && n.nodes[A].tx.is_none());
-            let t1 = net.now;
-            net.nodes[A].node.link.connect(t1, "LA1AAA", "LA2BBB-1", &via(digis)).unwrap();
+            net.connect(A, "LA1AAA", "LA2BBB-1", digis);
             let connected = run_for(&mut net, 90.0, |n| n.both_connected());
             let case = format!("via {digis:?}, seed {seed}");
             let req = sent_by(&net, A, Kind::ConnectReq, t0).first().copied();
@@ -188,8 +186,8 @@ fn a_connect_after_abort_survives_a_carrier_that_ends_just_before_the_busy_timeo
         let bt = net.nodes[A].node.link.busy_timeout_s(0);
         let end = t0 + bt - before;
         net.carrier(b, t0 - 0.2, end);
-        net.nodes[A].node.link.abort(t0);
-        net.nodes[A].node.link.connect(t0, "LA1AAA", "LA9CCC-1", &[]).unwrap();
+        net.abort(A);
+        net.connect(A, "LA1AAA", "LA9CCC-1", &[]);
         run_for(&mut net, bt + 30.0, |n| n.nodes[A].node.link.is_connected() || disconnects(n, A) >= 2);
         assert!(
             net.nodes[A].node.link.is_connected() && disconnects(&net, A) == 1,
@@ -217,8 +215,8 @@ fn a_connect_after_abort_fails_under_a_carrier_that_outlasts_the_busy_timeout() 
         let bt = net.nodes[A].node.link.busy_timeout_s(0);
         let end = t0 + bt + after;
         net.carrier(b, t0 - 0.2, end);
-        net.nodes[A].node.link.abort(t0);
-        net.nodes[A].node.link.connect(t0, "LA1AAA", "LA9CCC-1", &[]).unwrap();
+        net.abort(A);
+        net.connect(A, "LA1AAA", "LA9CCC-1", &[]);
         net.run_until(bt + 60.0, |n| n.now >= end + 30.0);
         let reqs = sent_by(&net, A, Kind::ConnectReq, t0);
         assert!(reqs.is_empty(), "carrier ending {after} s after the busy timeout: ConnectReqs at {reqs:.2?}");
@@ -241,8 +239,8 @@ fn a_connect_after_a_routed_abort_survives_the_busy_floor() {
         let c = add_caller(&mut net, seed, A);
         net.nodes[c].node.link.set_listen(true);
         let t0 = net.now;
-        net.nodes[A].node.link.abort(t0);
-        net.nodes[A].node.link.connect(t0, "LA1AAA", "LA9CCC-1", &[]).unwrap();
+        net.abort(A);
+        net.connect(A, "LA1AAA", "LA9CCC-1", &[]);
         run_for(&mut net, 60.0, |n| n.nodes[A].node.link.is_connected() || disconnects(n, A) >= 2);
         assert!(
             net.nodes[A].node.link.is_connected() && disconnects(&net, A) == 1,
@@ -263,14 +261,14 @@ fn a_connect_after_abort_survives_a_peer_that_cannot_hear_us() {
     for (seed, busy_timeout_s) in [(620, 60.0), (621, 60.0), (622, 20.0), (623, 0.0)] {
         let mut net = quiet_session_with(seed, &[], LinkConfig { busy_timeout_s, ..LinkConfig::default() });
         let b = net.b();
-        net.nodes[b].node.link.send_data(&data(40_000, seed));
+        net.write(b, &data(40_000, seed));
         net.run_until(120.0, |n| n.nodes[A].host_rx.len() >= 2000 && n.nodes.iter().all(|x| x.tx.is_none()));
         net.hears[b][A] = false;
         let c = add_caller(&mut net, seed, A);
         net.nodes[c].node.link.set_listen(true);
         let t0 = net.now;
-        net.nodes[A].node.link.abort(t0);
-        net.nodes[A].node.link.connect(t0, "LA1AAA", "LA9CCC-1", &[]).unwrap();
+        net.abort(A);
+        net.connect(A, "LA1AAA", "LA9CCC-1", &[]);
         run_for(&mut net, 120.0, |n| n.nodes[A].node.link.is_connected() || disconnects(n, A) >= 2);
         let reqs: Vec<f64> = sent_by(&net, A, Kind::ConnectReq, t0).iter().map(|r| r.0 - t0).collect();
         assert!(
@@ -291,8 +289,9 @@ fn connected_to_c_after_abort(seed: u32) -> (Net, u8) {
     let c = add_caller(&mut net, seed, A);
     net.nodes[A].node.link.set_listen(true);
     let t0 = net.now;
-    net.nodes[A].node.link.abort(t0);
-    net.nodes[c].node.link.connect(t0 + 5.0, "LA9CCC-1", "LA1AAA", &[]).unwrap();
+    net.abort(A);
+    net.run_until(10.0, |n| n.now >= t0 + 5.0);
+    net.connect(c, "LA9CCC-1", "LA1AAA", &[]);
     let ok = run_for(&mut net, 60.0, |n| n.nodes[A].node.link.is_connected() && n.nodes[c].node.link.is_connected());
     assert!(ok, "seed {seed}: C did not connect");
     let quiet = net.now + 5.0;
@@ -308,8 +307,8 @@ fn our_new_sessions_data_waits_for_the_aborted_sessions_disc_ack() {
     for seed in 440..445u32 {
         let (mut net, id) = connected_to_c_after_abort(seed);
         let t = net.now;
-        net.nodes[A].node.link.send_data(&data(200, seed));
-        net.nodes[A].node.on_burst(t, &probe(id, false, 0));
+        net.write(A, &data(200, seed));
+        net.inject(A, 1, &probe(id, false, 0));
         run_for(&mut net, 10.0, |n| !sent_by(n, A, Kind::Data, t).is_empty());
         let disc = *sent_by(&net, A, Kind::Disc, t).first().expect("B's burst got no Disc");
         let link = &net.nodes[A].node.link;
@@ -471,10 +470,10 @@ fn a_new_caller_during_an_abort_is_answered_at_its_first_decoded_connect_req() {
         net.nodes[A].node.link.set_listen(true);
         let c = add_caller(&mut net, seed, A);
         let t0 = net.now;
-        net.nodes[A].node.link.abort(t0);
+        net.abort(A);
         net.run_until(10.0, |n| n.now >= t0 + 1.0);
         let from = net.log.len();
-        net.nodes[c].node.link.connect(net.now, "LA9CCC-1", "LA1AAA", &[]).unwrap();
+        net.connect(c, "LA9CCC-1", "LA1AAA", &[]);
         let connected = run_for(&mut net, 60.0, |n| n.nodes[c].node.link.is_connected());
         let case = format!("seed {seed}, via {digis:?}");
         assert!(connected, "{case}: C did not connect within 60 s");
@@ -492,7 +491,7 @@ fn a_redial_after_a_lost_disc_ack_is_answered_at_its_first_decoded_connect_req()
         let b = net.b();
         net.nodes[A].node.link.set_listen(true);
         let t0 = net.now;
-        net.nodes[A].node.link.abort(t0);
+        net.abort(A);
         // Lose B's DiscAck on its last hop to A: A's neighbour (B, or the digipeater) is
         // sending it.
         net.run_until(60.0, |n| !sent_by(n, b, Kind::DiscAck, t0).is_empty());
@@ -500,8 +499,8 @@ fn a_redial_after_a_lost_disc_ack_is_answered_at_its_first_decoded_connect_req()
         net.lose_next = Some((1, A));
         net.run_until(60.0, |n| n.has(b, &LinkEvent::Disconnected));
         let from = net.log.len();
-        let back: Vec<String> = via(digis).into_iter().rev().collect();
-        net.nodes[b].node.link.connect(net.now, "LA2BBB-1", "LA1AAA", &back).unwrap();
+        let back: Vec<&str> = digis.iter().rev().copied().collect();
+        net.connect(b, "LA2BBB-1", "LA1AAA", &back);
         let connected = run_for(&mut net, 60.0, |n| n.both_connected());
         let case = format!("seed {seed}, via {digis:?}");
         assert!(net.lose_next.is_none(), "{case}: B's DiscAck was not lost");
@@ -527,7 +526,7 @@ fn abort_during_a_file_transfer_closes_the_peer_on_the_one_disc() {
             let k = 2 + rng.next_u32() as usize % 3;
             let frac = rng.next_u32() as f64 / u32::MAX as f64;
             let ts = net.now;
-            net.nodes[b].node.link.send_data(&data(20_000, seed));
+            net.write(b, &data(20_000, seed));
             net.run_until(120.0, |n| sent_by(n, b, Kind::Data, ts).len() >= k);
             let (start, end) = sent_by(&net, b, Kind::Data, ts)[k - 1];
             let at = start + frac * (end - start + 1.5);
@@ -535,8 +534,8 @@ fn abort_during_a_file_transfer_closes_the_peer_on_the_one_disc() {
             let case = format!("seed {seed}, via {digis:?}");
             assert!(net.both_connected(), "{case}: the session ended before the ABORT");
             let t0 = net.now;
-            net.nodes[A].node.link.abort(t0);
-            net.nodes[A].node.link.connect(t0, "LA1AAA", "LA2BBB-1", &via(digis)).expect("CONNECT refused after ABORT");
+            net.abort(A);
+            net.connect(A, "LA1AAA", "LA2BBB-1", digis);
             let new = |n: &Net, i: usize| matches!(&n.nodes[i].node.link.state, State::Connected(s) if s.id != old);
             let connected = run_for(&mut net, 60.0, |n| new(n, A) && new(n, b));
             assert!(connected, "{case}: the new CONNECT did not connect within 60 s");

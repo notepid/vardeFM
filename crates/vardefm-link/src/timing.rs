@@ -103,8 +103,8 @@ impl Link {
         RETRY_SLOT_S.max(self.modem.txdelay as f64 + BUSY_LAG_S)
     }
 
-    /// Extra wait before a direct session's Data retry number `retry` (1 = the first),
-    /// on top of the random back-off, with slots of `slot_s`; `draw` is a random
+    /// Retry slots (each `retry_slot_s`) to wait before a direct session's Data retry
+    /// number `retry` (1 = the first), on top of the random back-off; `draw` is a random
     /// number. If both ends start a burst within a slot of each other, neither hears
     /// the other in time, and both would retry after the same wait and collide again,
     /// every time. So the called station always waits a few slots longer than the
@@ -120,13 +120,13 @@ impl Link {
     /// for each role (even for the caller, odd for the called station) would rule that
     /// out, at twice the caller's random wait; in the link simulation at 25 % burst loss
     /// they made no difference to the time or to the sessions lost.
-    pub(crate) fn direct_retry_wait(slot_s: f64, caller: bool, retry: u32, draw: u32) -> f64 {
-        let role = if caller { 0.0 } else { CALLED_RETRY_SLOTS };
+    pub(crate) fn direct_retry_slots(caller: bool, retry: u32, draw: u32) -> u32 {
+        let role = if caller { 0 } else { CALLED_RETRY_SLOTS };
         let random = match retry.checked_sub(2) {
             None => 0,
             Some(i) => (draw as u64 * RETRY_SLOTS[(i as usize).min(RETRY_SLOTS.len() - 1)] as u64) >> 32,
         };
-        (role + random as f64) * slot_s
+        role + random as u32
     }
 
     /// Wait before resending a burst of `own_s` that we started ourselves (not an answer
@@ -203,7 +203,7 @@ impl Link {
     ///
     /// `(max_retries + 2) × (max_burst_s + retry_wait(hops, peer's role, max_burst_s) +
     /// RETRY_BACKOFF_S × retry_spread(hops))`, plus on a direct route the most retry
-    /// slots its `max_retries` Data retries can wait ([`Self::direct_retry_wait`]).
+    /// slots its `max_retries` Data retries can wait ([`Self::direct_retry_slots`]).
     ///
     /// That is `max_retries` + 1 periods of its longest burst, its wait, its random
     /// backoff and its slots before it declares the link lost, plus one more period as a
@@ -215,7 +215,9 @@ impl Link {
             + RETRY_BACKOFF_S * Self::retry_spread(hops);
         let slots: f64 = if hops == 0 {
             let slot_s = self.retry_slot_s();
-            (1..=self.cfg.max_retries).map(|r| Self::direct_retry_wait(slot_s, !route.caller, r, u32::MAX)).sum()
+            (1..=self.cfg.max_retries)
+                .map(|r| Self::direct_retry_slots(!route.caller, r, u32::MAX) as f64 * slot_s)
+                .sum()
         } else {
             0.0
         };

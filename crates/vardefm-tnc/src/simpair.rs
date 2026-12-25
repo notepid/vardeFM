@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use vardefm_link::LinkConfig;
-use vardefm_modem::{Detector, Modem, OfdmParams, LEVELS, MAX_DIGIS};
+use vardefm_modem::{Detector, Modem, OfdmParams, RxEvent, LEVELS, MAX_DIGIS};
 use vardefm_sim::{transmit, Fading, FmChannelConfig};
 
 /// Audio step: 10 ms.
@@ -127,7 +127,21 @@ impl SimPair {
         if !vardefm_link::valid_hop_margin(cfg.hop_margin_s) {
             return invalid("hop margin must be from 0 to 10 seconds");
         }
-        let channel = FmChannelConfig::by_name(&cfg.mode).unwrap();
+        // A burst whose leader ends before the receiver unsquelches loses its preamble.
+        if cfg.keyup_s.partial_cmp(&cfg.txdelay_s) != Some(std::cmp::Ordering::Less) {
+            return invalid("txdelay must be longer than the key-up delay");
+        }
+        let channel = FmChannelConfig {
+            cnr_db: cfg.cnr_db,
+            fading: cfg.fading,
+            clock_offset_ppm: cfg.ppm,
+            keyup_delay_s: cfg.keyup_s,
+            lead_silence_s: 0.0,
+            ..FmChannelConfig::by_name(&cfg.mode).unwrap()
+        };
+        if let Err(e) = channel.check() {
+            return invalid(&e);
+        }
         let data_port = |p: u16| if p == 0 { 0 } else { p + 1 };
         let ports = [
             HostPort::bind(&cfg.host, cfg.a_port, data_port(cfg.a_port))?,
@@ -158,25 +172,7 @@ impl SimPair {
         let mut host_ports: Vec<Option<HostPort>> = (0..count).map(|_| None).collect();
         host_ports[0] = Some(pa);
         host_ports[count - 1] = Some(pb);
-        let engine = Engine {
-            stations,
-            ports: host_ports,
-            channel: FmChannelConfig {
-                cnr_db: cfg.cnr_db,
-                fading: cfg.fading,
-                clock_offset_ppm: cfg.ppm,
-                keyup_delay_s: cfg.keyup_s,
-                lead_silence_s: 0.0,
-                ..channel
-            },
-            incoming: vec![Vec::new(); count],
-            tx_end: vec![None; count],
-            t: 0,
-            tx_count: 0,
-            stats: stats.clone(),
-            stop: stop.clone(),
-            cfg,
-        };
+        let engine = Engine::new(stations, host_ports, channel, stats.clone(), stop.clone(), cfg);
         let handle = thread::spawn(move || engine.run());
         Ok(Self { addrs, stats, stop, handle: Some(handle) })
     }
@@ -230,6 +226,31 @@ struct Engine {
 }
 
 impl Engine {
+    /// `ports` has one entry per station.
+    fn new(
+        stations: Vec<Station>,
+        ports: Vec<Option<HostPort>>,
+        channel: FmChannelConfig,
+        stats: Arc<Mutex<SimPairStats>>,
+        stop: Arc<AtomicBool>,
+        cfg: SimPairConfig,
+    ) -> Self {
+        assert_eq!(ports.len(), stations.len());
+        let n = stations.len();
+        Self {
+            stations,
+            ports,
+            channel,
+            incoming: vec![Vec::new(); n],
+            tx_end: vec![None; n],
+            t: 0,
+            tx_count: 0,
+            stats,
+            stop,
+            cfg,
+        }
+    }
+
     fn fs(&self) -> f64 {
         self.stations[0].modem().fs() as f64
     }
@@ -287,28 +308,12 @@ impl Engine {
 
             // Receive this step's audio.
             for i in 0..n {
-                let mut chunk = vec![0f32; STEP];
-                let (a, b) = (self.t, self.t + STEP as u64);
-                for (s, audio) in &self.incoming[i] {
-                    let end = s + audio.len() as u64;
-                    if end <= a || *s >= b {
-                        continue;
-                    }
-                    for k in a.max(*s)..b.min(end) {
-                        chunk[(k - a) as usize] += audio[(k - s) as usize];
-                    }
-                }
-                self.incoming[i].retain(|(s, audio)| s + audio.len() as u64 > b);
-                for burst in self.stations[i].rx_audio(now, &chunk) {
-                    let h = burst.header;
-                    let ok = burst.payload.iter().filter(|p| p.is_some()).count();
-                    self.log(format!(
-                        "{now:8.2}s {} rx {:<10} cw {ok:>2}/{:<2} SNR {:5.1} dB",
-                        self.stations[i].name,
-                        format!("{:?}", h.kind),
-                        h.ncw,
-                        burst.snr_db
-                    ));
+                self.receive(i, now);
+            }
+
+            for i in 0..n {
+                for w in self.stations[i].take_waits() {
+                    self.log(format!("{:8.2}s {} {w}", w.at_s, self.stations[i].name));
                 }
             }
 
@@ -335,6 +340,43 @@ impl Engine {
                     thread::sleep(target - real);
                 }
             }
+        }
+    }
+
+    /// Give station `i` the audio reaching it in the step that starts at `self.t`, and
+    /// log what it receives.
+    fn receive(&mut self, i: usize, now: f64) {
+        let mut chunk = vec![0f32; STEP];
+        let (a, b) = (self.t, self.t + STEP as u64);
+        for (s, audio) in &self.incoming[i] {
+            let end = s + audio.len() as u64;
+            if end <= a || *s >= b {
+                continue;
+            }
+            for k in a.max(*s)..b.min(end) {
+                chunk[(k - a) as usize] += audio[(k - s) as usize];
+            }
+        }
+        self.incoming[i].retain(|(s, audio)| s + audio.len() as u64 > b);
+        for e in self.stations[i].rx_audio(now, &chunk) {
+            let name = &self.stations[i].name;
+            let line = match e {
+                RxEvent::Miss(m) => {
+                    let start_s = self.stations[i].rx_time(m.start_sample, b as f64 / self.fs());
+                    format!("{now:8.2}s {name} miss {m}  at {start_s:.3} s")
+                }
+                RxEvent::Burst(burst) => {
+                    let h = burst.header;
+                    let ok = burst.payload.iter().filter(|p| p.is_some()).count();
+                    format!(
+                        "{now:8.2}s {name} rx {:<10} cw {ok:>2}/{:<2} SNR {:5.1} dB",
+                        format!("{:?}", h.kind),
+                        h.ncw,
+                        burst.snr_db
+                    )
+                }
+            };
+            self.log(line);
         }
     }
 
@@ -420,5 +462,42 @@ mod tests {
             let modem = shared_modem(&cfg, OfdmParams::narrow());
             assert_eq!(modem.ofdm.detector(), detector);
         }
+    }
+
+    /// A miss is logged at the time its preamble A arrived, even when the station's
+    /// clock has run ahead of its receiver's (as while it transmits).
+    #[test]
+    fn a_miss_is_logged_at_the_time_it_arrived() {
+        use vardefm_modem::{Burst, Header};
+        let cfg = SimPairConfig { verbose: false, ..SimPairConfig::default() };
+        let params = OfdmParams::narrow();
+        let modem = shared_modem(&cfg, params.clone());
+        let stations = vec![
+            Station::new("A", modem.clone(), LinkConfig::default(), 1),
+            Station::new("B", modem, LinkConfig::default(), 2),
+        ];
+        let stats = Arc::new(Mutex::new(SimPairStats::default()));
+        let channel = FmChannelConfig::by_name("narrow").unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut e = Engine::new(stations, vec![None, None], channel, stats.clone(), stop, cfg);
+        // B's receiver has heard nothing of the first 30 steps.
+        e.t = 30 * STEP as u64;
+        let c = Modem::new(params, 0.0);
+        let burst = Burst { header: Header::default(), payload: Vec::new() };
+        let cut: Vec<f32> = c.modulate_preambles(&burst).iter().map(|x| x * 0.5).collect();
+        // Off the step grid, so a time taken at the step's start or end would show.
+        let at = e.t + 20 * STEP as u64 + 123;
+        e.incoming[1].push((at, cut));
+        for _ in 0..100 {
+            let now = e.t as f64 / e.fs();
+            e.receive(1, now);
+            e.t += STEP as u64;
+        }
+        let log = stats.lock().unwrap().log.clone();
+        let first = log.iter().find(|l| l.contains(" B miss header ")).unwrap_or_else(|| panic!("no miss: {log:?}"));
+        let logged: f64 = first.split(" at ").nth(1).and_then(|r| r.split(' ').next()).unwrap().parse().unwrap();
+        let want = at as f64 / e.fs();
+        let ncp_s = c.ofdm.p.ncp as f64 / e.fs();
+        assert!((logged - want).abs() <= ncp_s, "{first:?}, burst at {want:.3} s");
     }
 }

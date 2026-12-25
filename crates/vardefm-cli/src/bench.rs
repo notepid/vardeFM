@@ -23,7 +23,7 @@ use std::sync::Arc;
 use std::time::Instant;
 use vardefm_dsp::prng::Prng;
 use vardefm_link::LinkConfig;
-use vardefm_modem::{Burst, Detector, Header, Kind, Modem, OfdmParams, Receiver, LEVELS, MAX_PASSES};
+use vardefm_modem::{Burst, Detector, Header, Kind, Modem, OfdmParams, Receiver, RxEvent, LEVELS, MAX_PASSES};
 use vardefm_sim::{transmit, FmChannelConfig};
 
 const CHUNK: usize = 480; // 10 ms, as the sound card delivers it
@@ -53,7 +53,7 @@ fn run(modem: &Arc<Modem>, audio: &[f32]) -> Run {
         let got = rx.push(chunk);
         let dt = t.elapsed().as_secs_f64();
         total += dt;
-        for b in got {
+        for b in got.iter().filter_map(RxEvent::burst) {
             if b.header.ncw > 0 {
                 delay = dt;
                 found += 1;

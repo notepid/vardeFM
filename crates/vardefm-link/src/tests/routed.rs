@@ -56,7 +56,7 @@ fn direct_session_ignores_bursts_a_digipeater_repeated() {
     // them. Anything else with its id is not the peer's: most of all a routed caller's
     // unrepeated burst (route 1, UP 0) heard directly, and copies a digipeater repeated.
     let mut net = Net::new(33, 0.0, 0.0);
-    net.nodes[A].node.link.connect(0.0, "LA1AAA", "LA2BBB-1", &[]).unwrap();
+    net.connect(A, "LA1AAA", "LA2BBB-1", &[]);
     net.run_until(60.0, |n| n.both_connected());
     only_own_answered(&mut net, (false, 0), (false, 0));
 
@@ -93,7 +93,7 @@ fn routed_session_ignores_direct_bursts() {
     // (route 0) is another session's.
     let digis = ["LA3DDD"];
     let mut net = Net::chain(38, 0.0, &digis, LinkConfig::default());
-    net.nodes[A].node.link.connect(0.0, "LA1AAA", "LA2BBB-1", &via(&digis)).unwrap();
+    net.connect(A, "LA1AAA", "LA2BBB-1", &digis);
     net.run_until(120.0, |n| n.both_connected());
     only_own_answered(&mut net, (true, 2), (false, 2));
 
@@ -123,12 +123,12 @@ fn bursts_carry_the_route_field() {
                 }
             }
         };
-        net.nodes[A].node.link.connect(0.0, "LA1AAA", "LA2BBB-1", &via(digis)).unwrap();
+        net.connect(A, "LA1AAA", "LA2BBB-1", digis);
         run(&mut net, &mut sent, &|n| n.both_connected());
-        net.nodes[A].node.link.send_data(b"hello");
-        net.nodes[b].node.link.send_data(b"there");
+        net.write(A, b"hello");
+        net.write(b, b"there");
         run(&mut net, &mut sent, &|n| n.nodes[A].host_rx.len() >= 5 && n.nodes[n.b()].host_rx.len() >= 5);
-        net.nodes[A].node.link.disconnect(net.now);
+        net.disconnect(A);
         run(&mut net, &mut sent, &|n| n.both_idle());
         for kind in [Kind::ConnectReq, Kind::ConnectAck, Kind::Data, Kind::Disc, Kind::DiscAck] {
             assert!(sent.iter().any(|&(_, k, _)| k == kind), "via {digis:?}: no {kind:?} sent");
@@ -144,31 +144,33 @@ fn bursts_carry_the_route_field() {
 fn digipeater_switched_off_drops_the_link_on_both_ends() {
     let mut net = Net::chain(32, 0.0, &["LA3DDD"], LinkConfig::default());
     let b = net.b();
-    net.nodes[A].node.link.connect(0.0, "LA1AAA", "LA2BBB-1", &via(&["LA3DDD"])).unwrap();
+    net.connect(A, "LA1AAA", "LA2BBB-1", &["LA3DDD"]);
     net.run_until(120.0, |n| n.both_connected());
     net.nodes[1].dead = true;
-    net.nodes[A].node.link.send_data(b"hello?");
-    net.nodes[b].node.link.send_data(b"anyone?");
+    net.write(A, b"hello?");
+    net.write(b, b"anyone?");
     net.run_until(600.0, |n| n.both_idle());
     assert!(net.has(A, &LinkEvent::Disconnected) && net.has(b, &LinkEvent::Disconnected));
+    net.settle(60.0);
 }
 
 #[test]
 fn connect_via_absent_digipeater_gives_up() {
     // The station between A and B is not a digipeater for LA9ZZZ.
     let mut net = Net::chain(33, 0.0, &["LA3DDD"], LinkConfig::default());
-    net.nodes[A].node.link.connect(0.0, "LA1AAA", "LA2BBB-1", &via(&["LA9ZZZ"])).unwrap();
+    net.connect(A, "LA1AAA", "LA2BBB-1", &["LA9ZZZ"]);
     let t = net.run_until(120.0, |n| n.nodes[A].node.link.is_idle());
     assert!(t < 60.0, "took {t} s");
     assert_eq!(net.nodes[A].events, vec![LinkEvent::Disconnected]);
     assert!(net.nodes[net.b()].events.is_empty());
+    net.settle(60.0);
 }
 
 #[test]
 fn more_than_two_digipeaters_is_refused() {
     let mut net = Net::new(34, 0.0, 0.0);
     for path in [&["LA3A", "LA3B", "LA3C"][..], &["LA3A", "LA3B", "LA3C", "LA3D"]] {
-        assert!(net.nodes[A].node.link.connect(0.0, "LA1AAA", "LA2BBB-1", &via(path)).is_err(), "via {path:?}");
+        assert!(!net.try_connect(A, "LA1AAA", "LA2BBB-1", path), "via {path:?}");
         assert!(net.nodes[A].node.link.is_idle());
     }
     // Nor is a request through three answered. The header's hop field tops out at
@@ -192,7 +194,7 @@ fn slow_digipeater_resends(delay: f64, hop_margin_s: f64, seed: u32) -> Option<u
     let mut net = Net::chain(seed, 0.0, &digis, LinkConfig { hop_margin_s, ..LinkConfig::default() });
     net.nodes[1].node.set_digipeater(Digipeater::new(&["LA3DDD".to_string()], delay));
     let b = net.b();
-    net.nodes[A].node.link.connect(0.0, "LA1AAA", "LA2BBB-1", &via(&digis)).unwrap();
+    net.connect(A, "LA1AAA", "LA2BBB-1", &digis);
     let da = data(2000, seed);
     let mut queued = false;
     while net.now < 900.0 && net.nodes[b].host_rx != da {
@@ -202,7 +204,7 @@ fn slow_digipeater_resends(delay: f64, hop_margin_s: f64, seed: u32) -> Option<u
         }
         if !queued && net.both_connected() {
             queued = true;
-            net.nodes[A].node.link.send_data(&da);
+            net.write(A, &da);
         }
     }
     let requests = net.sent.iter().filter(|s| s.3 == Kind::ConnectReq).count() as u64;
@@ -231,10 +233,10 @@ fn called_station_banner_does_not_collide_with_connect_ack_repeats() {
     for digis in [&["LA3DDD"][..], &["LA3DDD", "LA4EEE-2"]] {
         let mut net = Net::chain(36, 0.0, digis, LinkConfig::default());
         let b = net.b();
-        net.nodes[A].node.link.connect(0.0, "LA1AAA", "LA2BBB-1", &via(digis)).unwrap();
+        net.connect(A, "LA1AAA", "LA2BBB-1", digis);
         net.run_until(120.0, |n| n.nodes[n.b()].node.link.is_connected());
         let banner = data(500, 36);
-        net.nodes[b].node.link.send_data(&banner);
+        net.write(b, &banner);
         net.run_until(300.0, |n| n.nodes[A].host_rx.len() >= banner.len());
         assert_eq!(net.nodes[A].host_rx, banner);
         let (ra, rb) = (net.nodes[A].node.link.stats.retries, net.nodes[b].node.link.stats.retries);
@@ -246,9 +248,9 @@ fn called_station_banner_does_not_collide_with_connect_ack_repeats() {
 fn path_naming_one_digipeater_twice() {
     let digis = ["LA3DDD"];
     let mut net = Net::chain(37, 0.0, &digis, LinkConfig::default());
-    net.nodes[A].node.link.connect(0.0, "LA1AAA", "LA2BBB-1", &via(&["LA3DDD", "LA3DDD"])).unwrap();
+    net.connect(A, "LA1AAA", "LA2BBB-1", &["LA3DDD", "LA3DDD"]);
     net.run_until(120.0, |n| n.both_connected());
-    net.nodes[A].node.link.send_data(b"twice");
+    net.write(A, b"twice");
     net.run_until(120.0, |n| n.nodes[n.b()].host_rx.len() >= 5);
     assert_eq!(net.nodes[net.b()].host_rx, b"twice");
 }
@@ -259,15 +261,15 @@ fn path_naming_one_digipeater_twice() {
 fn simultaneous_start(digis: &[&str], seed: u32, size: usize, offset: f64) -> Result<(f64, u64, u64), String> {
     let mut net = Net::chain(seed, 0.0, digis, LinkConfig::default());
     let b = net.b();
-    net.nodes[A].node.link.connect(0.0, "LA1AAA", "LA2BBB-1", &via(digis)).unwrap();
+    net.connect(A, "LA1AAA", "LA2BBB-1", digis);
     net.run_until(120.0, |n| n.both_connected());
     let quiet = net.now + 25.0;
     net.run_until(30.0, |n| n.now >= quiet);
     let (da, db) = (data(size, seed), data(size, seed + 7));
-    net.nodes[A].node.link.send_data(&da);
+    net.write(A, &da);
     let at = net.now + offset;
     net.run_until(5.0, |n| n.now >= at);
-    net.nodes[b].node.link.send_data(&db);
+    net.write(b, &db);
     let lost = |n: &Net| n.has(A, &LinkEvent::Disconnected) || n.has(n.b(), &LinkEvent::Disconnected);
     let t = net.run_until(1500.0, |n| {
         lost(n) || n.nodes[A].host_rx.len() >= db.len() && n.nodes[n.b()].host_rx.len() >= da.len()
@@ -376,13 +378,13 @@ fn digipeater_carries_its_own_session_while_relaying() {
         net.hears.push(vec![false, true, false, false]);
         net.hears[d][c] = true;
 
-        net.nodes[A].node.link.connect(0.0, "LA1AAA", "LA2BBB-1", &via(&digis)).unwrap();
-        net.nodes[d].node.link.connect(0.0, "LA3DDD", "LA5CCC", &[]).unwrap();
+        net.connect(A, "LA1AAA", "LA2BBB-1", &digis);
+        net.connect(d, "LA3DDD", "LA5CCC", &[]);
         net.run_until(300.0, |n| n.nodes.iter().all(|p| p.node.link.is_connected()));
         // 2 kB each way on both sessions, all queued at once.
         let sent: Vec<Vec<u8>> = (0..4).map(|i| data(2000, seed + i)).collect();
         for (i, bytes) in sent.iter().enumerate() {
-            net.nodes[i].node.link.send_data(bytes);
+            net.write(i, bytes);
         }
         let from = [b, c, A, d];
         net.run_until(1500.0, |n| (0..4).all(|i| n.nodes[i].host_rx.len() >= sent[from[i]].len()));
