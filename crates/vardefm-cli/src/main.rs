@@ -29,10 +29,10 @@ struct ModemArgs {
     /// Data symbols per frame
     #[arg(long, default_value_t = 40, value_parser = at_least_one)]
     symbols: usize,
-    /// TX spectral tilt in dB/octave (negative tilts down the high carriers). When
+    /// TX spectral tilt in dB/octave, -60 to 60 (negative tilts down the high carriers). When
     /// receiving with the matched filter it also shapes what the receiver looks for:
     /// audio sent with another tilt loses weak frames
-    #[arg(long)]
+    #[arg(long, allow_negative_numbers = true, value_parser = tilt)]
     tilt: Option<f32>,
     /// TX RMS level, 0..1
     #[arg(long)]
@@ -85,12 +85,12 @@ enum Cmd {
         #[command(flatten)]
         det: DetectorArg,
         /// Carrier-to-noise ratio in dB (omit for no noise)
-        #[arg(long)]
+        #[arg(long, allow_negative_numbers = true)]
         cnr: Option<f32>,
         #[arg(long, default_value_t = 10)]
         frames: usize,
         /// Receiver sound-card clock error in ppm
-        #[arg(long, default_value_t = 0.0)]
+        #[arg(long, default_value_t = 0.0, allow_negative_numbers = true)]
         ppm: f32,
         /// Simulated radio key-up time, seconds
         #[arg(long, default_value_t = 0.05)]
@@ -107,7 +107,8 @@ enum Cmd {
         det: DetectorArg,
         #[arg(long, default_value_t = 5)]
         frames: usize,
-        #[arg(long, default_value_t = 0.0)]
+        /// Receiver sound-card clock error in ppm
+        #[arg(long, default_value_t = 0.0, allow_negative_numbers = true)]
         ppm: f32,
         /// Simulated radio key-up time, seconds
         #[arg(long, default_value_t = 0.05)]
@@ -262,10 +263,10 @@ enum Cmd {
         #[arg(long, default_value = "narrow")]
         mode: String,
         /// Carrier-to-noise ratio in dB (omit for no noise)
-        #[arg(long)]
+        #[arg(long, allow_negative_numbers = true)]
         cnr: Option<f32>,
         /// Receiver sound-card clock error in ppm (both directions)
-        #[arg(long, default_value_t = 0.0, allow_hyphen_values = true)]
+        #[arg(long, default_value_t = 0.0, allow_negative_numbers = true)]
         ppm: f32,
         /// Radio key-up time, seconds
         #[arg(long, default_value_t = 0.05)]
@@ -622,6 +623,19 @@ fn at_least_one(s: &str) -> Result<usize, String> {
     }
 }
 
+/// Largest `--tilt` either way, dB/octave: ten times the slope of FM pre-emphasis. The
+/// carrier gains and their squares stay well within f32 over the 4.4 octaves of wide mode.
+const MAX_TILT: f32 = 60.0;
+
+/// Parses `--tilt`.
+fn tilt(s: &str) -> Result<f32, String> {
+    let t: f32 = s.parse().map_err(|e: std::num::ParseFloatError| e.to_string())?;
+    if !(-MAX_TILT..=MAX_TILT).contains(&t) {
+        return Err(format!("must be from -{MAX_TILT} to {MAX_TILT} dB/octave"));
+    }
+    Ok(t)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -630,6 +644,57 @@ mod tests {
     #[test]
     fn cli_definition_is_valid() {
         Cli::command().debug_assert();
+    }
+
+    /// The value `opt` gets from `args`, which follow it on the command line of `cmd`.
+    fn signed_value(cmd: &[&str], opt: &str, args: &[&str]) -> Result<Option<f32>, clap::Error> {
+        let cli = Cli::try_parse_from(["vardefm"].iter().chain(cmd).chain(&[opt]).chain(args))?;
+        Ok(match (cli.cmd, opt) {
+            (Cmd::Sim { ppm, .. } | Cmd::Sweep { ppm, .. } | Cmd::SimPair { ppm, .. }, "--ppm") => Some(ppm),
+            (Cmd::Sim { cnr, .. } | Cmd::SimPair { cnr, .. }, "--cnr") => cnr,
+            (
+                Cmd::Sim { modem, .. } | Cmd::Sweep { modem, .. } | Cmd::TxWav { modem, .. } | Cmd::RxWav { modem, .. },
+                "--tilt",
+            ) => modem.tilt,
+            _ => panic!("{cmd:?} takes no {opt}"),
+        })
+    }
+
+    /// The commands that take `--tilt`, with the arguments they require.
+    const TILT_COMMANDS: [&[&str]; 4] =
+        [&["sim"], &["sweep"], &["tx-wav", "--out", "x.wav"], &["rx-wav", "--in", "x.wav"]];
+
+    /// A negative value is taken as one, and an option whose value is missing does not
+    /// take the option after it instead.
+    #[test]
+    fn signed_options_take_a_negative_value_but_not_the_next_option() {
+        let options: [(&str, &[&[&str]]); 3] = [
+            ("--ppm", &[&["sim"], &["sweep"], &["sim-pair"]]),
+            ("--cnr", &[&["sim"], &["sim-pair"]]),
+            ("--tilt", &TILT_COMMANDS),
+        ];
+        for (opt, cmds) in options {
+            for cmd in cmds {
+                for (text, want) in [("-20", -20.0), ("-2.5", -2.5), ("-0.5", -0.5), ("3", 3.0)] {
+                    assert_eq!(signed_value(cmd, opt, &[text]).unwrap(), Some(want), "{cmd:?} {opt} {text}");
+                }
+                let err = signed_value(cmd, opt, &["--mode", "wide"]).unwrap_err();
+                assert_eq!(err.kind(), clap::error::ErrorKind::InvalidValue, "{cmd:?} {opt}: {err}");
+            }
+        }
+    }
+
+    #[test]
+    fn tilt_must_be_finite_and_in_range() {
+        for cmd in TILT_COMMANDS {
+            for ok in ["-60", "60"] {
+                assert!(signed_value(cmd, "--tilt", &[ok]).is_ok(), "{cmd:?} {ok}");
+            }
+            for bad in ["nan", "inf", "-60.1", "60.1"] {
+                let err = signed_value(cmd, "--tilt", &[bad]).unwrap_err().to_string();
+                assert!(err.contains("dB/octave"), "{cmd:?} {bad}: {err}");
+            }
+        }
     }
 
     /// The detector `args` (after `vardefm`) choose, for every command that takes one.
