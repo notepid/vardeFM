@@ -207,9 +207,9 @@ impl Receiver {
     pub fn push(&mut self, samples: &[f32]) -> Vec<RxEvent> {
         let start = self.buf.len();
         self.buf.extend_from_slice(samples);
-        // A NaN or Inf from the sound card, or a sample so far beyond full scale that a
-        // filter overflows, would make every later output of an IIR filter NaN (the
-        // busy detector's, the preamble search's) and spoil the FFT of the symbol it
+        // A NaN or Inf from the sound card, or a sample far beyond full scale, would
+        // spoil the output of the IIR filters (the busy detector's, the preamble
+        // search's), which ring on after a huge sample, and the FFT of the symbol it
         // falls in. The last good sample takes its place: in a steady tone that is a
         // much smaller step than 0.
         for x in &mut self.buf[start..] {

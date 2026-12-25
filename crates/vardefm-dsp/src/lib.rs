@@ -9,9 +9,8 @@ pub mod qam;
 
 pub use num_complex::Complex32;
 
-/// A received sample beyond this is a glitch: full scale is 1. Far enough beyond it,
-/// a finite sample overflows the high-Q sections of an IIR filter and leaves its state
-/// NaN, so the filters do not take one.
+/// A received sample beyond this is a glitch: full scale is 1. An IIR filter rings after
+/// one, and that can hide a signal or pass for one. So the receive filters do not take one.
 pub const MAX_SAMPLE: f32 = 4.0;
 
 /// The EIA CTCSS tones, Hz.

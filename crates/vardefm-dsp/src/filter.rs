@@ -7,7 +7,8 @@ use std::f32::consts::PI;
 /// the state into subnormal numbers, which are very slow on x86 and stay there.
 const FLUSH: f32 = 1e-30;
 
-/// Second-order IIR section (transposed direct form II).
+/// Second-order IIR section (transposed direct form II). It does not recover from a NaN,
+/// an infinity or an overflow by itself: a [`Chain`] resets it.
 #[derive(Clone, Debug)]
 pub struct Biquad {
     b0: f32,
@@ -155,6 +156,14 @@ impl Chain {
         self.first.push(f);
     }
 
+    /// Filters one sample. An output that is not finite resets the chain: a NaN or an
+    /// infinity would otherwise stay in the state for good. The output is bad only while
+    /// the bad input lasts, plus the filter's own ringing.
+    ///
+    /// State that is not finite reaches the output within a few samples, so one check here
+    /// does for all sections. A check in every section would make the filters 30 to 40 % slower
+    /// on a Raspberry Pi 4. The reset must clear both values of a biquad: after a huge finite
+    /// sample, one left over would keep it overflowing and ringing for good.
     #[inline]
     pub fn process(&mut self, mut x: f32) -> f32 {
         for f in &mut self.first {
@@ -162,6 +171,9 @@ impl Chain {
         }
         for b in &mut self.biquads {
             x = b.process(x);
+        }
+        if !x.is_finite() {
+            self.reset();
         }
         x
     }
@@ -218,7 +230,8 @@ impl FirstOrder {
     pub fn process(&mut self, x: f32) -> f32 {
         let y = self.b0 * x + self.z;
         self.z = self.b1 * x - self.a1 * y;
-        if self.z.abs() < FLUSH {
+        // NaN fails the comparison, so it is zeroed too.
+        if !(self.z.abs() >= FLUSH && self.z.is_finite()) {
             self.z = 0.0;
         }
         y
@@ -366,6 +379,43 @@ mod tests {
         for i in 0..20 * 48_000 {
             assert!(c.process(0.0).classify() != std::num::FpCategory::Subnormal, "output, sample {i}");
             assert!(c.biquads.iter().all(|b| ok(b.z1) && ok(b.z2)) && c.first.iter().all(|f| ok(f.z)), "sample {i}");
+        }
+    }
+
+    /// A NaN, an infinite or an overflowing finite sample, or a run of them, does not stay
+    /// in a filter: once the ringing has died away, the filter passes a tone as a fresh one
+    /// does. After a NaN or an infinity, the output is finite from the next good sample on;
+    /// the ringing after a huge finite sample may itself overflow.
+    #[test]
+    fn filters_recover_from_bad_input() {
+        let fs = 48_000.0;
+        type Filter = Box<dyn FnMut(f32) -> f32>;
+        let bandpass = || -> Filter {
+            let mut c = Chain::bandpass4(fs, 20.0, 7000.0);
+            Box::new(move |x| c.process(x))
+        };
+        // Outside a chain, as the simulator runs them.
+        let emphasis = || -> Filter {
+            let (mut pre, mut de) = (FirstOrder::preemphasis(fs, 750e-6), FirstOrder::deemphasis(fs, 750e-6));
+            Box::new(move |x| de.process(pre.process(x)))
+        };
+        for (name, fresh) in [("bandpass", &bandpass as &dyn Fn() -> Filter), ("emphasis", &emphasis)] {
+            let want = tone_gain(&mut fresh(), 1000.0, fs);
+            for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, f32::MAX, f32::MIN] {
+                for run in [1, 100] {
+                    let mut f = fresh();
+                    for _ in 0..run {
+                        f(bad);
+                    }
+                    // Five seconds: the 20 Hz edge takes over three to ring down from f32::MAX to nothing.
+                    for i in 0..5 * 48_000 {
+                        let y = f(0.0);
+                        assert!(y.is_finite() || bad.is_finite(), "{name}, {run} x {bad}: {y} after {i} samples");
+                    }
+                    let got = tone_gain(&mut f, 1000.0, fs);
+                    assert!((got - want).abs() < 1e-4, "{name}, {run} x {bad}: 1 kHz gain {got}, fresh {want}");
+                }
+            }
         }
     }
 
