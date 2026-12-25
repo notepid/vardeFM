@@ -908,7 +908,14 @@ fn all_but(own: (bool, u8)) -> Vec<(bool, u8)> {
 }
 
 /// A ConnectReq or ConnectAck naming `digis`, with UP and the raw route field.
-fn connect_burst(kind: Kind, session: u8, calls: (&str, &str), digis: &[&str], up: bool, route: u8) -> RxBurst {
+pub(crate) fn connect_burst(
+    kind: Kind,
+    session: u8,
+    calls: (&str, &str),
+    digis: &[&str],
+    up: bool,
+    route: u8,
+) -> RxBurst {
     let flags = if up { FLAG_UP } else { 0 } | route << 2;
     let header = Header { kind, session, ncw: 1, flags, ..Header::default() };
     rx(header, vec![Some(calls_payload(calls.0, calls.1, &via(digis)))])

@@ -370,29 +370,31 @@ and checked by the `fer_gate` test. That file is the reference; roughly, the poi
   remembers a connect attempt that ABORT, DISCONNECT or the busy timeout ended after a
   `ConnectReq` went out, but not one that ran out of tries. Whatever the station is
   doing meanwhile, it follows these rules for each:
-  1. **One `Disc` of its own** for a session that an ABORT or the busy timeout ended.
-     An ended connect attempt sends none unless a `ConnectAck` comes (rule 2). It goes once
-     the channel is clear and rule 4 allows it: after our own burst on the air at the
-     ABORT has ended and any wait for the peer's answer has run out (1.2 s direct,
-     longer through digipeaters). An answer `Disc` (rule 2) takes its place. It gives
-     way to a busy channel, and is dropped once a busy channel has held it back for
-     the busy timeout. After an ABORT, no `Disc` of its own goes if the peer has had a
-     DISCONNECT's `Disc` already, nor if a called station's `ConnectAck` has not gone
-     out (the caller has never heard it). Nor does one go if the called station's
-     answer to a retry of the caller's `ConnectReq` is due: the caller is still
-     connecting, and ignores a `Disc`. After the busy timeout an earlier DISCONNECT's
-     `Disc` does not prevent it: the carrier may have kept that `Disc` from the peer.
-  2. **Late bursts are answered,** in the station's answer slot, busy channel or not.
-     A `Disc` gets a `DiscAck`. Anything else but a connect burst or a `DiscAck` gets a
+  1. **One `Disc` of its own** for a session that an ABORT or the busy timeout ended. An
+     ended connect attempt sends none unless a `ConnectAck` comes (rule 2). The `Disc`
+     goes once the channel is clear and rule 4 allows it: after our own burst on the air
+     at the ABORT has ended and any wait for the peer's answer has run out (1.2 s direct,
+     longer through digipeaters). An answer `Disc` (rule 2) takes its place. It gives way
+     to a busy channel, and is dropped once a busy channel has held it back for the busy
+     timeout. After an ABORT, no `Disc` of its own goes if the peer has had a DISCONNECT's
+     `Disc` already, nor if a called station's `ConnectAck` has not gone out (the caller
+     has never heard it). Nor does one go if the called station's answer to a retry of the
+     caller's `ConnectReq` is due: the caller is still connecting, and ignores a `Disc`.
+     After the busy timeout an earlier DISCONNECT's `Disc` does not prevent it: the
+     carrier may have kept that `Disc` from the peer.
+  2. **Late bursts are answered,** in the station's answer slot, busy channel or not. A
+     `Disc` gets a `DiscAck`. Anything else but a connect burst or a `DiscAck` gets a
      `Disc`. A `ConnectAck` naming the session's call signs means that the called station
      answered a connect attempt we have given up (#86). It may send its first burst right
      after it, and a `Disc` in the slot would collide with that burst. So the station
-     waits as a caller does after `ConnectAck` (1.2 s direct, longer through
-     digipeaters). If a burst comes, it is answered in its slot. If none does, a `Disc`
-     of the station's own goes, on the terms of rule 1. Except: a call
-     aborted before our `ConnectAck` went out answers nothing, and is only refused
-     (rule 5); after a DISCONNECT the peer answered, only a `Disc` of the peer that
-     crossed ours is answered, as the peer has closed.
+     waits as a caller does after `ConnectAck` (1.2 s direct, longer through digipeaters).
+     If a burst comes, it is answered in its slot. If none does, a `Disc` of the station's
+     own goes, on the terms of rule 1. A first burst that starts just as that wait ends
+     can still collide with this `Disc`, mostly through digipeaters, where the station may
+     not hear it start. The called station then learns of the end at its next retry.
+     Except: a call aborted before our `ConnectAck` went out answers nothing, and is only
+     refused (rule 5); after a DISCONNECT the peer answered, only a `Disc` of the peer
+     that crossed ours is answered, as the peer has closed.
   3. **The answers stop** at the first of: the peer's `DiscAck`; our `DiscAck` to the
      peer's `Disc`, after which only a repeat of that `Disc` is answered; a
      `ConnectReq` or `ConnectAck` on the session id that is not the session's own (a
@@ -424,11 +426,12 @@ and checked by the `fer_gate` test. That file is the reference; roughly, the poi
   and an older peer closes on the `Disc` as before.
 - **CONNECT right after ABORT** starts at once. Its first `ConnectReq` waits while the
   aborted session's `Disc` is still to go, and during that `Disc`'s answer wait (1.2 s
-  direct, longer through digipeaters), which the peer's `DiscAck` ends early. A peer
-  that cannot hear us and keeps sending lengthens this: each of its bursts gets a
-  `Disc` and a new answer wait, until it gives up (its link-lost timeout). The busy
-  timeout does not drop the `CONNECT` meanwhile, as the channel is clear between the
-  peer's bursts. A busy channel does: a carrier that holds the first `ConnectReq` back
+  direct, longer through digipeaters), which the peer's `DiscAck` ends early. After an
+  ABORT while connecting, a late `ConnectAck` adds the wait for the called station's first
+  burst (rule 2). A peer that cannot hear us and keeps sending lengthens this: each of its
+  bursts gets a `Disc` and a new answer wait, until it gives up (its link-lost timeout).
+  The busy timeout does not drop the `CONNECT` meanwhile, as the channel is clear between
+  the peer's bursts. A busy channel does: a carrier that holds the first `ConnectReq` back
   for the busy timeout fails the `CONNECT` (DISCONNECTED), as for any call.
 
 **How VardeFM applies the rules for ended sessions.** A peer needs none of this; it is

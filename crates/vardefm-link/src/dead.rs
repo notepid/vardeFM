@@ -415,7 +415,7 @@ impl Dead {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tests::from_peer;
+    use crate::tests::{connect_burst, from_peer};
 
     const TURNAROUND: f64 = 0.3;
 
@@ -479,5 +479,17 @@ mod tests {
         let t = 100.0 - 0.1;
         assert!(dead.on_rx(t, &from_peer(Kind::Disc, 5), None));
         assert_eq!(sent(&mut dead, t + TURNAROUND), Some((Kind::DiscAck, 5)));
+    }
+
+    /// Also once its extensions are used up, an entry lasts until the Disc that a
+    /// ConnectAck calls for has gone.
+    #[test]
+    fn a_connect_ack_just_before_expiry_still_gets_a_disc() {
+        let mut dead = table(&[5]);
+        dead.entries[0].extends_left = 0;
+        let t = 100.0 - 0.1;
+        let ack = connect_burst(Kind::ConnectAck, 5, ("LA1AAA", "LA2BBB"), &[], false, 0);
+        assert!(dead.on_rx(t, &ack, None));
+        assert_eq!(sent(&mut dead, t + 1.2), Some((Kind::Disc, 5)));
     }
 }
