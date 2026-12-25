@@ -79,7 +79,7 @@ sooner), and the `Disc`s after a session ends.
 - **Every ended session answers its late bursts.** Whatever the station is doing, for
   up to 4 sessions that ended (by ABORT, DISCONNECT, the peer's `Disc`, a lost link or
   the busy timeout), a later burst of the session is answered in its slot: a `Disc`
-  with a `DiscAck`, anything else with a `Disc`. So a peer that missed the end learns
+  with a `DiscAck`, a data burst with a `Disc`. So a peer that missed the end learns
   at its next burst, instead of at its own link-lost timeout. That lasts until the
   peer's `DiscAck`, or its `Disc` (after which only a repeat of that `Disc` is
   answered), until a new session is heard starting on the id, or until the peer would
@@ -89,9 +89,10 @@ sooner), and the `Disc`s after a session ends.
   crossed ours. The radio can key after DISCONNECTED for as long as the answers last:
   by default up to about 150 s direct, longer through digipeaters, also during a later
   session. See section 3.3 of [docs/PROTOCOL.md](docs/PROTOCOL.md). On-air compatible.
-- **A connect attempt that ABORT, DISCONNECT or the busy timeout ends** answers a late
-  `ConnectAck` with a `Disc`, so a called station that answered is not left connected
-  until its link-lost timeout. (#86)
+- **A connect attempt that ABORT, DISCONNECT or the busy timeout ends** closes a called
+  station that answered it, instead of leaving it connected until its link-lost timeout.
+  After a late `ConnectAck` the station lets the called station speak first, answers its
+  burst with a `Disc`, and sends a `Disc` anyway if none comes. (#86)
 - `Receiver::push` and `Station::rx_audio` return `Vec<RxEvent>`, a burst or a
   miss each, instead of `Vec<RxBurst>`. `RxEvent::burst` and `RxEvent::into_burst`
   give the bursts alone. `Report` has a new variant, `Miss`. (#121)

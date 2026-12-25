@@ -141,32 +141,23 @@ fn a_connect_after_the_abort_disc_does_not_key_up_into_the_disc_ack() {
 /// session's peer keeps sending and gets a Disc each time.
 #[test]
 fn answers_to_the_aborted_session_do_not_restart_the_held_back_timer() {
-    let mut net = quiet_session(424, &[]);
-    let id = session_id(&net);
-    let t0 = net.now;
-    let link = &mut net.nodes[A].node.link;
-    let turnaround = link.config().turnaround_s;
-    let disc_s = link.disc_s();
-    abort_and_send_disc(link, t0);
-    let t1 = t0 + 5.0;
-    link.connect(t1, "LA1AAA", "LA9ZZZ", &[]).unwrap();
-    let bt = link.busy_timeout_s(0);
-    assert!(link.poll(t1, true).is_none(), "the ConnectReq went into a busy channel");
-    let mut t = t1 + 1.0;
-    while t < t1 + bt + 6.0 && !matches!(link.state, State::Idle) {
-        link.on_burst(t, &probe(id, false, 0));
-        let answer = link.poll(t + turnaround, true).expect("the aborted session's burst got no answer");
-        assert_eq!(answer.header.kind, Kind::Disc);
-        link.tx_done(t + turnaround + disc_s);
-        assert!(link.poll(t + turnaround + disc_s + 0.01, true).is_none());
-        t += 5.0;
+    let (mut net, id, _) = aborted_alone(424, LinkConfig::default());
+    let bt = net.nodes[A].node.link.busy_timeout_s(0);
+    let t = net.now;
+    net.carrier(1, t - 1.0, t + bt + 20.0);
+    net.connect(A, "LA1AAA", "LA9ZZZ", &[]);
+    let connecting = |n: &Net| matches!(n.nodes[A].node.link.state, State::Connecting { .. });
+    while net.now < t + bt + 6.0 && connecting(&net) {
+        assert!(answered_with_a_disc(&mut net, id), "the aborted session's burst got no answer");
+        pass(&mut net, 3.0);
     }
     assert!(
-        matches!(link.state, State::Idle),
+        !connecting(&net),
         "the CONNECT was still held back {:.0} s after it started (busy timeout {bt:.0} s)",
-        t - t1
+        net.now - t
     );
-    assert!(link.take_events().iter().filter(|e| **e == LinkEvent::Disconnected).count() >= 1);
+    assert_eq!(disconnects(&net, A), 2, "one DISCONNECTED for the session, one for the CONNECT");
+    assert!(sent_by(&net, A, Kind::ConnectReq, t).is_empty(), "the ConnectReq went into a busy channel");
 }
 
 /// A CONNECT right after ABORT, to a third station C, under a carrier that ends just
@@ -330,28 +321,23 @@ fn our_new_sessions_data_gives_way_to_a_busy_channel_while_it_waits_for_the_abor
     let seed = 446;
     let (mut net, id) = connected_to_c_after_abort(seed);
     let t = net.now;
-    let link = &mut net.nodes[A].node.link;
-    link.send_data(&data(200, seed));
-    link.on_burst(t, &probe(id, false, 0));
-    let at = t + link.cfg.turnaround_s;
-    let disc = link.poll(at, false).expect("B's burst got no Disc");
-    assert_eq!(disc.header.kind, Kind::Disc);
-    let end = at + link.disc_s();
-    link.tx_done(end);
+    net.write(A, &data(200, seed));
+    net.inject(A, 1, &probe(id, false, 0));
+    net.run_until(5.0, |n| !sent_since(n, t).is_empty() && n.nodes[A].tx.is_none());
+    assert_eq!(sent_since(&net, t), [(Kind::Disc, id)], "B's burst got no Disc");
     // On a clear channel the data comes due, but waits for the Disc's answer.
-    let due = |link: &Link, now: f64| {
-        matches!(&link.state, State::Connected(s)
-            if matches!(s.phase, Phase::Respond { initiated: true, at, .. } if at <= now))
+    let due = |n: &Net| {
+        matches!(&n.nodes[A].node.link.state, State::Connected(s)
+            if matches!(s.phase, Phase::Respond { initiated: true, at, .. } if at <= n.now))
     };
-    let mut now = end;
-    while !due(link, now) {
-        now += 0.01;
-        assert!(link.dead.holds(now), "the Disc's answer wait ended before A's data was due");
-        assert!(link.poll(now, false).is_none(), "A's data went inside the Disc's answer wait");
-    }
-    assert!(link.poll(now, true).is_none());
+    net.run_until(5.0, due);
+    assert!(net.nodes[A].node.link.dead.holds(net.now), "the Disc's answer wait ended before A's data was due");
+    // A carrier that began a while ago is heard at once.
+    net.carrier(1, net.now - 1.0, net.now + 1.0);
+    net.step();
+    assert_eq!(sent_since(&net, t).len(), 1, "A's data went inside the Disc's answer wait");
     assert!(
-        matches!(&link.state, State::Connected(s) if matches!(s.phase, Phase::Idle)),
+        matches!(&net.nodes[A].node.link.state, State::Connected(s) if matches!(s.phase, Phase::Idle)),
         "A's data did not give way to the busy channel"
     );
 }
@@ -361,35 +347,20 @@ fn our_new_sessions_data_gives_way_to_a_busy_channel_while_it_waits_for_the_abor
 #[test]
 fn abort_during_a_disconnects_answer_wait_holds_a_connect() {
     let mut net = quiet_session(450, &[]);
+    net.nodes[1].dead = true;
     let t0 = net.now;
-    let link = &mut net.nodes[A].node.link;
-    link.disconnect(t0);
-    let mut t = t0;
-    let disc = loop {
-        t += 0.05;
-        assert!(t < t0 + 10.0, "the DISCONNECT's Disc never went");
-        if let Some(b) = link.poll(t, false) {
-            break b;
-        }
-    };
-    assert_eq!(disc.header.kind, Kind::Disc);
-    t += link.disc_s();
-    link.tx_done(t);
-    let State::Connected(s) = &link.state else { panic!("not connected") };
+    net.disconnect(A);
+    net.run_until(10.0, |n| !sent_since(n, t0).is_empty() && n.nodes[A].tx.is_none());
+    assert_eq!(sent_since(&net, t0)[0].0, Kind::Disc);
+    let State::Connected(s) = &net.nodes[A].node.link.state else { panic!("not connected") };
     let Phase::Wait { deadline, .. } = s.phase else { panic!("not waiting for the DiscAck: {:?}", s.phase) };
-    link.abort(t + 0.1);
-    link.connect(t + 0.1, "LA1AAA", "LA9ZZZ", &[]).unwrap();
-    let mut first = None;
-    let mut now = t + 0.1;
-    while now < deadline + 10.0 && first.is_none() {
-        if let Some(b) = link.poll(now, false) {
-            first = Some((now, b.header.kind));
-        }
-        now += 0.05;
-    }
-    let (at, kind) = first.expect("nothing went");
-    assert_eq!(kind, Kind::ConnectReq);
-    assert!(at >= deadline, "the ConnectReq went {:.2} s before the DiscAck's wait ended", deadline - at);
+    pass(&mut net, 0.1);
+    let t = net.now;
+    net.abort(A);
+    net.connect(A, "LA1AAA", "LA9ZZZ", &[]);
+    net.run_until(20.0, |n| !sent_since(n, t).is_empty());
+    assert_eq!(sent_since(&net, t)[0].0, Kind::ConnectReq);
+    assert!(net.now >= deadline, "the ConnectReq went {:.2} s before the DiscAck's wait ended", deadline - net.now);
 }
 
 /// ABORT while a DISCONNECT's Disc is on the air, then CONNECT: the ConnectReq waits
@@ -397,32 +368,21 @@ fn abort_during_a_disconnects_answer_wait_holds_a_connect() {
 #[test]
 fn abort_during_a_disconnects_disc_holds_a_connect() {
     let mut net = quiet_session(451, &[]);
+    net.nodes[1].dead = true;
     let t0 = net.now;
-    let link = &mut net.nodes[A].node.link;
-    link.disconnect(t0);
-    let mut t = t0;
-    let disc = loop {
-        t += 0.05;
-        assert!(t < t0 + 10.0, "the DISCONNECT's Disc never went");
-        if let Some(b) = link.poll(t, false) {
-            break b;
-        }
-    };
-    assert_eq!(disc.header.kind, Kind::Disc);
-    link.abort(t + 0.1);
-    link.connect(t + 0.1, "LA1AAA", "LA9ZZZ", &[]).unwrap();
-    let end = t + link.disc_s();
-    link.tx_done(end);
-    assert!(link.poll(end + 0.01, false).is_none(), "the ConnectReq went right after the Disc");
-    let mut now = end;
-    let req = loop {
-        now += 0.05;
-        assert!(now < end + 10.0, "the ConnectReq never went");
-        if let Some(b) = link.poll(now, false) {
-            break b;
-        }
-    };
-    assert_eq!(req.header.kind, Kind::ConnectReq);
+    net.disconnect(A);
+    net.run_until(10.0, |n| n.nodes[A].tx.is_some());
+    assert_eq!(sent_since(&net, t0)[0].0, Kind::Disc);
+    pass(&mut net, 0.1);
+    let t = net.now;
+    net.abort(A);
+    net.connect(A, "LA1AAA", "LA9ZZZ", &[]);
+    net.run_until(20.0, |n| !sent_since(n, t).is_empty());
+    assert_eq!(sent_since(&net, t)[0].0, Kind::ConnectReq);
+    let end = sent_by(&net, A, Kind::Disc, t0)[0].1;
+    let link = &net.nodes[A].node.link;
+    let wait = link.response_wait(0, link.disc_s());
+    assert!(net.now >= end + wait, "the ConnectReq went {:.2} s after the Disc, inside its answer wait", net.now - end);
 }
 
 /// The first ConnectReq that station `at` decoded from `from` after log entry `since`

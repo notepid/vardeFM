@@ -370,7 +370,8 @@ and checked by the `fer_gate` test. That file is the reference; roughly, the poi
   remembers a connect attempt that ABORT, DISCONNECT or the busy timeout ended after a
   `ConnectReq` went out, but not one that ran out of tries. Whatever the station is
   doing meanwhile, it follows these rules for each:
-  1. **One `Disc` of its own,** after an ABORT or the busy timeout only. It goes once
+  1. **One `Disc` of its own** for a session that an ABORT or the busy timeout ended.
+     An ended connect attempt sends none unless a `ConnectAck` comes (rule 2). It goes once
      the channel is clear and rule 4 allows it: after our own burst on the air at the
      ABORT has ended and any wait for the peer's answer has run out (1.2 s direct,
      longer through digipeaters). An answer `Disc` (rule 2) takes its place. It gives
@@ -379,12 +380,16 @@ and checked by the `fer_gate` test. That file is the reference; roughly, the poi
      DISCONNECT's `Disc` already, nor if a called station's `ConnectAck` has not gone
      out (the caller has never heard it). Nor does one go if the called station's
      answer to a retry of the caller's `ConnectReq` is due: the caller is still
-     connecting, and ignores a `Disc`. After the busy timeout one always goes: the
-     carrier may have kept a DISCONNECT's `Disc`s from the peer.
+     connecting, and ignores a `Disc`. After the busy timeout an earlier DISCONNECT's
+     `Disc` does not prevent it: the carrier may have kept that `Disc` from the peer.
   2. **Late bursts are answered,** in the station's answer slot, busy channel or not.
-     A `Disc` gets a `DiscAck`. A `ConnectAck` naming the session's call signs gets a
-     `Disc`: the called station answered a connect attempt we have given up (#86).
-     Anything else but a `DiscAck` or `ConnectReq` gets a `Disc` too. Except: a call
+     A `Disc` gets a `DiscAck`. Anything else but a connect burst or a `DiscAck` gets a
+     `Disc`. A `ConnectAck` naming the session's call signs means that the called station
+     answered a connect attempt we have given up (#86). It may send its first burst right
+     after it, and a `Disc` in the slot would collide with that burst. So the station
+     waits as a caller does after `ConnectAck` (1.2 s direct, longer through
+     digipeaters). If a burst comes, it is answered in its slot. If none does, a `Disc`
+     of the station's own goes, on the terms of rule 1. Except: a call
      aborted before our `ConnectAck` went out answers nothing, and is only refused
      (rule 5); after a DISCONNECT the peer answered, only a `Disc` of the peer that
      crossed ours is answered, as the peer has closed.

@@ -184,6 +184,7 @@ impl Link {
             retries_s: self.peer_retries_s(route),
             extends: self.cfg.max_retries + 2,
             disc_wait_s: self.response_wait(hops, self.disc_s()),
+            peer_first_s: self.response_wait(hops, 0.0),
             busy_limit_s: if busy.is_finite() { busy } else { self.busy_floor_s(hops) },
         }
     }

@@ -50,6 +50,9 @@ pub(crate) struct Lifetime {
     pub(crate) extends: u32,
     /// Wait for the DiscAck after our Disc.
     pub(crate) disc_wait_s: f64,
+    /// Wait after the peer's ConnectAck for its first burst, as a caller that takes the
+    /// ConnectAck waits.
+    pub(crate) peer_first_s: f64,
     /// How long a busy channel may hold back our own Disc.
     pub(crate) busy_limit_s: f64,
 }
@@ -215,7 +218,8 @@ impl Dead {
     }
 
     /// A connect attempt whose ConnectReqs went out has ended (#86): a late ConnectAck gets
-    /// a Disc. `on_air`: the wait after the ConnectReq on the air, if one is. Otherwise
+    /// a Disc (see `on_rx`), and no Disc goes without one: no called station may be there.
+    /// `on_air`: the wait after the ConnectReq on the air, if one is. Otherwise
     /// `wait_until`: when the next ConnectReq could go, as the last one's wait runs until then.
     pub(crate) fn on_connect_end(
         &mut self,
@@ -292,6 +296,15 @@ impl Dead {
                 Kind::Disc
             }
         };
+        // The called station may speak right after its ConnectAck. A Disc in the slot would
+        // meet that burst, and again after each repeat of the ConnectAck. So our own Disc
+        // goes if the station stays quiet; if it speaks, its burst is answered instead.
+        if h.kind == Kind::ConnectAck {
+            let at = now + e.life.peer_first_s;
+            e.until = e.until.max(at + self.turnaround_s);
+            e.own = Some(Own { at, held: None });
+            return true;
+        }
         // The entry lasts until the answer's slot has passed.
         let at = now + self.turnaround_s;
         e.until = e.until.max(at + self.turnaround_s);
@@ -409,7 +422,14 @@ mod tests {
     /// A table with an entry for each of `ids`, connect attempts of ours that ended at 0 s.
     fn table(ids: &[u8]) -> Dead {
         let mut dead = Dead::new(TURNAROUND);
-        let life = Lifetime { horizon_s: 100.0, retries_s: 50.0, extends: 3, disc_wait_s: 1.2, busy_limit_s: 60.0 };
+        let life = Lifetime {
+            horizon_s: 100.0,
+            retries_s: 50.0,
+            extends: 3,
+            disc_wait_s: 1.2,
+            peer_first_s: 1.2,
+            busy_limit_s: 60.0,
+        };
         for &id in ids {
             let calls = Calls { caller: "LA1AAA".into(), called: "LA2BBB".into(), path: Vec::new() };
             dead.on_connect_end(0.0, id, calls, life, None, f64::NEG_INFINITY);

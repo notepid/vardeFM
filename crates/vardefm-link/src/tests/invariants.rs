@@ -431,11 +431,12 @@ struct Owed {
 /// that has ended (PROTOCOL 3.3), whatever the link does by then. For one that has ended
 /// a link sends:
 /// - one answer for each burst of it heard, from its peer if it had a partner: a
-///   `DiscAck` for a `Disc`, a `Disc` for anything else but a connect request. Once the
+///   `DiscAck` for a `Disc`, a `Disc` for anything else but a connect burst. Once the
 ///   peer has sent a `Disc`, or the session ended on its `DiscAck`, only a `Disc` is
 ///   answered; after a later `DiscAck`, nothing.
-/// - one `Disc` of its own, before any answer. None for a connect attempt, once the peer
-///   has closed, nor on an ABORT after a DISCONNECT's `Disc`.
+/// - one `Disc` of its own after the end of a session, before any answer, and one for
+///   each `ConnectAck` heard since the end, unless an answer goes first. None once the
+///   peer has closed, nor on an ABORT after a DISCONNECT's `Disc`.
 ///
 /// Nothing at all for a session never answered. Looser than the link: the log does not
 /// tell a link loss from the busy timeout, so a `Disc` after a link loss passes; a burst
@@ -475,7 +476,9 @@ fn quiet_idle(log: &[Event], sessions: &[HostSession], stations: usize, out: &mu
                 let of_id = |s: &&HostSession| matches!(&log[s.start], Event::Host { session, .. } if *session == id);
                 let session = sessions.iter().rev().filter(of_id).find(|s| s.at == *to && s.start < i);
                 let peer = session.and_then(|s| s.peer).map(|p| sessions[p].at);
-                let from_peer = peer.is_none_or(|p| origin(log, i) == Some(p));
+                // A digipeater's repeat of the station's own burst is not the peer's.
+                let sender = origin(log, i);
+                let from_peer = sender != Some(*to) && peer.is_none_or(|p| sender == Some(p));
                 if let Some(o) = owed.get_mut(&(*to, header.session)).filter(|_| from_peer) {
                     match header.kind {
                         Kind::Disc => {
@@ -486,6 +489,7 @@ fn quiet_idle(log: &[Event], sessions: &[HostSession], stations: usize, out: &mu
                         Kind::DiscAck => o.silent |= o.ended,
                         Kind::ConnectReq => {}
                         _ if o.peer_closed => {}
+                        Kind::ConnectAck => o.own |= o.ended,
                         _ => o.answer = Some(Kind::Disc),
                     }
                 }
@@ -1004,8 +1008,8 @@ mod checks {
         assert_eq!(quiet_breaches(log, twice), [2]);
     }
 
-    /// A connect attempt that has ended answers a late ConnectAck with a Disc, and starts
-    /// none itself.
+    /// A connect attempt that has ended sends a Disc of its own for a late ConnectAck, and
+    /// none without one.
     #[test]
     fn quiet_idle_allows_a_disc_for_a_late_connect_ack() {
         let log = vec![
@@ -1014,8 +1018,26 @@ mod checks {
             input(A, HostInput::Abort),
             tell(A, LinkEvent::Disconnected),
         ];
-        let late = vec![hear(A, B1, h(Kind::ConnectAck)), key(A, h(Kind::Disc), false)];
+        let late = vec![hear(A, B1, h(Kind::ConnectAck)), key(A, h(Kind::Disc), true)];
         assert_eq!(quiet_breaches(log.clone(), late), []);
-        assert_eq!(quiet_breaches(log, vec![key(A, h(Kind::Disc), true)]), [0]);
+        assert_eq!(quiet_breaches(log.clone(), vec![key(A, h(Kind::Disc), true)]), [0]);
+        // A digipeater's repeats of A's own bursts call for nothing and end nothing.
+        let hop1 = |kind| {
+            let mut h = h(kind);
+            h.set_hop(1);
+            h
+        };
+        let echo = vec![
+            hear(A, B1, h(Kind::ConnectAck)),
+            key(A, h(Kind::Disc), true),
+            hear(C, A, h(Kind::Disc)),
+            repeat(C, hop1(Kind::Disc)),
+            hear(A, C, hop1(Kind::Disc)),
+            hear(A, B1, h(Kind::Data)),
+            key(A, h(Kind::Disc), false),
+            hear(A, C, hop1(Kind::Disc)),
+            key(A, h(Kind::DiscAck), false),
+        ];
+        assert_eq!(quiet_breaches(log, echo), [8]);
     }
 }

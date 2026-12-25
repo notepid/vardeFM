@@ -873,15 +873,28 @@ fn probe(session: u8, up: bool, route: u8) -> RxBurst {
     rx(Header { kind: Kind::Data, session, flags, ..Header::default() }, Vec::new())
 }
 
-/// ABORTs the session of `link` at `t0`, with the channel clear, and puts its Disc on
-/// the air at once. Returns when the Disc ends.
-fn abort_and_send_disc(link: &mut Link, t0: f64) -> f64 {
-    link.abort(t0);
-    let disc = link.poll(t0, false).expect("the abort's Disc did not go");
-    assert_eq!(disc.header.kind, Kind::Disc);
-    let end = t0 + link.disc_s();
-    link.tx_done(end);
-    end
+/// Runs `net` for `s` seconds.
+fn pass(net: &mut Net, s: f64) {
+    let end = net.now + s;
+    net.run_until(s + 1.0, |n| n.now >= end);
+}
+
+/// A quiet direct session of A's with `cfg`, B then switched off, that A ABORTs; A's Disc
+/// has gone out. Returns the session's id, and when the ABORT was.
+fn aborted_alone(seed: u32, cfg: LinkConfig) -> (Net, u8, f64) {
+    let mut net = quiet_session_with(seed, &[], cfg);
+    let id = session_id(&net);
+    net.nodes[1].dead = true;
+    let t0 = net.now;
+    net.abort(A);
+    pass(&mut net, 1.0);
+    assert_eq!(sent_since(&net, t0), [(Kind::Disc, id)], "the abort's Disc did not go");
+    (net, id, t0)
+}
+
+/// Kind and session of each burst A's own link has sent since `t`.
+fn sent_since(net: &Net, t: f64) -> Vec<(Kind, u8)> {
+    net.sent_headers.iter().filter(|s| s.0 == A && s.1 >= t).map(|s| (s.2.kind, s.2.session)).collect()
 }
 
 /// A burst of `kind` from the peer of a direct session `session`.
@@ -1023,15 +1036,14 @@ fn session_id(net: &Net) -> u8 {
     s.id
 }
 
-/// Hands `link` a burst of session `id` at `t`, and returns whether it answered with a
-/// Disc of that session in the answer slot (which then goes on the air).
-fn answered_with_a_disc(link: &mut Link, id: u8, t: f64) -> bool {
-    let turnaround = link.config().turnaround_s;
-    let disc_s = link.disc_s();
-    link.on_burst(t, &probe(id, false, 0));
-    let got = link.poll(t + turnaround, false);
-    if got.is_some() {
-        link.tx_done(t + turnaround + disc_s);
-    }
-    got.is_some_and(|b| b.header.kind == Kind::Disc && b.header.session == id)
+/// Hands A a burst of its session `id` from B now, and returns whether A answers with a
+/// Disc of that session in the answer slot. Runs until that Disc is over.
+fn answered_with_a_disc(net: &mut Net, id: u8) -> bool {
+    let t = net.now;
+    let turnaround = net.nodes[A].node.link.config().turnaround_s;
+    net.inject(A, 1, &probe(id, false, 0));
+    pass(net, turnaround + 2.0 * DT);
+    let got = sent_since(net, t) == [(Kind::Disc, id)];
+    pass(net, 1.0);
+    got
 }
