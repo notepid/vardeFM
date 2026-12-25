@@ -6,8 +6,8 @@ run the same minor version.
 
 ## [Unreleased]
 
-On-air compatible with 0.3.0 to 0.3.3: only timing changed: retries, and replies start
-sooner.
+On-air compatible with 0.3.0 to 0.3.3: only timing changed (retries, and replies start
+sooner), and the `Disc`s after a session ends.
 
 ### Added
 - **`vardefm devices` shows each sound card's id, and `--audio-in` / `--audio-out`
@@ -53,8 +53,8 @@ sooner.
   that busy channel may still be the peer's burst the link waits for). The radio log
   and `sim-pair` print a `wait` line for each, and `RadioEngine::reports` gets a
   `Report::Wait`. Left out: the turnaround before an answer, the short random wait
-  before a burst on a quiet channel, and the last Disc of a session that a busy
-  channel ended, held back until the channel is clear. Not a host line:
+  before a burst on a quiet channel, and what an ended session holds back: its last
+  `Disc`, and a burst of ours that waits for it. Not a host line:
   host-protocol clients see no change. Not in the C API's reports; its log callback
   gets the lines. `Link::take_waits` and `Station::take_waits` hand them out. (#125)
 - **`Ofdm::demodulate_header`**: demodulates a burst's header with the header's channel
@@ -64,6 +64,36 @@ sooner.
   (`RX_HP`). (#14)
 
 ### Changed
+- **ABORT no longer holds the station.** In 0.3.3 an aborting station repeated its `Disc`
+  up to 4 times, until a deadline from the ABORT (the busy timeout, or longer if the 4
+  `Disc`s needed it), and meanwhile ignored incoming calls (#84) and held back a `CONNECT`
+  (#85). Now ABORT ends the session at once and sends one `Disc`: in the answer slot after
+  the peer's next burst, or else on a clear channel, giving way to a busy channel up to
+  the busy timeout. A `CONNECT`, or a call from another station, starts at once, and once
+  a session was aborted a `ConnectReq` waits only for the `Disc` and its `DiscAck` (the
+  `Disc`'s answer wait, again after each burst of a peer that cannot hear us, until it
+  gives up); that wait on a clear channel does not count toward the busy timeout. A
+  carrier that lasts the busy timeout now fails that `CONNECT` (DISCONNECTED), as for any
+  call; in 0.3.3 the `CONNECT` waited for the abort's deadline and then started. (#58,
+  #84, #85)
+- **Every ended session answers its late bursts.** Whatever the station is doing, for
+  up to 4 sessions that ended (by ABORT, DISCONNECT, the peer's `Disc`, a lost link or
+  the busy timeout), a later burst of the session is answered in its slot: a `Disc`
+  with a `DiscAck`, a data burst with a `Disc`. So a peer that missed the end learns
+  at its next burst, instead of at its own link-lost timeout. That lasts until the
+  peer's `DiscAck`, or its `Disc` (after which only a repeat of that `Disc` is
+  answered), until a new session is heard starting on the id, or until the peer would
+  have declared the link lost. In 0.3.3 only the last closed session's repeated `Disc`
+  was answered, and only while idle. A call aborted before our `ConnectAck` went out
+  gets no answers, and a DISCONNECT the peer answered only answers a `Disc` that
+  crossed ours. The radio can key after DISCONNECTED for as long as the answers last:
+  by default up to about 150 s direct, longer through digipeaters, also during a later
+  session. See section 3.3 of [docs/PROTOCOL.md](docs/PROTOCOL.md). On-air compatible.
+- **A connect attempt that ABORT, DISCONNECT or the busy timeout ends** closes a called
+  station that answered it, instead of leaving it connected until its link-lost timeout.
+  After a late `ConnectAck` the station lets the called station speak first, answers its
+  burst with a `Disc`, and sends a `Disc` anyway if none comes. A `CONNECT` made
+  meanwhile waits for this too. (#86)
 - `Receiver::push` and `Station::rx_audio` return `Vec<RxEvent>`, a burst or a
   miss each, instead of `Vec<RxBurst>`. `RxEvent::burst` and `RxEvent::into_burst`
   give the bursts alone. `Report` has a new variant, `Miss`. (#121)

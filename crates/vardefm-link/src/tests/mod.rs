@@ -6,13 +6,14 @@
 use super::wire::{calls_payload, parse_calls_payload};
 use super::*;
 use invariants::{Invariant, Limits, Violation};
-use vardefm_modem::{OfdmParams, RxBurst, FLAG_POLL, MAX_DIGIS};
+use vardefm_modem::{Burst, OfdmParams, RxBurst, FLAG_POLL, MAX_DIGIS};
 
 mod abort;
 mod abort_connect;
 mod abort_refused;
 mod busy;
 mod connect;
+mod dead;
 mod direct;
 mod events;
 mod invariants;
@@ -84,6 +85,9 @@ const KEY_UP_S: f64 = 0.6;
 
 const A: usize = 0;
 
+/// How long after a burst ends the fake channel delivers it.
+const AIR_DELAY_S: f64 = 0.02;
+
 /// The sender `net.inject` names for a burst from a station that is not in the `Net`.
 const STRANGER: usize = usize::MAX;
 
@@ -91,10 +95,10 @@ const STRANGER: usize = usize::MAX;
 /// ending, by station index; deliveries, in the order the bursts arrive (the random
 /// draws follow that order, so it stays); transmissions starting, by station index;
 /// then what is left for the hosts: the BUFFER reports. Each call `Net` makes on a
-/// station (or the test makes through `Net`) is followed at once by an `AbortEnded` if
-/// the abort ended in it, then by the host events the call produced. Host events from
-/// a call the test makes on a link directly, past `Net`, are logged before the next call
-/// `Net` makes on that station, or at the end of the step, with no cause.
+/// station (or the test makes through `Net`) is followed at once by the host events the
+/// call produced. Host events from a call the test makes on a link directly, past
+/// `Net`, are logged before the next call `Net` makes on that station, or at the end of
+/// the step, with no cause.
 #[derive(Clone, Debug)]
 enum Event {
     /// A station keyed up. `repeat`: a digipeater repeat. `initiated`: the link started
@@ -129,9 +133,6 @@ enum Event {
     Host { t: f64, at: usize, event: LinkEvent, session: Option<u8>, cause: Option<usize> },
     /// The test, as host, told the link something, and whether the link took it.
     HostIn { t: f64, at: usize, input: HostInput, accepted: bool },
-    /// An aborted session's Disc exchange is over (the link left `State::Aborting`).
-    /// `cause` as for `Host`.
-    AbortEnded { t: f64, at: usize, cause: Option<usize> },
 }
 
 /// Why a burst did not get to a station, in the order the checks run.
@@ -160,8 +161,7 @@ impl Event {
             | Event::Heard { t, .. }
             | Event::Lost { t, .. }
             | Event::Host { t, .. }
-            | Event::HostIn { t, .. }
-            | Event::AbortEnded { t, .. } => t,
+            | Event::HostIn { t, .. } => t,
         }
     }
 }
@@ -193,11 +193,6 @@ fn host(at: usize, event: LinkEvent) -> impl Fn(&Event) -> bool {
 /// Station `at`'s host sent ABORT.
 fn aborted(at: usize) -> impl Fn(&Event) -> bool {
     move |e| matches!(e, Event::HostIn { at: a, input: HostInput::Abort, .. } if *a == at)
-}
-
-/// Station `at`'s aborted session's Disc exchange ended.
-fn abort_ended(at: usize) -> impl Fn(&Event) -> bool {
-    move |e| matches!(e, Event::AbortEnded { at: a, .. } if *a == at)
 }
 
 /// A burst as a receiver decodes it, at a good SNR.
@@ -330,26 +325,17 @@ impl Net {
         self.cursor = self.log.len();
     }
 
-    fn aborting(&self, i: usize) -> bool {
-        matches!(self.nodes[i].node.link.state, State::Aborting(_))
-    }
-
     /// Before a call on station `i`'s node: logs, with no cause, the host events a call
-    /// past `Net` left, and returns whether the station is aborting, for `after_call`.
-    fn before_call(&mut self, i: usize) -> bool {
+    /// past `Net` left.
+    fn before_call(&mut self, i: usize) {
         let events = std::mem::take(&mut self.nodes[i].node.link.events);
         self.log_host(i, events, None);
-        self.aborting(i)
     }
 
-    /// After a call on station `i`'s node: logs `AbortEnded` if it was aborting before
-    /// the call (`was`) and is not now, then the host events the call produced, so that
-    /// they are in order and `Host.session` is read from the state they left. `cause`:
-    /// the event the call logged, if any.
-    fn after_call(&mut self, i: usize, was: bool, cause: Option<usize>) {
-        if was && !self.aborting(i) {
-            self.log.push(Event::AbortEnded { t: self.now, at: i, cause });
-        }
+    /// After a call on station `i`'s node: logs the host events the call produced, so
+    /// that they are in order and `Host.session` is read from the state they left.
+    /// `cause`: the event the call logged, if any.
+    fn after_call(&mut self, i: usize, cause: Option<usize>) {
         let events = std::mem::take(&mut self.nodes[i].node.link.events);
         self.log_host(i, events, cause);
     }
@@ -362,7 +348,7 @@ impl Net {
                 n.host_rx.extend_from_slice(d);
             }
             let session = match (&e, &n.node.link.state) {
-                (LinkEvent::Connected { .. }, State::Connected(s) | State::Aborting(s)) => Some(s.id),
+                (LinkEvent::Connected { .. }, State::Connected(s)) => Some(s.id),
                 _ => None,
             };
             self.log.push(Event::Host { t: self.now, at, event: e.clone(), session, cause });
@@ -371,28 +357,26 @@ impl Net {
     }
 
     /// Whether station `i` started the burst it just keyed up itself: from the burst
-    /// first, then from its link's state after `poll`. A burst sent while the link is
-    /// not `Sending` is a one-off: a parting `Disc` (only from an idle link), or a
-    /// `DiscAck` to a closed session's repeated Disc, still owed when a CONNECT or the
-    /// peer's ConnectReq has put the link in a new session. Anything else panics.
-    fn initiated(&self, i: usize, header: &Header, repeat: bool) -> bool {
+    /// first, then from its link's state after `poll`. An ended session's burst is an
+    /// answer if one was due when `poll` ran (`answer_due`), else its own Disc. Any
+    /// other burst sent while the link is not `Sending` panics.
+    fn initiated(&self, i: usize, header: &Header, repeat: bool, answer_due: bool) -> bool {
         if repeat {
             return false;
+        }
+        if self.nodes[i].node.link.dead.on_air() {
+            return !answer_due;
         }
         if header.kind == Kind::ConnectReq {
             return true;
         }
         let state = &self.nodes[i].node.link.state;
-        if let State::Connected(s) | State::Aborting(s) = state {
+        if let State::Connected(s) = state {
             if let Phase::Sending { initiated, .. } = s.phase {
                 return initiated;
             }
         }
-        match (header.kind, state) {
-            (Kind::DiscAck, _) => false,
-            (Kind::Disc, State::Idle) => true,
-            (kind, _) => panic!("{} sent a {kind:?} while not sending", self.nodes[i].name),
-        }
+        panic!("{} sent a {:?} while not sending", self.nodes[i].name, header.kind)
     }
 
     fn tick(&mut self) {
@@ -402,12 +386,12 @@ impl Net {
         for i in 0..self.nodes.len() {
             if self.nodes[i].tx.as_ref().is_some_and(|t| now >= t.1) {
                 let (start, end, ..) = self.nodes[i].tx.take().unwrap();
-                let was = self.before_call(i);
+                self.before_call(i);
                 self.nodes[i].node.tx_done(now);
                 self.airtime += end - start;
                 let cause = Some(self.log.len());
                 self.log.push(Event::Unkeyed { t: now, from: i });
-                self.after_call(i, was, cause);
+                self.after_call(i, cause);
             }
         }
         // Deliver.
@@ -459,10 +443,12 @@ impl Net {
                 continue;
             }
             let busy = self.busy(i);
-            let was = self.before_call(i);
+            // An ended session's answer due now goes in this poll (see `initiated`).
+            let answer_due = self.nodes[i].node.link.dead.answer_due(now);
+            self.before_call(i);
             let polled = self.nodes[i].node.poll(now, busy);
             let Some((b, digi)) = polled else {
-                self.after_call(i, was, None);
+                self.after_call(i, None);
                 continue;
             };
             let dur = self.modem.burst_seconds(b.header.level, b.header.ncw as usize) as f64;
@@ -485,7 +471,7 @@ impl Net {
             let end = now + dur;
             for to in 0..self.nodes.len() {
                 if self.hears[to][i] {
-                    self.air.push((end + 0.02, to, b.clone(), now, end, i));
+                    self.air.push((end + AIR_DELAY_S, to, b.clone(), now, end, i));
                 }
             }
             self.history.push((i, now, end));
@@ -493,12 +479,12 @@ impl Net {
                 self.sent.push((i, now, end, b.header.kind));
                 self.sent_headers.push((i, now, b.header));
             }
-            let initiated = self.initiated(i, &b.header, digi);
+            let initiated = self.initiated(i, &b.header, digi, answer_due);
             let info = (!digi).then(|| self.nodes[i].node.link.last_tx().clone());
             let cause = Some(self.log.len());
             self.log.push(Event::Keyed { t: now, from: i, header: b.header, repeat: digi, initiated, busy, info, end });
             self.nodes[i].tx = Some((now, end, b, digi));
-            self.after_call(i, was, cause);
+            self.after_call(i, cause);
         }
         // What is left: the BUFFER reports, which `take_events` makes.
         for at in 0..self.nodes.len() {
@@ -514,12 +500,13 @@ impl Net {
             let s = &n.nodes[to].node.link.stats;
             s.codewords_received - s.codewords_failed
         };
-        let (was, before) = (self.before_call(to), usable(self));
+        self.before_call(to);
+        let before = usable(self);
         self.nodes[to].node.on_burst(self.now, rx);
         let codewords_ok = (usable(self) - before) as usize;
         let cause = Some(self.log.len());
         self.log.push(Event::Heard { t: self.now, to, from, header: rx.header, codewords_ok, injected });
-        self.after_call(to, was, cause);
+        self.after_call(to, cause);
     }
 
     /// Hands a burst straight to station `to`, past the air, as if from `from` (or from a
@@ -540,11 +527,11 @@ impl Net {
     /// Runs `f` on station `at`'s link as its host, and logs `input`. `f` returns
     /// whether the link took the input, which is returned.
     fn host_input(&mut self, at: usize, input: HostInput, f: impl FnOnce(&mut Link, f64) -> bool) -> bool {
-        let was = self.before_call(at);
+        self.before_call(at);
         let accepted = f(&mut self.nodes[at].node.link, self.now);
         let cause = Some(self.log.len());
         self.log.push(Event::HostIn { t: self.now, at, input, accepted });
-        self.after_call(at, was, cause);
+        self.after_call(at, cause);
         accepted
     }
 
@@ -687,7 +674,6 @@ impl Net {
                     };
                     format!("{} host -> {input}{}", name(*at), if *accepted { "" } else { " (refused)" })
                 }
-                Event::AbortEnded { at, .. } => format!("{} abort ended", name(*at)),
             };
             format!("{:8.2} {what}", e.t())
         };
@@ -887,13 +873,49 @@ fn probe(session: u8, up: bool, route: u8) -> RxBurst {
     rx(Header { kind: Kind::Data, session, flags, ..Header::default() }, Vec::new())
 }
 
+/// Runs `net` for `s` seconds.
+fn pass(net: &mut Net, s: f64) {
+    let end = net.now + s;
+    net.run_until(s + 1.0, |n| n.now >= end);
+}
+
+/// A quiet direct session of A's with `cfg`, B then switched off, that A ABORTs; A's Disc
+/// has gone out. Returns the session's id, and when the ABORT was.
+fn aborted_alone(seed: u32, cfg: LinkConfig) -> (Net, u8, f64) {
+    let mut net = quiet_session_with(seed, &[], cfg);
+    let id = session_id(&net);
+    net.nodes[1].dead = true;
+    let t0 = net.now;
+    net.abort(A);
+    pass(&mut net, 1.0);
+    assert_eq!(sent_since(&net, t0), [(Kind::Disc, id)], "the abort's Disc did not go");
+    (net, id, t0)
+}
+
+/// Kind and session of each burst A's own link has sent since `t`.
+fn sent_since(net: &Net, t: f64) -> Vec<(Kind, u8)> {
+    net.sent_headers.iter().filter(|s| s.0 == A && s.1 >= t).map(|s| (s.2.kind, s.2.session)).collect()
+}
+
+/// A burst of `kind` from the peer of a direct session `session`.
+pub(crate) fn from_peer(kind: Kind, session: u8) -> RxBurst {
+    rx(Header { kind, ..probe(session, false, 0).header }, Vec::new())
+}
+
 /// Every (UP, route field) a burst can carry, except `own`.
 fn all_but(own: (bool, u8)) -> Vec<(bool, u8)> {
     [false, true].into_iter().flat_map(|up| (0..4).map(move |r| (up, r))).filter(|&c| c != own).collect()
 }
 
 /// A ConnectReq or ConnectAck naming `digis`, with UP and the raw route field.
-fn connect_burst(kind: Kind, session: u8, calls: (&str, &str), digis: &[&str], up: bool, route: u8) -> RxBurst {
+pub(crate) fn connect_burst(
+    kind: Kind,
+    session: u8,
+    calls: (&str, &str),
+    digis: &[&str],
+    up: bool,
+    route: u8,
+) -> RxBurst {
     let flags = if up { FLAG_UP } else { 0 } | route << 2;
     let header = Header { kind, session, ncw: 1, flags, ..Header::default() };
     rx(header, vec![Some(calls_payload(calls.0, calls.1, &via(digis)))])
@@ -958,7 +980,11 @@ fn quiet_session(seed: u32, digis: &[&str]) -> Net {
 
 /// As `quiet_session`, with `cfg` (its `keepalive_s` is set to 600 s).
 fn quiet_session_with(seed: u32, digis: &[&str], cfg: LinkConfig) -> Net {
-    let cfg = LinkConfig { keepalive_s: 600.0, ..cfg };
+    settled_session(seed, digis, LinkConfig { keepalive_s: 600.0, ..cfg })
+}
+
+/// As `quiet_session_with`, but `cfg` is used as it is, so keepalives may fall due.
+fn settled_session(seed: u32, digis: &[&str], cfg: LinkConfig) -> Net {
     let mut net = Net::chain(seed, 0.0, digis, cfg);
     net.connect(A, "LA1AAA", "LA2BBB-1", digis);
     net.run_until(120.0, |n| n.both_connected());
@@ -966,4 +992,65 @@ fn quiet_session_with(seed: u32, digis: &[&str], cfg: LinkConfig) -> Net {
     let quiet = net.now + window.max(20.0);
     net.run_until(window + 60.0, |n| n.now >= quiet && n.air_clear());
     net
+}
+
+/// Adds a station C (LA9CCC-1) that hears only station `neighbour`, which hears only it
+/// besides its own neighbours. Returns its index. `Net::b` and the helpers built on it
+/// no longer find B after this: keep B's index from before.
+fn add_caller(net: &mut Net, seed: u32, neighbour: usize) -> usize {
+    let cfg = LinkConfig { keepalive_s: 600.0, ..LinkConfig::default() };
+    let mut link = Link::new(net.modem.clone(), cfg, seed + 50);
+    link.set_mycalls(vec!["LA9CCC-1".into()]);
+    net.nodes.push(Peer {
+        name: "C".into(),
+        node: Node::new(link),
+        tx: None,
+        host_rx: Vec::new(),
+        events: Vec::new(),
+        dead: false,
+    });
+    let c = net.nodes.len() - 1;
+    for row in &mut net.hears {
+        row.push(false);
+    }
+    net.hears.push(vec![false; c + 1]);
+    net.hears[c][neighbour] = true;
+    net.hears[neighbour][c] = true;
+    c
+}
+
+/// A ABORTs its session with B through `digis`; B closes on A's Disc, but its DiscAck
+/// never reaches A, so A still answers the session. Returns the net once all is quiet,
+/// with A's old session id.
+fn aborted_with_a_lost_disc_ack(seed: u32, digis: &[&str]) -> (Net, u8) {
+    let mut net = quiet_session(seed, digis);
+    let b = net.b();
+    let id = session_id(&net);
+    // The next burst from B to its neighbour towards A, the DiscAck, is lost.
+    net.lose_next = Some((b, b - 1));
+    let t0 = net.now;
+    net.abort(A);
+    net.run_until(30.0, |n| n.now >= t0 + 10.0 && n.nodes.iter().all(|x| x.tx.is_none()));
+    assert_eq!((disconnects(&net, A), disconnects(&net, b)), (1, 1), "via {digis:?}: not both closed");
+    assert_eq!(sent_by(&net, b, Kind::DiscAck, t0).len(), 1, "via {digis:?}: B sent no DiscAck");
+    assert!(net.nodes[A].node.link.dead.until(id).is_some(), "via {digis:?}: A stopped answering");
+    (net, id)
+}
+
+/// The session id A uses.
+fn session_id(net: &Net) -> u8 {
+    let State::Connected(s) = &net.nodes[A].node.link.state else { panic!("A is not connected") };
+    s.id
+}
+
+/// Hands A a burst of its session `id` from B now, and returns whether A answers with a
+/// Disc of that session in the answer slot. Runs until that Disc is over.
+fn answered_with_a_disc(net: &mut Net, id: u8) -> bool {
+    let t = net.now;
+    let turnaround = net.nodes[A].node.link.config().turnaround_s;
+    net.inject(A, 1, &probe(id, false, 0));
+    pass(net, turnaround + 2.0 * DT);
+    let got = sent_since(net, t) == [(Kind::Disc, id)];
+    pass(net, 1.0);
+    got
 }
