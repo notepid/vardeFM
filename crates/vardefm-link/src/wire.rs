@@ -1,6 +1,6 @@
 //! Payload formats: the call signs of a connect burst, and void codewords.
 
-use super::{norm_call, VOID_LEN};
+use super::{norm_call, valid_call, VOID_LEN};
 use vardefm_modem::{Kind, Modem, RxBurst, MAX_DIGIS};
 
 /// ConnectReq/ConnectAck payload, zero padded:
@@ -31,6 +31,10 @@ pub(crate) fn parse_calls(rx: &RxBurst) -> Option<(String, String, Vec<String>)>
 }
 
 /// Source, destination and digipeaters of a ConnectReq/ConnectAck payload.
+///
+/// `None` unless every call sign passes [`valid_call`]. The payload is whatever a
+/// station on the channel chose to send, and the calls go into the host's `CONNECTED`
+/// line: a space or CR in one would read to the host as other fields or other lines.
 pub(crate) fn parse_calls_payload(p: &[u8]) -> Option<(String, String, Vec<String>)> {
     let routed = match p.get(..4)? {
         b"VFM1" => false,
@@ -41,7 +45,7 @@ pub(crate) fn parse_calls_payload(p: &[u8]) -> Option<(String, String, Vec<Strin
         let n = *p.get(*i)? as usize;
         let s = std::str::from_utf8(p.get(*i + 1..*i + 1 + n)?).ok()?;
         *i += 1 + n;
-        Some(norm_call(s))
+        valid_call(s).then(|| norm_call(s))
     };
     let mut i = 4;
     let src = call(&mut i)?;

@@ -106,6 +106,11 @@ sooner.
   The built-in modes have 9 (narrow) and 12 (wide). (#14)
 
 ### Fixed
+- **A received connect request can no longer put text of its own in the host's command
+  stream.** The call signs of a `ConnectReq` went into the `CONNECTED` line as received,
+  so a station on the channel could send one holding spaces or a CR and have the host
+  read extra fields or whole extra lines, such as a false `DISCONNECTED`. A connect burst
+  is now ignored unless every call sign in it has the form `MYCALL` accepts.
 - **No more "audio input/output error: A buffer underrun or overrun occurred."** On
   Linux, a sound card opened directly (e.g. `plughw:CARD=...`) got 5 ms periods with
   only two in the ring buffer, so any small scheduling delay dropped audio, even on a

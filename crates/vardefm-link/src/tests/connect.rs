@@ -104,13 +104,37 @@ fn connect_payload_parsing() {
     // padding after the first call would read as empty calls.
     assert_eq!(parse_calls_payload(&with(count_at, 0)), None);
     assert_eq!(parse_calls_payload(&with(count_at, MAX_DIGIS as u8 + 1)), None);
-    assert!(parse_calls_payload(&with(count_at, MAX_DIGIS as u8)).is_some());
+    // A count of one more than the payload holds: the padding is not a call sign.
+    assert_eq!(parse_calls_payload(&with(count_at, MAX_DIGIS as u8)), None);
     // Not our payload, not text, or cut short.
     assert_eq!(parse_calls_payload(&with(3, b'3')), None);
     assert_eq!(parse_calls_payload(&with(5, 0xff)), None);
     assert_eq!(parse_calls_payload(&good[..count_at]), None);
     assert_eq!(parse_calls_payload(&good[..count_at + 3]), None);
     assert_eq!(parse_calls_payload(&[]), None);
+}
+
+/// A received call sign ends up in the host's `CONNECTED` line, so one that is not a
+/// call sign must never get that far, wherever in the payload it stands.
+#[test]
+fn connect_payload_with_an_invalid_call_is_dropped() {
+    let (a, b, d) = ("LA1AAA", "LA2BBB-1", "LA3DDD");
+    for bad in ["LA1\rDISCONNECTED", "LA1AAA LA9ZZZ", "LA1\0AA", "LA1AAA\r", " LA1AAA", "LA1/P", "AB", ""] {
+        assert_eq!(parse_calls_payload(&calls_payload(bad, b, &[])), None, "source {bad:?}");
+        assert_eq!(parse_calls_payload(&calls_payload(a, bad, &[])), None, "destination {bad:?}");
+        assert_eq!(parse_calls_payload(&calls_payload(a, b, &via(&[d, bad]))), None, "digipeater {bad:?}");
+    }
+
+    // A listening station does not answer such a request, and tells its host nothing.
+    let mut link = Link::new(Arc::new(Modem::new(OfdmParams::narrow(), 0.1)), LinkConfig::default(), 1);
+    link.set_mycalls(vec![b.to_string()]);
+    link.set_listen(true);
+    let request = |source| connect_burst(Kind::ConnectReq, 9, (source, b), &[], false, 0);
+    link.on_burst(0.0, &request("LA1\rDISCONNECTED"));
+    assert!(link.is_idle());
+    assert!(link.take_events().is_empty());
+    link.on_burst(1.0, &request(a));
+    assert!(link.is_connected());
 }
 
 #[test]
