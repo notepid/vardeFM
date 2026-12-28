@@ -529,7 +529,7 @@ Each command gets `OK`, or `WRONG` if it is invalid.
 | Command | Behaviour |
 |---|---|
 | `MYCALL c1 [c2 … c5]` | Up to 5 call signs: 3–7 characters A–Z/0–9, optional SSID −1…−15, −T or −R. |
-| `LISTEN ON` / `LISTEN OFF` | Accept incoming connections or not. Also decides whether our own `CONNECT` may give way to a crossed call from its target (section 3.1). |
+| `LISTEN ON` / `LISTEN OFF` | Accept incoming connections or not. |
 | `CONNECT <mycall> <target> [VIA <d1> [<d2>]]` | `WRONG` if a session is already active. Right after `ABORT` it is accepted and starts when the aborted session's `Disc` exchange ends; a second `CONNECT` meanwhile gets `WRONG` (section 3.3). `VIA` (any case) routes the session through up to two digipeaters, in order from us (section 3.4). |
 | `DISCONNECT` | Graceful: closes once everything queued is acknowledged. |
 | `ABORT` | Immediate close: DISCONNECTED at once, the `Disc` follows (section 3.3). |
