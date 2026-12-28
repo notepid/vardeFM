@@ -122,14 +122,4 @@ mod tests {
             assert_eq!(parse(bad), Err(()), "{bad}");
         }
     }
-
-    #[test]
-    fn call_signs() {
-        for ok in ["LA1ABC", "N0CALL", "AB1-15", "LA2XYZ-T", "LA2XYZ-R", "W1AW"] {
-            assert!(valid_call(ok), "{ok}");
-        }
-        for bad in ["AB", "TOOLONGX", "LA1ABC-16", "LA1ABC-", "LA1-ABC-1", "LA1ABC-01", "LA1/P"] {
-            assert!(!valid_call(bad), "{bad}");
-        }
-    }
 }

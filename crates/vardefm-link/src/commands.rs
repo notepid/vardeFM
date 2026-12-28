@@ -1,17 +1,22 @@
 //! Host commands (CONNECT, DISCONNECT, ABORT, data), the choice of session id, the Disc
 //! burst, and how a session ends.
 
-use super::{digi, norm_call, Closed, Link, LinkEvent, Phase, QueuedConnect, Refused, Session, State, RETRY_BACKOFF_S};
+use super::{
+    digi, norm_call, valid_call, Closed, Link, LinkEvent, Phase, QueuedConnect, Refused, Session, State,
+    RETRY_BACKOFF_S,
+};
 use vardefm_modem::{Burst, Header, Kind, MAX_DIGIS};
 
 impl Link {
     /// Start a connection, through the digipeaters `via` (in order, at most two).
-    /// Fails during a session or a connect attempt. While an aborted session's Disc is
+    /// Fails if a call sign is not a [`valid_call`]: no station answers a request naming
+    /// one. Fails during a session or a connect attempt. While an aborted session's Disc is
     /// being repeated, the attempt waits until that ends (accepted, not started); a
     /// second CONNECT meanwhile fails.
     #[allow(clippy::result_unit_err)]
     pub fn connect(&mut self, now: f64, mycall: &str, target: &str, via: &[String]) -> Result<(), ()> {
-        if via.len() > MAX_DIGIS {
+        if via.len() > MAX_DIGIS || ![mycall, target].into_iter().chain(via.iter().map(String::as_str)).all(valid_call)
+        {
             return Err(());
         }
         let q = QueuedConnect { mycall: norm_call(mycall), target: norm_call(target), via: via.to_vec() };

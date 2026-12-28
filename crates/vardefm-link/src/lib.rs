@@ -498,7 +498,12 @@ pub fn valid_call(c: &str) -> bool {
     let ssid_ok = match ssid {
         None => true,
         Some("T" | "R") => true,
-        Some(s) => s.parse::<u8>().is_ok_and(|n| (1..=15).contains(&n)) && !s.starts_with('0'),
+        // Digits only: `parse` alone would take a leading `+`.
+        Some(s) => {
+            s.bytes().all(|b| b.is_ascii_digit())
+                && !s.starts_with('0')
+                && s.parse::<u8>().is_ok_and(|n| (1..=15).contains(&n))
+        }
     };
     base_ok && ssid_ok
 }
