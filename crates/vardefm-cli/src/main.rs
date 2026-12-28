@@ -151,8 +151,9 @@ enum Cmd {
         /// Output channel: left, right or both
         #[arg(long, default_value = "both")]
         out_channel: Channel,
-        /// PTT: none, vox, cm108[:<gpio>][@<path>], rts:<port>, dtr:<port>, -rts:<port>, rigctld[:<host>:<port>], gpio:<pin>
-        #[arg(long, default_value = "none")]
+        /// PTT: none, vox, cm108[:<gpio>][@<path>], rts:<port>, dtr:<port>, rigctld[:<host>:<port>], gpio:<pin>;
+        /// a - in front of rts, dtr or gpio inverts the line (-rts:<port>)
+        #[arg(long, default_value = "none", allow_hyphen_values = true)]
         ptt: String,
         /// Leader before each burst, seconds (radio key-up time plus margin)
         #[arg(long, default_value_t = 0.15)]
@@ -209,7 +210,7 @@ enum Cmd {
     /// Key the transmitter briefly to check the PTT wiring
     PttTest {
         /// PTT method (as for `modem --ptt`)
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true)]
         ptt: String,
         #[arg(long, default_value_t = 2.0)]
         seconds: f32,
@@ -220,7 +221,7 @@ enum Cmd {
         audio_out: Option<String>,
         #[arg(long, default_value = "both")]
         out_channel: Channel,
-        #[arg(long, default_value = "none")]
+        #[arg(long, default_value = "none", allow_hyphen_values = true)]
         ptt: String,
         #[arg(long, default_value_t = 1000.0)]
         freq: f32,
@@ -630,6 +631,25 @@ mod tests {
     #[test]
     fn cli_definition_is_valid() {
         Cli::command().debug_assert();
+    }
+
+    /// An inverted PTT line, which starts with a hyphen, is taken as the value of `--ptt`
+    /// and not as an option, and the options after it still count.
+    #[test]
+    fn ptt_takes_an_inverted_line() {
+        for cmd in ["modem", "ptt-test", "tone"] {
+            for spec in ["-rts:/dev/ttyUSB0", "-dtr:COM5", "-gpio:17", "rts:COM5"] {
+                let ptt = match Cli::try_parse_from(["vardefm", cmd, "--ptt", spec]).unwrap().cmd {
+                    Cmd::Modem { ptt, .. } | Cmd::PttTest { ptt, .. } | Cmd::Tone { ptt, .. } => ptt,
+                    _ => unreachable!("{cmd} takes --ptt"),
+                };
+                assert_eq!(ptt, spec, "{cmd}");
+            }
+        }
+        match Cli::try_parse_from(["vardefm", "modem", "--ptt", "-rts:COM5", "--mode", "wide"]).unwrap().cmd {
+            Cmd::Modem { ptt, mode, .. } => assert_eq!((ptt.as_str(), mode.as_str()), ("-rts:COM5", "wide")),
+            _ => unreachable!(),
+        }
     }
 
     /// The detector `args` (after `vardefm`) choose, for every command that takes one.
