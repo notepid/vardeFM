@@ -221,6 +221,7 @@ enum Cmd {
         audio_out: Option<String>,
         #[arg(long, default_value = "both")]
         out_channel: Channel,
+        /// PTT method (as for `modem --ptt`)
         #[arg(long, default_value = "none", allow_hyphen_values = true)]
         ptt: String,
         #[arg(long, default_value_t = 1000.0)]

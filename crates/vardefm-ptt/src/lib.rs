@@ -103,7 +103,7 @@ impl FromStr for PttSpec {
             return Ok(Self::Rigctld { addr });
         }
         Err(format!(
-            "unknown PTT '{s}'; use none, vox, cm108[:<gpio>][@<path>], rts:<port>, dtr:<port>, rigctld[:<host>:<port>] or gpio:<pin>"
+            "unknown PTT '{s}'; use none, vox, cm108[:<gpio>][@<path>], rts:<port>, dtr:<port>, rigctld[:<host>:<port>] or gpio:<pin>; prefix - to invert rts, dtr or gpio"
         ))
     }
 }
