@@ -26,7 +26,9 @@ const MIN_PREAMBLE_CORR: f32 = 0.3;
 /// Frames shorter than this are not searched for clock drift: a header alone (8 or 10
 /// symbols) drifts little, and at its low SNR the estimate would be too noisy. The
 /// shortest payload frame, one 64QAM codeword in wide mode, has 16. The modem's tests
-/// check that every header is shorter and every frame with payload is not.
+/// check that every header is shorter and every frame with payload is not; it is public
+/// for them, not a stable API.
+#[doc(hidden)]
 pub const DRIFT_MIN_SYMBOLS: usize = 12;
 /// Largest clock error searched for, ppm.
 const DRIFT_MAX_PPM: f32 = 300.0;
@@ -209,7 +211,9 @@ pub struct Ofdm {
     pre_b_hp: Vec<f32>,
     /// Estimate the clock drift over each frame and take its phase ramp off the pilots
     /// before they are averaged (see [`drift_rate`]). Off, the box average alone
-    /// follows the drift. Public so that evaluations can compare the two.
+    /// follows the drift. Public so that evaluations can compare the two, not a stable
+    /// API.
+    #[doc(hidden)]
     pub remove_drift: bool,
 }
 
@@ -1301,7 +1305,8 @@ fn drift_rate(cs: &[Vec<Complex32>], omega: &[f32], scale: &[f32], pilot_var: &[
     let w_top = omega.iter().copied().fold(0.0, f32::max);
     let h = (std::f32::consts::PI / (4.0 * w_top * nsym as f32)).min(max);
     let steps = (max / h).ceil() as i32;
-    let best = (-steps..=steps).map(|s| s as f32 * h).max_by(|&a, &b| score(a).total_cmp(&score(b))).unwrap_or(0.0);
+    let grid = (-steps..=steps).map(|s| s as f32 * h).map(|r| (score(r), r));
+    let best = grid.max_by(|a, b| a.0.total_cmp(&b.0)).map_or(0.0, |(_, r)| r);
     let (mut lo, mut hi) = (best - h, best + h);
     for _ in 0..DRIFT_REFINE_STEPS {
         let (a, b) = (lo + (hi - lo) / 3.0, hi - (hi - lo) / 3.0);
@@ -2345,8 +2350,8 @@ mod tests {
     #[test]
     fn header_frames_are_not_searched_for_drift() {
         // A header alone (10 symbols in narrow mode) keeps the box average: the result
-        // is the same with drift removal on and off. One symbol more than the
-        // threshold and it differs.
+        // is the same with drift removal on and off, with either channel estimate. At
+        // the threshold it differs.
         let p = OfdmParams::narrow();
         let m = Modulation::Bpsk;
         let mut ofdm = Ofdm::new(p);
@@ -2357,14 +2362,16 @@ mod tests {
         tx.extend(vec![0.0; 2000]);
         let rx = crate::filter::resample_cubic(&tx, 1.0 + 150e-6);
         let b = ofdm.detect(&rx, 0).at.expect("frame not detected");
-        let mut symbols = |remove_drift, n| {
-            ofdm.remove_drift = remove_drift;
-            ofdm.demodulate(&rx, b, n).expect("demod failed").symbols
-        };
-        for n in [10, DRIFT_MIN_SYMBOLS - 1] {
-            assert_eq!(symbols(true, n), symbols(false, n), "{n} symbols");
+        for est in [Estimator::HEADER, Estimator::Smooth] {
+            let mut symbols = |remove_drift, n| {
+                ofdm.remove_drift = remove_drift;
+                ofdm.demodulate_with(&rx, b, n, &[], est).expect("demod failed").symbols
+            };
+            for n in [10, DRIFT_MIN_SYMBOLS - 1] {
+                assert_eq!(symbols(true, n), symbols(false, n), "{est:?}, {n} symbols");
+            }
+            assert_ne!(symbols(true, DRIFT_MIN_SYMBOLS), symbols(false, DRIFT_MIN_SYMBOLS), "{est:?}");
         }
-        assert_ne!(symbols(true, DRIFT_MIN_SYMBOLS), symbols(false, DRIFT_MIN_SYMBOLS));
     }
 
     #[test]

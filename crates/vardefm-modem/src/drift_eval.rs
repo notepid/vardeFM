@@ -6,7 +6,8 @@
 //! mode, level and clock error it reports:
 //! - the EVM of the last `EDGE` payload symbols, where the box average is one-sided,
 //!   and of the payload symbols away from both ends, on a channel without noise (the
-//!   floor is the clipping at the level's drive);
+//!   floor is the clipping at the level's drive), `-` where a burst is too short to
+//!   have any;
 //! - the codeword error rate at the level's recorded 10 % point (`perf/levels.toml`,
 //!   measured on 4-codeword bursts at 0 ppm, so a 4 s burst lands a little off 10 %).
 //!
@@ -69,11 +70,12 @@ impl std::ops::AddAssign for Stats {
     }
 }
 
-fn evm_db((e, s): (f64, f64)) -> f64 {
+/// Error over signal energy in dB, or `-` where no symbols were counted.
+fn evm_db((e, s): (f64, f64)) -> String {
     if s == 0.0 {
-        f64::NAN
+        "-".into()
     } else {
-        10.0 * (e / s).log10()
+        format!("{:.2}", 10.0 * (e / s).log10())
     }
 }
 
@@ -150,7 +152,7 @@ fn drift_eval() {
                 let cer = run(&mode, level, ncw, Some(cnr), ppm, trials, true);
                 let rate = |s: &Stats| s.cw_errors as f64 / s.cws.max(1) as f64;
                 println!(
-                    "  {ppm:5.0} | {:7.2} {:7.2}       | {:7.2} {:7.2}      | {:.4} {:.4}  ({} cws)",
+                    "  {ppm:5.0} | {:>7} {:>7}       | {:>7} {:>7}      | {:.4} {:.4}  ({} cws)",
                     evm_db(evm[0].edge),
                     evm_db(evm[1].edge),
                     evm_db(evm[0].mid),
