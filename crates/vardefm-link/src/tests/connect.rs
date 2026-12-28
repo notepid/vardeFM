@@ -104,13 +104,85 @@ fn connect_payload_parsing() {
     // padding after the first call would read as empty calls.
     assert_eq!(parse_calls_payload(&with(count_at, 0)), None);
     assert_eq!(parse_calls_payload(&with(count_at, MAX_DIGIS as u8 + 1)), None);
-    assert!(parse_calls_payload(&with(count_at, MAX_DIGIS as u8)).is_some());
+    // A count of one more than the payload holds: the padding is not a call sign.
+    assert_eq!(parse_calls_payload(&with(count_at, MAX_DIGIS as u8)), None);
     // Not our payload, not text, or cut short.
     assert_eq!(parse_calls_payload(&with(3, b'3')), None);
     assert_eq!(parse_calls_payload(&with(5, 0xff)), None);
     assert_eq!(parse_calls_payload(&good[..count_at]), None);
     assert_eq!(parse_calls_payload(&good[..count_at + 3]), None);
     assert_eq!(parse_calls_payload(&[]), None);
+}
+
+#[test]
+fn call_signs() {
+    for ok in ["LA1ABC", "N0CALL", "AB1-15", "LA2XYZ-T", "LA2XYZ-R", "W1AW", "la1abc-t"] {
+        assert!(valid_call(ok), "{ok}");
+    }
+    for bad in [
+        "AB",
+        "TOOLONGX",
+        "LA1ABC-16",
+        "LA1ABC-",
+        "LA1-ABC-1",
+        "LA1ABC-01",
+        "LA1ABC-0",
+        "LA1ABC-+5",
+        "LA1ABC-+015",
+        "LA1/P",
+    ] {
+        assert!(!valid_call(bad), "{bad}");
+    }
+}
+
+/// A request naming a call sign no station would accept is refused at once, not left
+/// to time out unanswered.
+#[test]
+fn connect_refuses_an_invalid_call() {
+    let mut link = Link::new(Arc::new(Modem::new(OfdmParams::narrow(), 0.1)), LinkConfig::default(), 1);
+    let (a, b, bad) = ("LA1AAA", "LA2BBB-1", "LA1 AAA");
+    assert_eq!(link.connect(0.0, bad, b, &[]), Err(()));
+    assert_eq!(link.connect(0.0, a, bad, &[]), Err(()));
+    assert_eq!(link.connect(0.0, a, b, &via(&["LA3DDD", bad])), Err(()));
+    assert!(link.is_idle());
+    assert_eq!(link.connect(0.0, a, b, &via(&["LA3DDD"])), Ok(()));
+}
+
+/// The ConnectAck names the called station as its caller will accept it, however the
+/// call sign was given to `set_mycalls`.
+#[test]
+fn connect_ack_carries_the_normalised_call() {
+    let mut link = Link::new(Arc::new(Modem::new(OfdmParams::narrow(), 0.1)), LinkConfig::default(), 1);
+    link.set_mycalls(vec![" la2bbb-1 ".to_string()]);
+    link.set_listen(true);
+    link.on_burst(0.0, &connect_burst(Kind::ConnectReq, 9, ("LA1AAA", "LA2BBB-1"), &[], false, 0));
+    let ack = (0..200).find_map(|i| link.poll(f64::from(i) * DT, false)).expect("answers the request");
+    assert_eq!(ack.header.kind, Kind::ConnectAck);
+    assert_eq!(parse_calls_payload(&ack.payload[0]), Some(("LA1AAA".into(), "LA2BBB-1".into(), vec![])));
+}
+
+/// A received call sign ends up in the host's `CONNECTED` line, so one that is not a
+/// call sign must never get that far, wherever in the payload it stands.
+#[test]
+fn connect_payload_with_an_invalid_call_is_dropped() {
+    let (a, b, d) = ("LA1AAA", "LA2BBB-1", "LA3DDD");
+    for bad in ["LA1\rDISCONNECTED", "LA1AAA LA9ZZZ", "LA1\0AA", "LA1AAA\r", " LA1AAA", "LA1/P", "LA1AAA-+5", "AB", ""]
+    {
+        assert_eq!(parse_calls_payload(&calls_payload(bad, b, &[])), None, "source {bad:?}");
+        assert_eq!(parse_calls_payload(&calls_payload(a, bad, &[])), None, "destination {bad:?}");
+        assert_eq!(parse_calls_payload(&calls_payload(a, b, &via(&[d, bad]))), None, "digipeater {bad:?}");
+    }
+
+    // A listening station does not answer such a request, and tells its host nothing.
+    let mut link = Link::new(Arc::new(Modem::new(OfdmParams::narrow(), 0.1)), LinkConfig::default(), 1);
+    link.set_mycalls(vec![b.to_string()]);
+    link.set_listen(true);
+    let request = |source| connect_burst(Kind::ConnectReq, 9, (source, b), &[], false, 0);
+    link.on_burst(0.0, &request("LA1\rDISCONNECTED"));
+    assert!(link.is_idle());
+    assert!(link.take_events().is_empty());
+    link.on_burst(1.0, &request(a));
+    assert!(link.is_connected());
 }
 
 #[test]

@@ -72,21 +72,7 @@ pub fn parse(line: &str) -> Result<Command, ()> {
     }
 }
 
-/// Call sign as VARA defines it: 3-7 characters A-Z/0-9, optional SSID -1..-15, -T or -R.
-pub fn valid_call(c: &str) -> bool {
-    let c = c.to_ascii_uppercase();
-    let (base, ssid) = match c.split_once('-') {
-        Some((b, s)) => (b, Some(s)),
-        None => (c.as_str(), None),
-    };
-    let base_ok = (3..=7).contains(&base.len()) && base.chars().all(|ch| ch.is_ascii_alphanumeric());
-    let ssid_ok = match ssid {
-        None => true,
-        Some("T" | "R") => true,
-        Some(s) => s.parse::<u8>().is_ok_and(|n| (1..=15).contains(&n)) && !s.starts_with('0'),
-    };
-    base_ok && ssid_ok
-}
+pub use vardefm_link::valid_call;
 
 #[cfg(test)]
 mod tests {
@@ -134,16 +120,6 @@ mod tests {
             "MYCALL LA1ABC-0",
         ] {
             assert_eq!(parse(bad), Err(()), "{bad}");
-        }
-    }
-
-    #[test]
-    fn call_signs() {
-        for ok in ["LA1ABC", "N0CALL", "AB1-15", "LA2XYZ-T", "LA2XYZ-R", "W1AW"] {
-            assert!(valid_call(ok), "{ok}");
-        }
-        for bad in ["AB", "TOOLONGX", "LA1ABC-16", "LA1ABC-", "LA1-ABC-1", "LA1ABC-01", "LA1/P"] {
-            assert!(!valid_call(bad), "{bad}");
         }
     }
 }

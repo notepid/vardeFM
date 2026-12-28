@@ -240,7 +240,9 @@ and checked by the `fer_gate` test. That file is the reference; roughly, the poi
   them), so it does not share an id with a session it can hear. This is local policy:
   peers need nothing for it. A session it cannot hear may still share its id. Through digipeaters the payload is
   `"VFM2" | len | source | len | destination | count | (len | digipeater) × count`
-  (section 3.4). A station that has `LISTEN ON` and the destination among its
+  (section 3.4). Every call sign in the payload must have the form `MYCALL` accepts
+  (section 4.1); a station ignores a `ConnectReq` or `ConnectAck` in which one does not,
+  and a digipeater does not repeat it. A station that has `LISTEN ON` and the destination among its
   `MYCALL`s answers `ConnectAck` with the same payload and session id. The caller retries
   5 times, then gives up and reports DISCONNECTED (about 17 s in narrow mode, 11 s in
   wide).
@@ -259,7 +261,9 @@ and checked by the `fer_gate` test. That file is the reference; roughly, the poi
 - **Mixed versions:** a 0.3.0 to 0.3.2 station as the caller connects on the called
   station's first Data burst too. As the called station it does not resend its `ConnectAck`
   unprompted, so a caller of this version that missed it recovers only if a later
-  `ConnectReq` gets through, and gives up more often on a lossy channel.
+  `ConnectReq` gets through, and gives up more often on a lossy channel. A 0.3.0 to
+  0.3.3 station accepts a call sign whose SSID is written with a plus sign (`-+5`) from
+  its host and sends it as given; this version ignores its connect bursts.
 - **Turns:** the called station may send first right after `ConnectAck`; the caller
   waits one response period for it.
 - Bursts with a different session id are ignored.
