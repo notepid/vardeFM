@@ -64,6 +64,16 @@ sooner.
   (`RX_HP`). (#14)
 
 ### Changed
+- **The receiver removes sound-card clock drift before it averages the pilots.** It
+  estimates the drift once per burst from all pilots (weighted by their noise, so a
+  click does not steer it) and takes its phase ramp off, so the first and last symbols
+  no longer lag it. In the channel simulator at ±150 ppm, at the 64QAM levels' 10 %
+  points: the EVM of the last four symbols improves by 5–13 dB. On one-codeword bursts,
+  where most symbols sit near an end, the codeword error rate drops from 0.23–0.43 to
+  0.14–0.19, close to what they reach at 0 ppm. On full bursts it drops by 5–17 %,
+  except at wide level 5, where it does not change. The lower levels gain little or
+  nothing, and at 0 ppm nothing changes. Receiver only: on-air compatible.
+  (sa6tig/vardeFM#3)
 - `Receiver::push` and `Station::rx_audio` return `Vec<RxEvent>`, a burst or a
   miss each, instead of `Vec<RxBurst>`. `RxEvent::burst` and `RxEvent::into_burst`
   give the bursts alone. `Report` has a new variant, `Miss`. (#121)

@@ -465,6 +465,9 @@ mod detect_eval;
 mod level_eval;
 
 #[cfg(test)]
+mod drift_eval;
+
+#[cfg(test)]
 mod header_eval;
 
 #[cfg(test)]
