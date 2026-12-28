@@ -117,6 +117,9 @@ sooner.
   reports. So `--txtail` no longer loses time to the sound card's buffer, or to a sound
   server such as PipeWire, which adds 10-50 ms. `modem`, `monitor` and `tone` print
   the sound card period at startup.
+- **`--ptt` accepts an inverted line after a space**, as in `--ptt -rts:<port>`, and
+  `-dtr:` and `-gpio:` likewise. `modem`, `ptt-test` and `tone` took it for an unknown
+  option, so only `--ptt=-rts:<port>` worked. (#136)
 - **`vardefm sim`, `sweep` and `sim-pair` refuse a `--ppm`, `--cnr` or `--keyup` that
   is not finite or is out of range**, instead of panicking, running out of memory or
   giving NaN or empty output. `sim` and `sweep` now also refuse a `--keyup` that is not

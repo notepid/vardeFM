@@ -151,8 +151,9 @@ enum Cmd {
         /// Output channel: left, right or both
         #[arg(long, default_value = "both")]
         out_channel: Channel,
-        /// PTT: none, vox, cm108[:<gpio>][@<path>], rts:<port>, dtr:<port>, -rts:<port>, rigctld[:<host>:<port>], gpio:<pin>
-        #[arg(long, default_value = "none")]
+        /// PTT: none, vox, cm108[:<gpio>][@<path>], rts:<port>, dtr:<port>, rigctld[:<host>:<port>], gpio:<pin>;
+        /// a - in front of rts, dtr or gpio inverts the line (-rts:<port>)
+        #[arg(long, default_value = "none", allow_hyphen_values = true)]
         ptt: String,
         /// Leader before each burst, seconds (radio key-up time plus margin)
         #[arg(long, default_value_t = 0.15)]
@@ -209,7 +210,7 @@ enum Cmd {
     /// Key the transmitter briefly to check the PTT wiring
     PttTest {
         /// PTT method (as for `modem --ptt`)
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true)]
         ptt: String,
         #[arg(long, default_value_t = 2.0)]
         seconds: f32,
@@ -220,7 +221,8 @@ enum Cmd {
         audio_out: Option<String>,
         #[arg(long, default_value = "both")]
         out_channel: Channel,
-        #[arg(long, default_value = "none")]
+        /// PTT method (as for `modem --ptt`)
+        #[arg(long, default_value = "none", allow_hyphen_values = true)]
         ptt: String,
         #[arg(long, default_value_t = 1000.0)]
         freq: f32,
@@ -626,10 +628,40 @@ fn at_least_one(s: &str) -> Result<usize, String> {
 mod tests {
     use super::*;
     use clap::CommandFactory;
+    use vardefm_ptt::PttSpec;
 
     #[test]
     fn cli_definition_is_valid() {
         Cli::command().debug_assert();
+    }
+
+    /// Every command with a `--ptt` takes an inverted line, which starts with a hyphen, as
+    /// its value and not as an option, and the options after it still count.
+    #[test]
+    fn every_ptt_option_takes_an_inverted_line() {
+        let cli = Cli::command();
+        let with_ptt = cli.get_subcommands().filter(|c| c.get_arguments().any(|a| a.get_id() == "ptt"));
+        let names: Vec<&str> = with_ptt.map(|c| c.get_name()).collect();
+        assert!(names.contains(&"modem"), "{names:?}");
+        for cmd in names {
+            for (text, want) in
+                [("-rts:COM5", true), ("-dtr:/dev/ttyUSB0", true), ("-gpio:17", true), ("rts:COM5", false)]
+            {
+                let matches = cli.clone().try_get_matches_from(["vardefm", cmd, "--ptt", text]);
+                let matches = matches.unwrap_or_else(|e| panic!("{cmd} {text}: {e}"));
+                let ptt = matches.subcommand().unwrap().1.get_one::<String>("ptt").unwrap();
+                match ptt.parse().unwrap() {
+                    PttSpec::Serial { invert, .. } | PttSpec::Gpio { invert, .. } => {
+                        assert_eq!(invert, want, "{cmd} {text}")
+                    }
+                    other => panic!("{cmd} {text}: {other:?}"),
+                }
+            }
+        }
+        match Cli::try_parse_from(["vardefm", "modem", "--ptt", "-rts:COM5", "--mode", "wide"]).unwrap().cmd {
+            Cmd::Modem { ptt, mode, .. } => assert_eq!((ptt.as_str(), mode.as_str()), ("-rts:COM5", "wide")),
+            _ => unreachable!(),
+        }
     }
 
     /// The detector `args` (after `vardefm`) choose, for every command that takes one.
