@@ -52,6 +52,10 @@ impl Link {
                 }
             }
             State::Connecting { session, mycall, target, digis, .. } => {
+                if h.kind == Kind::ConnectReq {
+                    self.on_crossed_call(now, rx, req);
+                    return;
+                }
                 let route = Route { digis: digis.clone(), caller: true };
                 if h.session != *session || !route.accepts(&h) {
                     return;
@@ -119,12 +123,37 @@ impl Link {
         if aborted {
             return;
         }
+        self.answer_call(now, rx.header.session, local, src, route, req);
+    }
+
+    /// A ConnectReq while we are calling. If it is our target calling us, one of the two
+    /// calls must give way: the station with the lower call sign drops its own and answers.
+    /// Both compare the same two call signs, so exactly one yields, whichever hears the
+    /// other first. An earlier ABORT of this caller does not matter here: our host has
+    /// since asked for a session with it. With LISTEN OFF we do not yield, as a host may
+    /// hang up on a session it did not start (Pat does). Nor do we if the request took
+    /// another path than ours: that it reached us does not show that our answer would
+    /// get back that way, and our own call may be on the only path that works.
+    fn on_crossed_call(&mut self, now: f64, rx: &RxBurst, req: u8) {
+        let State::Connecting { mycall, target, digis: ours, .. } = &self.state else { return };
+        let Some((src, dst, digis)) = parse_calls(rx) else { return };
+        let same_path = digis.iter().rev().eq(ours);
+        let route = Route { digis, caller: false };
+        let crossed = src == *target && dst == *mycall && same_path && route.accepts(&rx.header);
+        if !crossed || !self.listen || mycall >= target {
+            return;
+        }
+        self.answer_call(now, rx.header.session, dst, src, route, req);
+    }
+
+    /// Becomes the called station of session `id`, and answers `remote`'s ConnectReq.
+    fn answer_call(&mut self, now: f64, id: u8, local: String, remote: String, route: Route, req: u8) {
         self.events.push(LinkEvent::Pending);
-        self.events.push(LinkEvent::Connected { source: src.clone(), destination: local.clone() });
+        self.events.push(LinkEvent::Connected { source: remote.clone(), destination: local.clone() });
         // The caller has not heard us yet, so its requested level is just a default.
         // Our own measurement of its request is a better guess (same radio path).
         let window = self.connect_window_s(route.hops());
-        let mut s = self.new_session(rx.header.session, local, src, route, now, req, req);
+        let mut s = self.new_session(id, local, remote, route, now, req, req);
         s.ack_until = now + window;
         s.call_until = now + window;
         s.phase = Phase::Respond { at: now + self.cfg.turnaround_s, kind: Kind::ConnectAck, initiated: false };

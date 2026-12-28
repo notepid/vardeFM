@@ -6,8 +6,8 @@ run the same minor version.
 
 ## [Unreleased]
 
-On-air compatible with 0.3.0 to 0.3.3: only timing changed: retries, and replies start
-sooner.
+On-air compatible with 0.3.0 to 0.3.3: retry timing changed, replies start sooner, and a
+calling station may answer a call from the station it calls.
 
 ### Added
 - **`vardefm devices` shows each sound card's id, and `--audio-in` / `--audio-out`
@@ -143,6 +143,15 @@ sooner.
   older versions at the other end; the full effect needs the called station to have
   it, and with a second session on the channel, every station. See
   [docs/PROTOCOL.md](docs/PROTOCOL.md) section 3.2. (#76, thanks @ar3077 and @mustig)
+- **Two stations that call each other at the same time connect.** If each sent its call
+  before it had decoded the other's, both ignored the other's call until both gave up
+  after about 20 s. Now the station with the lower call sign drops its own call and
+  answers the other's. Its host gets `PENDING` and then `CONNECTED <other> <own>`, with
+  the other station as the caller. That station must have `LISTEN ON`, and both calls
+  must take the same path. It is enough that the station with the lower call sign has
+  this version. Calls that start before either station
+  hears the other key up can still fail, as their retries may keep colliding. See
+  [docs/PROTOCOL.md](docs/PROTOCOL.md) section 3.1. (#75)
 - **`tone` checks its arguments before keying the radio.** It refuses a negative or
   non-finite `--level` or `--tx-gain` or their product, a `--freq` that is not above
   0 and below 24 kHz, and a `--seconds` shorter than one sample or longer than 600.
