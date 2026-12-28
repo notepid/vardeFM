@@ -149,9 +149,9 @@ calling station may answer a call from the station it calls.
   answers the other's. Its host gets `PENDING` and then `CONNECTED <other> <own>`, with
   the other station as the caller. That station must have `LISTEN ON`, and both calls
   must take the same path. It is enough that the station with the lower call sign has
-  this version. Calls that start before either station
-  hears the other key up can still fail, as their retries may keep colliding. See
-  [docs/PROTOCOL.md](docs/PROTOCOL.md) section 3.1. (#75)
+  this version. Calls that start before either station hears the other key up can still
+  fail, as their retries may keep colliding. See [docs/PROTOCOL.md](docs/PROTOCOL.md)
+  section 3.1. (#75)
 - **`tone` checks its arguments before keying the radio.** It refuses a negative or
   non-finite `--level` or `--tx-gain` or their product, a `--freq` that is not above
   0 and below 24 kHz, and a `--seconds` shorter than one sample or longer than 600.

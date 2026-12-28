@@ -266,7 +266,9 @@ and checked by the `fer_gate` test. That file is the reference; roughly, the poi
   0.3.3 both ignore it and give up; it is enough that the station with the lower call
   sign has this rule.
   - With `LISTEN OFF` the lower one keeps calling too, as its host may hang up on a
-    session it did not start. The two calls then fail.
+    session it did not start. The two calls then fail. Pat's driver, from its source,
+    does so. With `LISTEN ON` it hands such a session to both its dialer and its
+    listener.
   - Over different paths both keep calling. A request heard on one path does not show
     that the answer would get back on it. A call can still come up once the other
     station has given up its own, if that station has `LISTEN ON`.
@@ -397,12 +399,12 @@ and checked by the `fer_gate` test. That file is the reference; roughly, the poi
   was waiting, it starts at the deadline instead, and no `Disc` is sent.
 
   A called station that aborts before its `ConnectAck` has gone out sends no `Disc`,
-  because the caller has never heard it. After the ABORT it ignores the caller's
-  retries of that call (same caller, call sign, route and session id, within the
-  caller's call window), unless our host has since called that station: a retry may
-  then be a crossed call (section 3.1). Any other call connects, including a new call from the same
-  caller with a new id. If it aborts two calls within one window, only the later one's
-  retries are ignored.
+  because the caller has never heard it. After the ABORT it ignores the caller's retries
+  of that call (same caller, call sign, route and session id, within the caller's call
+  window), unless our host has since called that station: a retry may then be a crossed
+  call (section 3.1). Any other call connects, including a new call from the same caller
+  with a new id. If it aborts two calls within one window, only the later one's retries
+  are ignored.
 
   Peer data received after the ABORT is neither delivered nor acknowledged. The
   `Disc`'s ack offset covers only what reached the host before the ABORT, and its
@@ -537,7 +539,7 @@ Each command gets `OK`, or `WRONG` if it is invalid.
 ### 4.2 Modem → host
 | Line | When |
 |---|---|
-| `CONNECTED <source> <destination> NARROW` (or `WIDE`) | Session up. `source` is the calling station. With `LISTEN ON`, after our own `CONNECT` it is the target if the two calls crossed and ours gave way (section 3.1): the host then has the called station's role. Pat's driver, from its source, hands such a session to both its dialer and its listener. |
+| `CONNECTED <source> <destination> NARROW` (or `WIDE`) | Session up. `source` is the calling station: after our own `CONNECT`, the target if our call gave way to a crossed one (section 3.1). The host then has the called station's role. |
 | `DISCONNECTED` | Session closed for any reason: DISCONNECT, ABORT, peer closed, link lost, or connect failed. |
 | `PENDING` | Called side: a connect request for us arrived (followed by `CONNECTED`). Also after our own `CONNECT`, if it gave way to a call from its target (section 3.1). |
 | `CANCELPENDING` | Reserved; not sent yet. |

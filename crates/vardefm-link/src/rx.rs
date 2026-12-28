@@ -103,14 +103,17 @@ impl Link {
         }
     }
 
-    fn on_connect_req(&mut self, now: f64, rx: &RxBurst, req: u8) {
-        let Some((src, dst, digis)) = parse_calls(rx) else { return };
+    /// Caller, called station and route of a ConnectReq we may answer: we listen, and a
+    /// routed request has passed every digipeater. Its header must agree with its payload:
+    /// a VFM1 request unrouted, a VFM2 one routed.
+    fn incoming_call(&self, rx: &RxBurst) -> Option<(String, String, Route)> {
+        let (src, dst, digis) = parse_calls(rx)?;
         let route = Route { digis, caller: false };
-        // A routed request counts only once it has passed every digipeater, and its header
-        // must agree with its payload: a VFM1 request unrouted, a VFM2 one routed.
-        if !self.listen || !route.accepts(&rx.header) {
-            return;
-        }
+        (self.listen && route.accepts(&rx.header)).then_some((src, dst, route))
+    }
+
+    fn on_connect_req(&mut self, now: f64, rx: &RxBurst, req: u8) {
+        let Some((src, dst, route)) = self.incoming_call(rx) else { return };
         let Some(local) = self.mycalls.iter().find(|c| norm_call(c) == dst).cloned() else { return };
         // The caller of a call we aborted, still retrying within its call window.
         let aborted = self.refused.as_ref().is_some_and(|r| {
@@ -126,21 +129,17 @@ impl Link {
         self.answer_call(now, rx.header.session, local, src, route, req);
     }
 
-    /// A ConnectReq while we are calling. If it is our target calling us, one of the two
-    /// calls must give way: the station with the lower call sign drops its own and answers.
-    /// Both compare the same two call signs, so exactly one yields, whichever hears the
-    /// other first. An earlier ABORT of this caller does not matter here: our host has
-    /// since asked for a session with it. With LISTEN OFF we do not yield, as a host may
-    /// hang up on a session it did not start (Pat does). Nor do we if the request took
-    /// another path than ours: that it reached us does not show that our answer would
-    /// get back that way, and our own call may be on the only path that works.
+    /// A ConnectReq while we are calling. If our target is calling us, the station with the
+    /// lower call sign drops its own call and answers, so exactly one yields. Not with
+    /// LISTEN OFF: a host may hang up on a session it did not start (Pat does). Not over
+    /// another path: hearing the request does not show that our answer would get back, and
+    /// our own call may be on the only path that works. `refused` is not checked: our host
+    /// has since asked for a session with this station.
     fn on_crossed_call(&mut self, now: f64, rx: &RxBurst, req: u8) {
         let State::Connecting { mycall, target, digis: ours, .. } = &self.state else { return };
-        let Some((src, dst, digis)) = parse_calls(rx) else { return };
-        let same_path = digis.iter().rev().eq(ours);
-        let route = Route { digis, caller: false };
-        let crossed = src == *target && dst == *mycall && same_path && route.accepts(&rx.header);
-        if !crossed || !self.listen || mycall >= target {
+        let Some((src, dst, route)) = self.incoming_call(rx) else { return };
+        let crossed = src == *target && dst == *mycall && route.digis.iter().rev().eq(ours);
+        if !crossed || mycall >= target {
             return;
         }
         self.answer_call(now, rx.header.session, dst, src, route, req);

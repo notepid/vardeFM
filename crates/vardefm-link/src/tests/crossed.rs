@@ -23,28 +23,25 @@ fn crossed_calls_come_up_as_one_session() {
 
 const CALLS: [&str; 2] = ["LA1AAA", "LA2BBB-1"];
 
-/// A calls B over `a_via` and B calls A over `b_via`, `offset` s apart, with `first`
-/// calling first. Runs until both are connected.
+/// A calls B over `a_via` and B calls A over `b_via`, `offset` s apart. `first`: who
+/// calls first, 0 for A, 1 for B.
 fn crossed(mut net: Net, first: usize, offset: f64, a_via: &[&str], b_via: &[&str]) -> Net {
     net.key_up_s = 0.2;
-    let b = net.b();
-    let call = |net: &mut Net, at: usize| {
-        if at == A {
-            net.connect(A, CALLS[0], CALLS[1], a_via);
-        } else {
-            net.connect(b, CALLS[1], CALLS[0], b_via);
-        }
+    let calls = [(A, CALLS[0], CALLS[1], a_via), (net.b(), CALLS[1], CALLS[0], b_via)];
+    let call = |net: &mut Net, i: usize| {
+        let (at, me, target, via) = calls[i];
+        net.connect(at, me, target, via);
     };
     call(&mut net, first);
     net.run_until(10.0, |n| n.now >= offset);
-    call(&mut net, if first == A { b } else { A });
-    net.run_until(120.0, |n| n.both_connected() || n.both_idle());
-    assert!(net.both_connected(), "both gave up");
+    call(&mut net, 1 - first);
     net
 }
 
-/// B's call is the one that came up, at both ends, and data passes both ways.
+/// B's call comes up at both ends, and data passes both ways.
 fn check_b_is_the_caller(mut net: Net) {
+    net.run_until(120.0, |n| n.both_connected() || n.both_idle());
+    assert!(net.both_connected(), "both gave up");
     let b = net.b();
     let up = LinkEvent::Connected { source: CALLS[1].into(), destination: CALLS[0].into() };
     assert_eq!(net.nodes[A].events, [LinkEvent::Pending, up.clone()]);
@@ -67,11 +64,8 @@ fn the_lower_call_sign_yields_whoever_called_first() {
 #[test]
 fn a_station_that_does_not_listen_does_not_yield() {
     let mut net = Net::open(1, 0.0, &CALLS);
-    net.key_up_s = 0.2;
     net.nodes[A].node.link.set_listen(false);
-    net.connect(A, CALLS[0], CALLS[1], &[]);
-    net.run_until(10.0, |n| n.now >= 1.31);
-    net.connect(1, CALLS[1], CALLS[0], &[]);
+    let mut net = crossed(net, A, 1.31, &[], &[]);
     net.settle(60.0);
     for n in &net.nodes {
         assert_eq!(n.events, [LinkEvent::Disconnected], "{}", n.name);
@@ -80,11 +74,7 @@ fn a_station_that_does_not_listen_does_not_yield() {
 
 #[test]
 fn a_lost_answer_to_a_crossed_call_is_sent_again() {
-    let mut net = Net::open(1, 0.0, &CALLS);
-    net.key_up_s = 0.2;
-    net.connect(A, CALLS[0], CALLS[1], &[]);
-    net.run_until(10.0, |n| n.now >= 1.31);
-    net.connect(1, CALLS[1], CALLS[0], &[]);
+    let mut net = crossed(Net::open(1, 0.0, &CALLS), A, 1.31, &[], &[]);
     net.expect(30.0, keyed(A, Kind::ConnectAck));
     net.lose_next = Some((A, 1));
     net.expect(30.0, |e| matches!(e, Event::Lost { to: 1, why: Lost::Scripted, .. }));
@@ -135,7 +125,6 @@ fn a_crossed_call_is_answered_though_its_host_aborted_it_before() {
     assert!(net.nodes[A].node.link.refused.is_some());
     net.nodes[A].events.clear();
     net.connect(A, CALLS[0], CALLS[1], &[]);
-    net.run_until(30.0, |n| n.both_connected() || n.both_idle());
     check_b_is_the_caller(net);
 }
 
@@ -159,18 +148,20 @@ fn only_the_target_calling_us_on_our_path_is_a_crossed_call() {
         (a, b, &[d1], b, a, &[], false),
         (a, b, &[], b, a, &[d1], false),
     ];
+    let modem = Arc::new(Modem::new(OfdmParams::narrow(), 0.1));
     for case in cases {
         let (me, target, ours, src, dst, theirs, answered) = case;
-        let modem = Arc::new(Modem::new(OfdmParams::narrow(), 0.1));
-        let mut link = Link::new(modem, LinkConfig::default(), 1);
+        let mut link = Link::new(modem.clone(), LinkConfig::default(), 1);
         link.set_mycalls(vec![me.into()]);
         link.set_listen(true);
         link.connect(0.0, me, target, &via(ours)).unwrap();
-        // The route field of a request that has passed its whole path. Any other marks a
-        // copy heard part way.
+        // The route field of a request that has passed its whole path. Any other header
+        // marks a copy heard part way, or not a caller's.
         let route = if theirs.is_empty() { 0 } else { theirs.len() as u8 + 1 };
-        link.on_burst(1.0, &connect_burst(Kind::ConnectReq, 9, (src, dst), theirs, false, route ^ 1));
-        assert!(!link.is_connected(), "answered a stray copy: {case:?}");
+        for (up, other) in all_but((false, route)) {
+            link.on_burst(1.0, &connect_burst(Kind::ConnectReq, 9, (src, dst), theirs, up, other));
+            assert!(!link.is_connected(), "answered a stray copy (up {up}, route {other}): {case:?}");
+        }
         link.on_burst(1.0, &connect_burst(Kind::ConnectReq, 9, (src, dst), theirs, false, route));
         assert_eq!(link.is_connected(), answered, "{case:?}");
         assert!(answered || matches!(link.state, State::Connecting { .. }));
