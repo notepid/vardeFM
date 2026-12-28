@@ -15,6 +15,8 @@ warnings from mountaintop to mountaintop.
   document for the differences from VARA.
 - **Not on-air compatible with VARA:** both stations need VardeFM.
 
+Video explaining how the software works [VardeFM under the hood](https://www.youtube.com/watch?v=TU3rt4h6phA)
+
 ## Download and use
 
 Get the archive for your system from the [releases page](https://github.com/notepid/vardeFM/releases):
@@ -27,6 +29,15 @@ Get the archive for your system from the [releases page](https://github.com/note
 | `linux_armv7.tar.gz` | Raspberry Pi 2/3/4/Zero 2 W, 32-bit Raspberry Pi OS |
 | `darwin_arm64.tar.gz` | Mac with Apple Silicon (M1 or newer), macOS 11 or newer |
 | `darwin_amd64.tar.gz` | Intel Mac, macOS 11 or newer |
+
+Arch Linux users can install community-maintained packages from the AUR:
+[`vardefm`](https://aur.archlinux.org/packages/vardefm) (builds from source),
+[`vardefm-bin`](https://aur.archlinux.org/packages/vardefm-bin) (release binary), or
+[`vardefm-git`](https://aur.archlinux.org/packages/vardefm-git) (latest git master):
+
+```sh
+yay -S vardefm        # or vardefm-bin / vardefm-git
+```
 
 Each archive includes the user guide ([packaging/README.md](packaging/README.md)). It covers
 installation, connecting a radio, PTT, and setting up Pat, Winlink Express and HamBBS.
@@ -43,6 +54,8 @@ Net rate includes error correction and burst overhead. The link picks the speed 
 from the measured signal quality.
 
 ## Development
+
+Want to contribute? Read [CONTRIBUTING.md](CONTRIBUTING.md) first.
 
 ### Building
 
@@ -62,13 +75,19 @@ crates/vardefm-dsp     OFDM modulator/demodulator, constellations, filters
 crates/vardefm-fec     LDPC codes, CRCs, scrambling, interleaving
 crates/vardefm-modem   bursts: header, speed levels, coded payload, streaming receiver
 crates/vardefm-link    ARQ link layer (connect, reliable byte stream, disconnect)
+crates/vardefm-engine  station + radio engine without desktop I/O (AudioSink / PTT traits)
+crates/vardefm-ffi     C ABI static library for embedding (see docs/EMBEDDING.md)
 crates/vardefm-sim     FM radio channel simulator
 crates/vardefm-tnc     VARA-compatible TCP interface, station logic, sim-pair, radio engine
 crates/vardefm-audio   sound card input/output (cpal)
 crates/vardefm-ptt     PTT: CM108/CM119/AIOC GPIO (after Dire Wolf), serial RTS/DTR, Hamlib rigctld, Linux GPIO
 crates/vardefm-cli     `vardefm` command-line tool
-packaging/             user guide and udev rules shipped in the release archives
+crates/vardefm-api     read-only monitor API: wire types, loopback addresses, waterfall (wire format in docs/api)
+packaging/             user guide, udev rules, and Apple XCFramework packaging
 ```
+
+To embed the modem in another app (C ABI, no sound-card or TCP dependency), see
+[docs/EMBEDDING.md](docs/EMBEDDING.md).
 
 ### Virtual radio pair (`sim-pair`)
 
@@ -84,17 +103,23 @@ vardefm sim-pair --cnr 18 --ppm -40 --record wavs
 |---|---|
 | `--mode narrow\|wide` | mic/speaker audio or 9600 data port |
 | `--cnr <dB>` | carrier-to-noise ratio (omit for no noise) |
+| `--fading <spec>` | flat fading of a mobile or portable path: `rayleigh:<Doppler Hz>` or `rician:<Doppler Hz>:<K dB>`, Doppler below 24 kHz (fs/2); `--cnr` is then the mean CNR. Each transmission fades independently, which is only realistic above a few Hz of Doppler (fades much shorter than a burst); the squelch stays open through fades |
 | `--ppm <n>` | sound-card clock error |
 | `--keyup <s>`, `--txdelay <s>` | radio key-up time and the modem's leader (must be longer) |
 | `--a-port`, `--b-port` | command ports (data = +1); defaults 8300 and 8310 |
 | `--speed <x>` | run x times faster than real time (0 = as fast as possible) |
-| `--record <dir>` | save each transmission as `NNNN_<A\|B>_tx.wav` and `_rx.wav` |
+| `--record <dir>` | save each transmission as `NNNN_<A\|B>_tx.wav` and `_rx.wav`; with `--digi` as `NNNN_<from>_tx.wav` and `NNNN_<from>_rx_<to>.wav`, the digipeaters being `D1` and `D2` |
 | `--seed <n>` | noise seed |
+| `--digi <call>` | put a digipeater between A and B (repeat for up to 2); A and B then hear only their neighbours |
+| `--hop-margin <s>` | extra wait per digipeater on A and B (default 0.5, at most 10) |
 
-It prints one line per transmission and per reception:
+It prints one line per transmission and per reception, and one for each wait the
+link chooses before a burst of its own:
 ```
-   20.97s B->A Data       64QAM 2/3 cw  7  1338 B (resent    0) retry 0 air 2.09 s
-   23.08s A rx Data       cw  7/7  SNR  17.6 dB
+    6.00s A wait  1.20 s: let the called station speak first
+    6.08s B->A Data       64QAM 2/3 cw 24  4608 B (resent    0) retry 0 air 2.53 s
+    8.61s A rx Data       cw 24/24 SNR  17.1 dB
+    8.62s B wait  1.20 s: expecting answer
 ```
 
 ### Measuring the modem
@@ -102,6 +127,9 @@ It prints one line per transmission and per reception:
 ```sh
 # Frames through a simulated FM link at 12 dB carrier-to-noise, 80 ppm clock error
 vardefm sim --mode narrow --mod qpsk --cnr 12 --ppm 80
+
+# The same on a mobile path: Rayleigh fading with 20 Hz Doppler, 25 dB mean CNR
+vardefm sim --mode narrow --mod qpsk --cnr 25 --fading rayleigh:20
 
 # Bit-error table over signal level for every modulation (uncoded)
 vardefm sweep --mode wide
@@ -115,16 +143,24 @@ vardefm rx-wav --mode narrow --mod qpsk --in recording.wav
 ```
 
 Useful options: `--txdelay` (leader length; it must exceed the radio's key-up time),
-`--tilt=<dB/oct>`, `--rms <level>`. Set `VARDEFM_DUMP=1` to print per-carrier SNR.
+`--tilt=<dB/oct>`, `--rms <level>`, and on the receiving commands `--detector mf` to
+find bursts with the matched filter instead of Schmidl-Cox. `sim` and `sweep` also take
+`--fading <spec>` (as for `sim-pair`). Set `VARDEFM_DUMP=1` to print per-carrier SNR.
 
 ### Tests
 
 - `crates/vardefm-cli/tests/audio.rs`: generates modem audio and decodes it: direct
   loopback, level and polarity changes, WAV round trips, false alarms, noisy simulated
   links, clock offset, key-up time, many frames in one recording.
-- `crates/vardefm-link/src/tests.rs`: the ARQ link over a fake lossy channel.
+- `crates/vardefm-link/src/tests/`: the ARQ link over a fake lossy channel.
 - `crates/vardefm-tnc/src/radio/tests.rs`: the real-radio engine with fake sound cards
   and PTT. It checks that audio only plays while keyed, the PTT tail, and the watchdog.
+- `crates/vardefm-ffi/tests/session.rs`: the C ABI: a session between two modems, and
+  calls made from inside callbacks. CI also runs these under Miri when the C ABI or a crate it
+  depends on changes
+  (see [docs/EMBEDDING.md](docs/EMBEDDING.md)).
+- `crates/vardefm-api/src/wire/tests.rs`: every monitor API message against its JSON Schema
+  in `docs/api/`, including that every key sent is one a schema names.
 - `crates/vardefm-tnc/tests/simpair.rs`: end to end. Two host clients talk over the VARA
   TCP interface through `sim-pair` and transfer 10 kB each way at several signal levels.
   Set `VARDEFM_SIM_VERBOSE=1` to print every transmission.
@@ -144,6 +180,8 @@ VARDEFM_TEST_WAV_DIR=wavs cargo test --test audio
 Benchmarks (ignored by default; run in release mode):
 ```sh
 cargo test --release -p vardefm-modem level_table -- --ignored --nocapture   # level vs CNR
+cargo test --release -p vardefm-modem fading_table -- --ignored --nocapture  # same, Rayleigh 5/20/80 Hz
+cargo test --release -p vardefm-tnc --test simpair fading_soak -- --ignored --nocapture  # ARQ soak under fading
 cargo test --release -p vardefm-fec fer_curve -- --ignored --nocapture       # LDPC curves
 ```
 
@@ -184,9 +222,25 @@ To publish a release:
 2. Tag and push: `git tag v0.3.0; git push origin master v0.3.0`.
 
 The release workflow checks that the tag matches `Cargo.toml`, runs the tests, builds the
-six archives plus `checksums.txt`, and publishes the release with notes generated from the
-commits. A tag with a suffix such as `v0.3.0-rc1` becomes a pre-release.
+six program archives, the Apple XCFramework archive and `checksums.txt`, and publishes the
+release with notes generated from the commits. A tag with a suffix such as `v0.3.0-rc1` becomes a pre-release.
 
 ## License
 
-GPL-3.0-or-later; see [LICENSE](LICENSE). The CM108 PTT support follows Dire Wolf by WB2OSZ.
+Licensed under either of
+
+- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE) or <https://www.apache.org/licenses/LICENSE-2.0>)
+- MIT license ([LICENSE-MIT](LICENSE-MIT) or <https://opensource.org/licenses/MIT>)
+
+at your option. Releases up to and including 0.3.2 were published under GPL-3.0-or-later.
+
+The CM108 PTT support uses the USB IDs and HID report format documented in Dire Wolf by
+WB2OSZ.
+
+### Contribution
+
+Unless you explicitly state otherwise, any contribution intentionally submitted for
+inclusion in the work by you, as defined in the Apache-2.0 license, shall be dual licensed
+as above, without any additional terms or conditions.
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for how to contribute.

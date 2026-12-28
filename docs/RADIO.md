@@ -51,19 +51,29 @@ your user needs to be in group `gpio` (the default user already is):
    ```
    This lists sound cards, CM108-type PTT devices and serial ports. Sound cards
    are chosen with `--audio-in` / `--audio-out` and any unique part of the name,
-   e.g. `--audio-in "USB Audio"`.
+   e.g. `--audio-in "USB Audio"`. If several entries share a name (on Linux one
+   card shows up as `hw`, `plughw`, `dmix` and more), give the id shown in `[ ]`
+   instead, e.g. `--audio-out "plughw:CARD=Device,DEV=0"`.
 
 2. **Check PTT.** The radio should transmit for 2 seconds.
    ```powershell
    .\vardefm ptt-test --ptt cm108
    ```
 
-3. **Set the transmit level.** Send a full-scale 1 kHz tone into a dummy load or
-   a quiet frequency. Adjust the sound card's output level (Windows sound
-   settings / `alsamixer`), the radio's data/mic gain or `--tx-gain`, until the
-   deviation is about 2.5 kHz (narrow, mic input) or 3 kHz (wide, data port).
-   Without a deviation meter, start low and raise it until a second radio's
-   `monitor` shows a clean, steady level.
+3. **Set the transmit level.** The target is about 2.5 kHz deviation (narrow,
+   mic input) or 3 kHz (wide, data port). With an SDR, set it with a carrier
+   null (exact on the data port, approximate on the mic input), see
+   [Calibrating with a carrier null](#calibrating-with-a-carrier-null) below.
+   Otherwise send a full-scale tone into a dummy load or a quiet frequency and
+   adjust the sound card's output level (Windows sound settings / `alsamixer`),
+   or the radio's data/mic gain until a deviation meter shows the target.
+   The modem's `--tx-gain` multiplies its output on top of this level, so
+   calibrate with `tone` at `--tx-gain 1` (the default). If you run the modem
+   with another `--tx-gain`, give `tone` the same value to check the level the
+   modem will send. Leave `tone --level` at 1: it is relative to the modem's
+   peak, and only lowers the tone on purpose.
+   Without a deviation meter or SDR, start low and raise it until a second
+   radio's `monitor` shows a clean, steady level.
    ```powershell
    .\vardefm tone --audio-out "USB Audio" --ptt cm108 --seconds 10
    ```
@@ -108,7 +118,43 @@ your user needs to be in group `gpio` (the default user already is):
    Use `--mode wide` only with the radio's flat 9600-baud data port, on both
    stations. Stop with Ctrl-C; PTT is released on exit.
 
-## 3. Timing options
+### Calibrating with a carrier null
+
+An FM carrier disappears when the deviation is 2.4048 × the tone frequency (the
+first zero of the Bessel function J₀). An SDR such as an RTL-SDR shows the
+carrier drop out in its waterfall or spectrum view, so the tone frequency sets
+an exact deviation. The sidebands are only 1–1.5 kHz from the carrier, so zoom
+the SDR in until its bins are well under 100 Hz wide:
+
+| Tone | Deviation at the first null |
+|---|---|
+| 1000 Hz (the `tone` default) | 2405 Hz |
+| 1040 Hz | 2501 Hz |
+| 1247.5 Hz | 3000 Hz |
+| 1500 Hz | 3607 Hz |
+
+**Wide, data port.**
+```powershell
+.\vardefm tone --audio-out "USB Audio" --ptt cm108 --freq 1247.5 --seconds 60
+```
+Leave `--level` at 1.0 (full scale, the modem's peak level). Start with the
+gain low and raise the sound card or data-port gain until the carrier disappears
+for the first time. That is 3 kHz deviation at the modem's peak level.
+
+**Narrow, mic input.** `--freq 1040` gives a null at about 2.5 kHz. Treat it as
+approximate:
+- Pre-emphasis makes the deviation depend on the tone frequency, so the null is
+  right only at that one tone.
+- The radio's deviation limiter, at about 2.5 kHz, can clip the tone, so the
+  null blurs or never shows up.
+
+Take the **first** null. Raising the gain further passes through more nulls
+(β ≈ 5.52, 8.65, ..., i.e. 2.3 and 3.6 times the deviation you want).
+Run the modem with `--tx-gain 1` (the default), since `--tx-gain` multiplies
+the level you just set. Afterwards check the level on a connect request as in
+step 3.
+
+## 3. Timing and detector options
 
 | Option | Default | Meaning |
 |---|---|---|
@@ -116,6 +162,10 @@ your user needs to be in group `gpio` (the default user already is):
 | `--txtail` | 0.05 s | PTT held after the last sample has left the sound card. |
 
 If the other station's log shows frames missing their start, raise `--txdelay`.
+Above 0.3 s it also lengthens the retry slots of a direct session, which are
+`--txdelay` + 0.4 s then: at 0.5 s a slot is 0.9 s instead of 0.7 s, the called
+station waits 2.7 s instead of 2.1 s longer before a retry, and a dead link is given
+up later ([PROTOCOL.md](PROTOCOL.md) section 3.2).
 
 **VOX.** With `--ptt vox` the leader is audio, so it also triggers the VOX. The
 problem is the end of a burst: the interface keeps the radio keyed for its hang
@@ -127,6 +177,15 @@ down if the interface has a trimmer, or ask the other station to raise its
 `--txdelay` above our hang time. `vardefm ptt-test` does nothing with VOX; use
 `vardefm tone` to check that the radio keys.
 A watchdog unkeys the radio if a transmission runs 3 s past its expected length.
+
+### Burst detector
+
+`--detector mf` makes the receiver find bursts with a matched filter instead of the
+default Schmidl-Cox search (`--detector sc`). In narrow mode it finds weak bursts that
+Schmidl-Cox misses; in wide mode the two are close. Like Schmidl-Cox it searches above
+the CTCSS tones, so a radio that passes its tone to the audio does not hide them. It
+changes nothing on the air, so each station chooses for itself.
+`vardefm bench --detector mf` shows what it costs this computer.
 
 ## 4. Slow computers (Raspberry Pi)
 
@@ -141,7 +200,33 @@ vardefm bench
 If it recommends a limit, start the modem with it, e.g. `--max-level 4`. The
 modem then never asks the other station for a faster level, and never sends one.
 
-## 5. What is not done yet
+## 5. Running a digipeater
+
+A VardeFM station can repeat other stations' sessions, so two stations out of each
+other's range can connect through it. Start the modem with the call sign it repeats for:
+
+```
+vardefm modem --audio-in "USB" --audio-out "USB" --ptt vox --digi LA3DDD-9
+```
+
+It needs no host program, and it can still carry its own sessions on the same port.
+While it repeats a busy session, though, its own session is slow and may be dropped.
+A host then connects with `CONNECT <mycall> <target> VIA LA3DDD-9` (up to two
+digipeaters, in order). The digipeater prints an `rpt` line for each burst it repeats.
+
+Every burst goes on the air once per digipeater, so a session through one digipeater
+runs at about half speed, and a lost burst takes longer to recover. The stations at the
+ends wait for the repeats before they retry. If the digipeater is slow, for example a
+Raspberry Pi that takes long to decode, raise `--hop-margin` (default 0.5 s per
+digipeater, at most 10 s) on the two end stations, to the same value on both. An answer
+passes the digipeater twice, so the margin has to be about twice the digipeater's extra
+delay. A long VOX hang on the digipeater is a different problem, and the hop margin does
+not help with it: its neighbours answer 0.2 s after its repeat ends, while it is still
+keyed. Shorten the hang or raise the neighbours' `--txdelay`, as in section 3.
+Digipeating only works between VardeFM stations; VARA FM digipeaters cannot repeat
+VardeFM.
+
+## 6. What is not done yet
 
 - Sound card and CM108 PTT matching is manual when several adapters are
   connected. Dire Wolf matches them automatically on Linux.

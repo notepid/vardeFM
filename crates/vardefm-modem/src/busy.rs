@@ -164,8 +164,9 @@ impl BusyDetector {
         (self.sum, self.sq, self.n) = (0.0, 0.0, 0);
         if !power.is_finite() {
             // A NaN, an Inf or a sample far beyond full scale (the receiver drops those)
-            // got into the filter, whose state would stay NaN for good. Start it again,
-            // and read busy for the hold time: safer than not hearing anything.
+            // got into the filter. Start it again, so that its ringing after a huge
+            // sample is not taken for a signal, and read busy for the hold time: safer
+            // than not hearing anything.
             self.band.reset();
             self.quiet = 0;
             return;
@@ -330,8 +331,9 @@ mod tests {
                 d.push(&[bad]);
                 d.push(&vec![0.0; 480]);
                 assert!(d.busy(), "{}: {bad} does not read busy", p.name);
-                d.push(&vec![0.0; FS as usize]);
-                assert!(!d.busy(), "{}: still busy a second after {bad}", p.name);
+                // Without the detector's own reset, the ringing after 1e38 would still read busy here.
+                d.push(&vec![0.0; 210 * 48]);
+                assert!(!d.busy(), "{}: still busy 220 ms after {bad}", p.name);
                 d.push(&tone(0.3, 0.1));
                 assert!(d.busy(), "{}: deaf after {bad}", p.name);
             }

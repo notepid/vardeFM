@@ -10,7 +10,9 @@ hound.workspace = true
 vardefm-dsp.workspace = true
 vardefm-modem.workspace = true
 vardefm-link.workspace = true
+vardefm-engine.workspace = true
 vardefm-sim.workspace = true
 vardefm-audio.workspace = true
 vardefm-ptt.workspace = true
 [dev-dependencies]
+vardefm-modem = { workspace = true, features = ["testing"] }

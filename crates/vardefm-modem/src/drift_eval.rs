@@ -111,7 +111,7 @@ fn run(mode: &str, level: u8, ncw: usize, cnr: Option<f32>, ppm: f32, trials: u3
 
     // The channel's delays do not depend on its noise or the payload.
     let clean = transmit(&channel(mode, None, ppm, 1), &ms[0].modulate(&burst(level, ncw, payload_seed(0))));
-    let b = ms[0].ofdm.detect(&clean, 0).expect("burst not found on a clean channel");
+    let b = ms[0].ofdm.detect(&clean, 0).at.expect("burst not found on a clean channel");
     let per_trial = on_every_core(trials, |t| {
         let sent = burst(level, ncw, payload_seed(t));
         let seed = ((ppm.to_bits() as u64) << 32) | t as u64;

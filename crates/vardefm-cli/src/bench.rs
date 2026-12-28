@@ -9,13 +9,21 @@
 //! Each speed level is measured with its longest burst, twice:
 //! - clean: a strong signal, where every codeword decodes in a few iterations;
 //! - worst case: the payload is noise, so every codeword runs the decoder's
-//!   full iteration count and fails.
+//!   full iteration count and fails. A burst where a few codewords decode and the
+//!   rest fail costs more: the receiver decodes the failed ones again, up to
+//!   [`Modem::decode_passes`] times in all (at 16QAM and 64QAM). Such a burst
+//!   cannot be made from audio on demand, so the worst case adds to the measured
+//!   delay of the noise payload its failing decodes (that delay less the clean one)
+//!   once per later pass. That is an estimate: a later pass decodes only the
+//!   codewords still failing, at least one fewer, but on several threads one fewer
+//!   often takes as many rounds; and it demaps the payload again, which costs little
+//!   next to failing decodes and is not counted.
 
 use std::sync::Arc;
 use std::time::Instant;
 use vardefm_dsp::prng::Prng;
 use vardefm_link::LinkConfig;
-use vardefm_modem::{Burst, Header, Kind, Modem, OfdmParams, Receiver, LEVELS};
+use vardefm_modem::{Burst, Detector, Header, Kind, Modem, OfdmParams, Receiver, RxEvent, LEVELS, MAX_PASSES};
 use vardefm_sim::{transmit, FmChannelConfig};
 
 const CHUNK: usize = 480; // 10 ms, as the sound card delivers it
@@ -45,7 +53,7 @@ fn run(modem: &Arc<Modem>, audio: &[f32]) -> Run {
         let got = rx.push(chunk);
         let dt = t.elapsed().as_secs_f64();
         total += dt;
-        for b in got {
+        for b in got.iter().filter_map(RxEvent::burst) {
             if b.header.ncw > 0 {
                 delay = dt;
                 found += 1;
@@ -58,7 +66,7 @@ fn run(modem: &Arc<Modem>, audio: &[f32]) -> Run {
 
 /// Uniform noise with the given RMS (good enough for timing).
 fn noise(rng: &mut Prng, rms: f32) -> f32 {
-    (rng.next_u32() as f32 / u32::MAX as f32 * 2.0 - 1.0) * rms * 3f32.sqrt()
+    rng.uniform() * rms * 3f32.sqrt()
 }
 
 fn burst(modem: &Modem, level: u8, seed: u32) -> Burst {
@@ -88,7 +96,7 @@ fn on_air(mode: &str, tx: &[f32]) -> Vec<f32> {
     transmit(&cfg, tx)
 }
 
-pub fn bench(modes: &[&str], threads: Option<usize>) -> Result<(), String> {
+pub fn bench(modes: &[&str], threads: Option<usize>, detector: Detector) -> Result<(), String> {
     let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
     let threads = threads.unwrap_or(cores).max(1);
     let link = LinkConfig::default();
@@ -100,22 +108,38 @@ pub fn bench(modes: &[&str], threads: Option<usize>) -> Result<(), String> {
          may come too late.",
         link.turnaround_s, link.response_timeout_s
     );
+    println!(
+        "Worst case = a payload that fails to decode. At 16QAM and 64QAM its decoding is counted up to \
+         {MAX_PASSES} times (an estimate): when some codewords of a burst decode, the receiver decodes the failed ones again."
+    );
 
     for &mode in modes {
         let params = OfdmParams::by_name(mode).ok_or("mode must be narrow, wide or both")?;
-        let mut modem = Modem::new(params, 0.15);
-        modem.decode_threads = threads;
-        let modem = Arc::new(modem);
+        let with = |d: Detector| {
+            let mut m = Modem::new(params.clone(), 0.15).with_detector(d);
+            m.decode_threads = threads;
+            Arc::new(m)
+        };
+        let modem = with(detector);
+        // Warm up caches and the CPU clock before timing anything.
+        let _ = run(&modem, &on_air(mode, &modem.modulate(&burst(&modem, 0, 1))));
 
         // Listening to an empty channel (noise): the preamble search runs on every chunk.
         let mut rng = Prng::new(3);
         let empty: Vec<f32> = (0..(5.0 * modem.fs()) as usize).map(|_| noise(&mut rng, 0.1)).collect();
-        let idle = run(&modem, &empty);
-        // Warm up caches and the CPU clock before timing bursts.
-        let _ = run(&modem, &on_air(mode, &modem.modulate(&burst(&modem, 0, 1))));
+        // The best of three runs per detector, so that a cold cache or a busy core does
+        // not set the figure.
+        let idle: Vec<String> = Detector::ALL
+            .iter()
+            .map(|&d| {
+                let m = if d == detector { modem.clone() } else { with(d) };
+                let load = (0..3).map(|_| run(&m, &empty).load).fold(f64::INFINITY, f64::min);
+                format!("{d} {:.1} %", 100.0 * load)
+            })
+            .collect();
 
         println!();
-        println!("{mode} mode (listening to an empty channel: {:.0}% CPU)", 100.0 * idle.load);
+        println!("{mode} mode, detector {detector} (listening to an empty channel, CPU: {})", idle.join(", "));
         println!("  level        burst | clean: delay   CPU | worst case: delay   CPU | verdict");
         let mut max_ok = None;
         for level in 0..LEVELS.len() as u8 {
@@ -130,9 +154,20 @@ pub fn bench(modes: &[&str], threads: Option<usize>) -> Result<(), String> {
             for x in &mut bad[hdr_end..] {
                 *x = noise(&mut rng, 0.3);
             }
-            let worst = run(&modem, &on_air(mode, &bad));
-
+            let bad_air = on_air(mode, &bad);
+            let mut worst = run(&modem, &bad_air);
+            // A mixed burst decodes its failed codewords up to decode_passes times.
+            // The failing decodes cost about the worst delay less the clean one (which
+            // holds demodulation and a few-iteration decode); the later passes repeat
+            // that part. A later pass decodes at least one codeword fewer, but the
+            // threads take codewords in rounds, so it is not counted as cheaper.
             let ncw = b.payload.len();
+            let failing_s = (worst.delay - clean.delay).max(0.0);
+            let extra_s = (Modem::decode_passes(level) - 1) as f64 * failing_s;
+            worst.delay += extra_s;
+            // Over the same audio as `run`'s load.
+            worst.load += extra_s / (bad_air.len() as f64 / modem.fs() as f64);
+
             let verdict = if clean.found == 0 || worst.found == 0 {
                 "burst not found!"
             } else if clean.decoded < ncw {

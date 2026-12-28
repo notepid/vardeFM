@@ -1,8 +1,10 @@
 //! VardeFM ARQ link layer.
 //!
 //! A pure state machine: the caller passes in the current time, received bursts,
-//! host commands and whether the channel is busy. It asks [`Link::poll`] what to
-//! transmit, and reads host notifications from [`Link::take_events`].
+//! host commands and whether the channel is busy. It asks [`Node::poll`] what to
+//! transmit, and reads host notifications from [`Link::take_events`] and the waits it
+//! chose, for the log, from [`Link::take_waits`]. A [`Node`] is a
+//! [`Link`] with the radio's side of it: bursts in, bursts out.
 //!
 //! # Protocol summary
 //! - **Connect:** the caller sends `ConnectReq` (session id + call signs) and the
@@ -25,11 +27,30 @@
 //! - **Disconnect:** after the host's DISCONNECT, once all sent data is
 //!   acknowledged, the station sends `Disc` and the peer answers `DiscAck`. Both
 //!   then report DISCONNECTED.
+//! - **Digipeaters:** a session may run through up to two digipeaters
+//!   ([`Digipeater`]), which repeat each burst. Every burst of such a session is
+//!   marked routed in its header; direct sessions' bursts are not, and are never
+//!   repeated. The endpoints accept only the copy that has passed every digipeater,
+//!   and wait longer for answers.
+
+mod commands;
+mod digi;
+mod node;
+mod rx;
+mod session;
+mod timing;
+mod tx;
+mod wait;
+mod wire;
+pub use digi::Digipeater;
+pub use node::Node;
+use wait::Waits;
+pub use wait::{Wait, WaitReason};
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 use vardefm_dsp::prng::Prng;
-use vardefm_modem::{Burst, Header, Kind, Modem, RxBurst, FLAG_POLL, LEVELS};
+use vardefm_modem::{Burst, Header, Kind, Modem, FLAG_ROUTED, FLAG_UP, LEVELS};
 
 /// Estimated SNR (dB, as reported by the receiver) on a burst sent at each level, at
 /// which that level decodes reliably in the FM channel simulator (see the
@@ -42,6 +63,11 @@ use vardefm_modem::{Burst, Header, Kind, Modem, RxBurst, FLAG_POLL, LEVELS};
 /// requested at least 1 dB above every failure seen. Below about 10 dB the SNR
 /// estimate falls fast with CNR (FM threshold), so the low levels' values are small
 /// or negative; level 0's is never used.
+///
+/// Checked against Rayleigh fading at 5, 20 and 80 Hz Doppler (the `fading_table`
+/// benchmark, 8 bursts per point): a fade lowers the reported SNR of the burst it hits,
+/// so every burst with a failed codeword reported less than its level's threshold.
+/// This does not show that the next burst's level is right under slow fading.
 pub const SNR_THRESHOLDS_DB: [f32; 7] = [-2.0, 1.5, 4.5, 7.0, 11.0, 15.0, 18.0];
 const SNR_MARGIN_DB: f32 = 1.0;
 
@@ -57,9 +83,41 @@ pub fn level_by_snr(modem: &Modem, snr_db: f32, rx_level: u8) -> u8 {
 }
 
 const SEGMENT_HEADER: usize = 4;
+/// Largest random back-off before a burst we start (a routed retry's is spread wider).
+const RETRY_BACKOFF_S: f64 = 0.4;
+/// How much longer the called station of a direct session waits before a Data retry than
+/// the caller does, in retry slots (see [`Link::retry_slot_s`]): enough for the caller's
+/// retry, with its random back-off, to have been heard as a busy channel, also when the
+/// caller's burst was the longer one. The called station's wait for an answer then runs
+/// out under that burst and restarts only `BUSY_RECHECK_S` after the channel clears,
+/// while the caller waits its whole `response_timeout_s`.
+const CALLED_RETRY_SLOTS: u32 = 3;
+/// Shortest retry slot. A slot is longer than the time from one station's decision to
+/// send until the other hears the channel busy. It does not cover the random back-off
+/// that each retry also has: see [`Link::retry_slot_s`].
+const RETRY_SLOT_S: f64 = 0.7;
+/// Time allowed, beyond our own leader, for the other station's busy detector and its
+/// last look at the channel before it keys up.
+const BUSY_LAG_S: f64 = 0.4;
+/// A direct session's Data retries wait a random number of slots below this, from the
+/// second retry on: one entry per retry, the last for all later ones.
+const RETRY_SLOTS: [u32; 3] = [2, 4, 8];
+/// Largest random addition to the wait between connect requests.
+const CONNECT_JITTER_S: f64 = 0.5;
+/// While the channel is busy, a burst that is due is put off by this much, again and
+/// again until the channel is clear.
+const BUSY_RECHECK_S: f64 = 0.3;
+/// Most Discs a session sends when it closes, by DISCONNECT and ABORT together.
+const MAX_DISC_TRIES: u32 = 4;
+/// Largest `hop_margin_s`. A digipeater does not know the end stations' margin, so the
+/// lifetimes of its sessions are sized for this one.
+pub const MAX_HOP_MARGIN_S: f64 = 10.0;
 const OFFSET_MOD: u64 = 1 << 24;
+/// Segment length byte of a codeword a digipeater could not decode (a real segment
+/// holds at most 242 bytes). The receiver treats it as a failed codeword.
+const VOID_LEN: u8 = 0xff;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct LinkConfig {
     /// Gap between receiving a burst and answering it.
     pub turnaround_s: f64,
@@ -77,6 +135,40 @@ pub struct LinkConfig {
     /// Level used until the peer asks for another.
     pub start_level: u8,
     pub max_level: u8,
+    /// Extra wait per digipeater hop, beyond airtime and turnaround: a digipeater's
+    /// decoding time and the delay before its transmitter is up. From 0 to
+    /// [`MAX_HOP_MARGIN_S`].
+    pub hop_margin_s: f64,
+    /// Give up once a busy channel has held back a burst we want to start (a connect
+    /// request, a retry, data, a keepalive or a Disc) this long, with no progress: none
+    /// of our own link's bursts went out and we accepted none from the peer. A quiet
+    /// moment too short for the burst to go out does not count as progress, nor does a
+    /// digipeater repeat. Without this a carrier or other stations' traffic could keep a
+    /// dead session, or a connect attempt, open forever. A dropped session's Disc goes
+    /// out once the channel is quiet, in case the peer is there but we cannot decode it,
+    /// unless the channel stays busy for this long again. An aborted session ends at the
+    /// latest this long after the ABORT (as raised to the route's floor), or after the
+    /// longest an unanswered abort takes on a clear channel if that is longer, or if this
+    /// is infinite. It gets the parting Disc only if none of its Discs went out, and no
+    /// CONNECT was waiting.
+    ///
+    /// The link raises a smaller value to a floor chosen to cover an exchange with the
+    /// peer through the session's digipeaters (the longest burst plus two of the called
+    /// station's longest retry waits), so that the peer's own bursts and their repeats do
+    /// not trigger it; 0 means "use the floor". `f64::INFINITY` turns the drop off for a
+    /// session or a connect attempt, but not for an aborted session: its deadline is then
+    /// the longest an unanswered abort takes on a clear channel, and a parting Disc held
+    /// back that long is dropped if the channel stays busy that long again.
+    /// [`Link::new`] panics on a negative or NaN value.
+    pub busy_timeout_s: f64,
+}
+
+impl LinkConfig {
+    /// True if a caller that has sent `attempts` connect requests gives up instead of
+    /// sending another.
+    pub(crate) fn out_of_attempts(&self, attempts: u32) -> bool {
+        attempts >= self.connect_attempts
+    }
 }
 
 impl Default for LinkConfig {
@@ -90,6 +182,8 @@ impl Default for LinkConfig {
             keepalive_s: 30.0,
             start_level: 1,
             max_level: LEVELS.len() as u8 - 1,
+            hop_margin_s: 0.5,
+            busy_timeout_s: 60.0,
         }
     }
 }
@@ -134,24 +228,95 @@ pub struct LinkStats {
     pub codewords_failed: u64,
 }
 
+/// Where the link stands, for monitoring.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LinkState {
+    /// Not listening and not connected.
+    #[default]
+    Idle,
+    /// Not connected, but answers connect requests.
+    Listening,
+    /// Calling a peer.
+    Connecting,
+    /// Connected to a peer.
+    Connected,
+    /// Connected, but closing: sending what is queued, then the disconnect. After an
+    /// abort, the host has been told the link is down while the disconnect still goes out.
+    Disconnecting,
+}
+
+/// A snapshot of the link for monitoring (see [`Link::view`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LinkView {
+    pub state: LinkState,
+    /// The peer's call sign: the station called while connecting, then the remote end.
+    pub peer: Option<String>,
+    /// Level of our transmissions (the one the peer asked for), while a session exists.
+    pub level: Option<u8>,
+    /// Bytes from the host the peer's cumulative ack has not yet covered, as in BUFFER:
+    /// bytes acked out of order still count.
+    pub tx_queued: u64,
+}
+
+/// The digipeaters of a session, in order from the calling station.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Route {
+    digis: Vec<String>,
+    caller: bool,
+}
+
+impl Route {
+    fn hops(&self) -> u8 {
+        self.digis.len() as u8
+    }
+
+    /// Flags for our bursts. A routed session marks every burst routed, not yet
+    /// repeated, with UP from the called station. Direct sessions set none, as
+    /// released versions do.
+    fn out_flags(&self) -> u8 {
+        match (self.digis.is_empty(), self.caller) {
+            (true, _) => 0,
+            (false, true) => FLAG_ROUTED,
+            (false, false) => FLAG_ROUTED | FLAG_UP,
+        }
+    }
+
+    /// True if a burst is the peer's, after every digipeater. On a routed session this
+    /// drops copies heard directly or part way along the path, our own echoes, and
+    /// direct bursts that reuse the id. A direct session takes only unrouted bursts
+    /// without UP, as every version sends them: a routed caller's burst heard directly,
+    /// or a copy repeated by a digipeater, is not the peer's.
+    fn accepts(&self, h: &Header) -> bool {
+        if self.digis.is_empty() {
+            !h.routed() && !h.up()
+        } else {
+            h.routed() && h.up() == self.caller && h.hop() == self.hops()
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Phase {
     /// Nothing to do until something happens.
     Idle,
     /// Transmit a burst of `kind` at time `at`. `initiated`: we start the exchange
-    /// ourselves (not answering the peer), so give way if the channel turns busy.
+    /// ourselves (not answering the peer), or it is a retry: give way if the channel
+    /// turns busy.
     Respond { at: f64, kind: Kind, initiated: bool },
-    /// Our burst is on the air.
-    Sending { kind: Kind, retry: bool },
-    /// Waiting for the peer. `retry`: resend if it does not answer.
-    Wait { deadline: f64, retry: bool },
+    /// Our burst is on the air. `initiated` as for `Respond`.
+    Sending { kind: Kind, retry: bool, initiated: bool },
+    /// Waiting for the peer until `deadline`. `retry`: resend if it does not answer. A
+    /// busy channel puts the end off to `recheck`, the latest of the two.
+    Wait { deadline: f64, retry: bool, recheck: f64 },
 }
 
 struct Session {
     id: u8,
     local: String,
     remote: String,
-    caller: bool,
+    route: Route,
+    /// Airtime of our last burst, seconds.
+    last_tx_s: f64,
     // Transmit side: tx_buf holds every byte from tx_base that is not yet
     // cumulatively acknowledged. `delivered` lists ranges the peer has received
     // out of order; `in_flight` the ranges sent in our last burst, by codeword.
@@ -173,15 +338,92 @@ struct Session {
     req_level: u8,
     phase: Phase,
     retries: u32,
+    /// A Data retry of ours found the channel busy when it was due and went back to
+    /// listening, and we have neither sent nor decoded a burst since.
+    gave_way: bool,
+    /// Where the retry slots begin in the wait before the burst we are about to start
+    /// (they end at `Phase::Respond::at`). `INFINITY` if that wait has none.
+    slots_from: f64,
     closing: Option<f64>,
     disc_tries: u32,
+    /// We have sent a burst of this session, so the peer may have heard of it: the
+    /// caller from the start (its ConnectReq), the called station once its ConnectAck
+    /// goes out. ABORT before that ends the session without a Disc.
+    answered: bool,
     last_heard: f64,
+    /// Called station: until then, unless the caller has sent a burst of the session,
+    /// the caller may have missed our ConnectAck and still be retrying its ConnectReq.
+    /// Our retries then send the ConnectAck again instead of Data. After it, a caller
+    /// that missed the ConnectAck has given up. `NEG_INFINITY` once answered, and for
+    /// the caller.
+    ack_until: f64,
+    /// Called station: the end of the caller's call window, from its first ConnectReq.
+    /// Unlike `ack_until` it is kept once answered. `NEG_INFINITY` for the caller.
+    call_until: f64,
+    /// After ABORT: when the abort ends at the latest (see `abort_s`).
+    abort_until: f64,
+}
+
+/// A recently closed session.
+struct Closed {
+    id: u8,
+    route: Route,
+    local: String,
+    remote: String,
+}
+
+impl Closed {
+    fn of(s: &Session) -> Closed {
+        Closed { id: s.id, route: s.route.clone(), local: s.local.clone(), remote: s.remote.clone() }
+    }
+}
+
+/// A call the host aborted: until `until`, the end of the call window, the caller may
+/// still be retrying its ConnectReq, and that is not taken as a new call.
+struct Refused {
+    call: Closed,
+    until: f64,
+}
+
+impl Refused {
+    /// The refusal for an aborted session, if any. Only a called station refuses
+    /// anything. A caller's would never match anyway (a ConnectReq's route is never a
+    /// caller's), but it is not left to that, nor to a caller's `call_until` being
+    /// `NEG_INFINITY`.
+    fn of(s: &Session) -> Option<Refused> {
+        (!s.route.caller).then(|| Refused { call: Closed::of(s), until: s.call_until })
+    }
 }
 
 enum State {
     Idle,
-    Connecting { session: u8, mycall: String, target: String, attempts: u32, next_tx: f64, sending: bool },
+    Connecting {
+        session: u8,
+        mycall: String,
+        target: String,
+        digis: Vec<String>,
+        attempts: u32,
+        next_tx: f64,
+        /// A busy channel puts the next attempt off to `recheck`, if later than `next_tx`.
+        recheck: f64,
+        sending: bool,
+    },
     Connected(Box<Session>),
+    /// After ABORT: the host has been told DISCONNECTED, but the session is kept for its
+    /// Disc. The Disc goes in our answer slot after the peer's next burst, or on a clear
+    /// channel, and is repeated as DISCONNECT's is, giving way to a busy channel:
+    /// `MAX_DISC_TRIES` in all, counting those a DISCONNECT already sent. It ends on the
+    /// peer's DiscAck, or its own Disc (which we answer with a DiscAck, the one other
+    /// burst we send), once the tries are used up, or at its deadline (`abort_s`).
+    /// No data is delivered or acked meanwhile; a CONNECT waits in `queued_connect`.
+    Aborting(Box<Session>),
+}
+
+/// A CONNECT that arrived while an aborted session's Disc was being repeated.
+struct QueuedConnect {
+    mycall: String,
+    target: String,
+    via: Vec<String>,
 }
 
 pub struct Link {
@@ -191,16 +433,54 @@ pub struct Link {
     listen: bool,
     state: State,
     events: Vec<LinkEvent>,
+    waits: Waits,
+    /// A due burst has been put off in this stretch of busy channel, and reported.
+    put_off: bool,
+    /// When `poll` first found the channel busy in this stretch. A stretch ends when
+    /// `poll` finds the channel clear, at our own burst, and when `poll` is skipped.
+    busy_since: Option<f64>,
     last_buffer: usize,
     /// Report BUFFER at the next `take_events` even if unchanged (after host data).
     force_buffer: bool,
     rng: Prng,
-    /// A burst to send once even though we are disconnected (Disc after ABORT, DiscAck re-sends).
+    /// A burst to send once even though we are disconnected (a DiscAck re-sent to a closed
+    /// session's repeated Disc).
     oneshot: Option<Burst>,
+    /// A Disc for a session a busy channel ended, and the time after which it is too late
+    /// to send. It goes out once the channel is quiet, so that it is not lost under the
+    /// carrier. Dropped if a new session starts first, or once it is too late: the peer
+    /// has given up by then, and a late Disc could end its next session if that one got
+    /// the same id.
+    parting: Option<(f64, Burst)>,
     /// Recently closed session, so a repeated Disc can still be answered.
-    closed: Option<(u8, String, f64)>,
+    closed: Option<Closed>,
+    /// The last call the host aborted, so its caller's retries are not taken as a new
+    /// call. Kept apart from `closed`, so another session ending does not lift it; a
+    /// later aborted call replaces it.
+    refused: Option<Refused>,
+    /// A CONNECT accepted while `State::Aborting`, started once the Disc exchange ends.
+    queued_connect: Option<QueuedConnect>,
+    /// When each session id was last heard on the channel, in any burst.
+    heard_ids: [f64; 256],
+    /// Longest burst any level can send, seconds.
+    max_burst_s: f64,
+    /// Since when something we want to send has been held back by a busy channel. Only
+    /// progress restarts it: a burst of our own link going out, or one from the peer
+    /// accepted. A quiet moment does not, as it may be too short for the burst to go out.
+    /// It is cleared whenever nothing waits to be sent.
+    held_since: Option<f64>,
+    /// When `poll` last ran.
+    polled_at: f64,
+    /// The channel was clear when `poll` last ran, and `poll` has not been skipped
+    /// since (see `unpolled`).
+    polled_clear: bool,
     last_tx: TxInfo,
     pub stats: LinkStats,
+}
+
+/// True if `s` can be a `hop_margin_s`: from 0 to [`MAX_HOP_MARGIN_S`].
+pub fn valid_hop_margin(s: f64) -> bool {
+    (0.0..=MAX_HOP_MARGIN_S).contains(&s)
 }
 
 fn norm_call(c: &str) -> String {
@@ -208,19 +488,38 @@ fn norm_call(c: &str) -> String {
 }
 
 impl Link {
+    /// Panics if `cfg.busy_timeout_s` is negative or NaN.
     pub fn new(modem: Arc<Modem>, cfg: LinkConfig, seed: u32) -> Self {
+        assert!(
+            cfg.busy_timeout_s >= 0.0,
+            "LinkConfig::busy_timeout_s must be 0 or more (or infinite), got {}",
+            cfg.busy_timeout_s
+        );
+        let max_burst_s =
+            (0..LEVELS.len() as u8).map(|l| modem.burst_seconds(l, modem.max_ncw(l)) as f64).fold(0.0, f64::max);
         Self {
+            max_burst_s,
             modem,
             cfg,
             mycalls: Vec::new(),
             listen: false,
             state: State::Idle,
             events: Vec::new(),
+            waits: Waits::default(),
+            put_off: false,
+            busy_since: None,
             last_buffer: 0,
             force_buffer: false,
             rng: Prng::new(seed),
             oneshot: None,
+            parting: None,
             closed: None,
+            refused: None,
+            queued_connect: None,
+            heard_ids: [f64::NEG_INFINITY; 256],
+            held_since: None,
+            polled_at: f64::NEG_INFINITY,
+            polled_clear: false,
             last_tx: TxInfo::default(),
             stats: LinkStats::default(),
         }
@@ -242,8 +541,41 @@ impl Link {
         matches!(self.state, State::Connected(_))
     }
 
+    /// No session, no connect attempt, and nothing left to send. False while an aborted
+    /// session's Disc is still to be sent or repeated, though the host has already had
+    /// its DISCONNECTED ([`LinkEvent::Disconnected`]), and while a CONNECT waits for that
+    /// to end.
     pub fn is_idle(&self) -> bool {
         matches!(self.state, State::Idle)
+    }
+
+    /// Where the link stands, its peer, level and queue. A CONNECT waiting for an
+    /// aborted session's Disc exchange to end does not show: the view is that of the
+    /// aborted session until then.
+    pub fn view(&self) -> LinkView {
+        match &self.state {
+            State::Idle => LinkView {
+                state: if self.listen { LinkState::Listening } else { LinkState::Idle },
+                ..LinkView::default()
+            },
+            State::Connecting { target, .. } => {
+                LinkView { state: LinkState::Connecting, peer: Some(target.clone()), ..LinkView::default() }
+            }
+            State::Connected(s) if s.closing.is_none() => self.session_view(LinkState::Connected, s),
+            State::Connected(s) | State::Aborting(s) => self.session_view(LinkState::Disconnecting, s),
+        }
+    }
+
+    fn session_view(&self, state: LinkState, s: &Session) -> LinkView {
+        LinkView { state, peer: Some(s.remote.clone()), level: Some(s.peer_level), tx_queued: self.tx_queued() as u64 }
+    }
+
+    /// What BUFFER reports: host bytes the peer's cumulative ack has not covered.
+    fn tx_queued(&self) -> usize {
+        match &self.state {
+            State::Connected(s) => s.tx_buf.len(),
+            _ => 0,
+        }
     }
 
     pub fn last_tx(&self) -> &TxInfo {
@@ -251,561 +583,16 @@ impl Link {
     }
 
     pub fn take_events(&mut self) -> Vec<LinkEvent> {
-        let buf = match &self.state {
-            State::Connected(s) => s.tx_buf.len(),
-            _ => 0,
-        };
-        if buf != self.last_buffer || std::mem::take(&mut self.force_buffer) {
+        let buf = self.tx_queued();
+        // Take the flag first: behind `||` it would stay set when the length changed,
+        // and the next call would send a second report with nothing new.
+        let forced = std::mem::take(&mut self.force_buffer);
+        if buf != self.last_buffer || forced {
             self.last_buffer = buf;
             self.events.push(LinkEvent::Buffer(buf));
         }
         std::mem::take(&mut self.events)
     }
-
-    fn rand_s(&mut self, max: f64) -> f64 {
-        (self.rng.next_u32() as f64 / u32::MAX as f64) * max
-    }
-
-    // ------------------------------------------------------------ host commands
-
-    /// Start a connection. Fails if the link is not idle.
-    #[allow(clippy::result_unit_err)]
-    pub fn connect(&mut self, now: f64, mycall: &str, target: &str) -> Result<(), ()> {
-        if !self.is_idle() {
-            return Err(());
-        }
-        let session = (self.rng.next_u32() % 255 + 1) as u8;
-        self.state = State::Connecting {
-            session,
-            mycall: norm_call(mycall),
-            target: norm_call(target),
-            attempts: 0,
-            next_tx: now,
-            sending: false,
-        };
-        Ok(())
-    }
-
-    /// Graceful close: send everything still queued, then close the session.
-    pub fn disconnect(&mut self, now: f64) {
-        match &mut self.state {
-            State::Idle => {}
-            State::Connecting { .. } => self.close(),
-            State::Connected(s) => {
-                s.closing.get_or_insert(now);
-            }
-        }
-    }
-
-    /// Hard stop. Sends one `Disc` so the peer does not wait for a timeout.
-    pub fn abort(&mut self, _now: f64) {
-        if let State::Connected(s) = &self.state {
-            self.oneshot = Some(Burst {
-                header: Header { kind: Kind::Disc, session: s.id, ..Header::default() },
-                payload: Vec::new(),
-            });
-        }
-        if !self.is_idle() {
-            self.close();
-        }
-    }
-
-    /// Bytes from the host's data port. Ignored when not connected. Like VARA,
-    /// data written after DISCONNECT is still sent (until our Disc goes out).
-    /// Every accepted write is followed by a BUFFER report, so a host can tell
-    /// that a report is newer than its write.
-    pub fn send_data(&mut self, data: &[u8]) {
-        if let State::Connected(s) = &mut self.state {
-            if s.disc_tries == 0 {
-                s.tx_buf.extend(data);
-                self.force_buffer = true;
-            }
-        }
-    }
-
-    fn close(&mut self) {
-        if let State::Connected(s) = &self.state {
-            self.closed = Some((s.id, s.local.clone(), 0.0));
-        }
-        self.state = State::Idle;
-        self.events.push(LinkEvent::Disconnected);
-    }
-
-    // ------------------------------------------------------------ receive
-
-    fn level_for(&self, rx: &RxBurst) -> u8 {
-        let by_snr = level_by_snr(&self.modem, rx.snr_db, rx.header.level);
-        let failed = rx.payload.iter().any(|p| p.is_none());
-        let cap = if failed { rx.header.level.saturating_sub(1) } else { u8::MAX };
-        by_snr.min(cap).min(self.cfg.max_level)
-    }
-
-    /// Handle a decoded burst.
-    pub fn on_burst(&mut self, now: f64, rx: &RxBurst) {
-        let h = rx.header;
-        self.stats.codewords_received += rx.payload.len() as u64;
-        self.stats.codewords_failed += rx.payload.iter().filter(|p| p.is_none()).count() as u64;
-        let req = self.level_for(rx);
-        let turnaround = self.cfg.turnaround_s;
-
-        match &mut self.state {
-            State::Idle => {
-                if h.kind == Kind::ConnectReq {
-                    self.on_connect_req(now, rx, req);
-                } else if h.kind == Kind::Disc {
-                    // Peer did not hear our DiscAck: answer again.
-                    if let Some((id, _, _)) = &self.closed {
-                        if *id == h.session {
-                            self.oneshot = Some(Burst {
-                                header: Header { kind: Kind::DiscAck, session: h.session, ..Header::default() },
-                                payload: Vec::new(),
-                            });
-                        }
-                    }
-                }
-            }
-            State::Connecting { session, mycall, target, .. } => {
-                if h.session != *session {
-                    return;
-                }
-                let accepted = match h.kind {
-                    Kind::ConnectAck => parse_calls(rx).is_some_and(|(s, d)| s == *mycall && d == *target),
-                    Kind::Data => true,
-                    _ => false,
-                };
-                if !accepted {
-                    return;
-                }
-                let (id, local, remote) = (*session, mycall.clone(), target.clone());
-                self.events.push(LinkEvent::Connected { source: local.clone(), destination: remote.clone() });
-                let mut s = self.new_session(id, local, remote, true, now, req, h.req_level);
-                // Let the called station speak first.
-                s.phase = Phase::Wait { deadline: now + self.cfg.response_timeout_s, retry: false };
-                self.state = State::Connected(Box::new(s));
-                if h.kind == Kind::Data {
-                    self.on_session_burst(now, rx, req);
-                }
-            }
-            State::Connected(s) => {
-                if h.session != s.id {
-                    return;
-                }
-                match h.kind {
-                    Kind::ConnectReq if !s.caller => {
-                        // Our ConnectAck was lost; send it again.
-                        s.last_heard = now;
-                        s.phase = Phase::Respond { at: now + turnaround, kind: Kind::ConnectAck, initiated: false };
-                    }
-                    Kind::ConnectReq | Kind::ConnectAck => {}
-                    _ => self.on_session_burst(now, rx, req),
-                }
-            }
-        }
-    }
-
-    fn on_connect_req(&mut self, now: f64, rx: &RxBurst, req: u8) {
-        let Some((src, dst)) = parse_calls(rx) else { return };
-        if !self.listen {
-            return;
-        }
-        let Some(local) = self.mycalls.iter().find(|c| norm_call(c) == dst).cloned() else { return };
-        self.events.push(LinkEvent::Pending);
-        self.events.push(LinkEvent::Connected { source: src.clone(), destination: local.clone() });
-        // The caller has not heard us yet, so its requested level is just a default.
-        // Our own measurement of its request is a better guess (same radio path).
-        let mut s = self.new_session(rx.header.session, local, src, false, now, req, req);
-        s.phase = Phase::Respond { at: now + self.cfg.turnaround_s, kind: Kind::ConnectAck, initiated: false };
-        self.state = State::Connected(Box::new(s));
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn new_session(
-        &self,
-        id: u8,
-        local: String,
-        remote: String,
-        caller: bool,
-        now: f64,
-        req: u8,
-        peer_req: u8,
-    ) -> Session {
-        Session {
-            id,
-            local,
-            remote,
-            caller,
-            tx_base: 0,
-            tx_buf: VecDeque::new(),
-            delivered: Vec::new(),
-            in_flight: Vec::new(),
-            sent_high: 0,
-            burst_id: 0,
-            rx_next: 0,
-            rx_ooo: BTreeMap::new(),
-            ack_burst: 0,
-            ack_bitmap: 0,
-            peer_level: peer_req.min(self.cfg.max_level),
-            req_level: req,
-            phase: Phase::Idle,
-            retries: 0,
-            closing: None,
-            disc_tries: 0,
-            last_heard: now,
-        }
-    }
-
-    fn on_session_burst(&mut self, now: f64, rx: &RxBurst, req: u8) {
-        let h = rx.header;
-        let turnaround = self.cfg.turnaround_s;
-        let State::Connected(s) = &mut self.state else { return };
-        s.last_heard = now;
-        s.retries = 0;
-        s.peer_level = h.req_level.min(self.cfg.max_level);
-        s.req_level = req;
-
-        // Acknowledgements for our data.
-        if h.ack_burst == s.burst_id {
-            for (i, r) in s.in_flight.iter().enumerate() {
-                if h.bitmap & (1 << i) != 0 {
-                    s.delivered.push(*r);
-                }
-            }
-            s.in_flight.clear();
-            s.delivered = merge(std::mem::take(&mut s.delivered));
-        }
-        let acked = expand(h.ack_offset, s.tx_base);
-        if acked > s.tx_base && acked <= s.tx_base + s.tx_buf.len() as u64 {
-            s.tx_buf.drain(..(acked - s.tx_base) as usize);
-            s.tx_base = acked;
-        }
-        s.delivered.retain(|&(_, end)| end > s.tx_base);
-
-        // Data from the peer.
-        let mut bitmap = 0u32;
-        let mut delivered = Vec::new();
-        for (i, cw) in rx.payload.iter().enumerate() {
-            let Some(cw) = cw else { continue };
-            bitmap |= 1 << i;
-            let off = u32::from_be_bytes([0, cw[0], cw[1], cw[2]]);
-            let len = (cw[3] as usize).min(cw.len() - SEGMENT_HEADER);
-            let start = expand(off, s.rx_next);
-            let data = &cw[SEGMENT_HEADER..SEGMENT_HEADER + len];
-            if start + len as u64 > s.rx_next && len > 0 {
-                s.rx_ooo.entry(start).or_insert_with(|| data.to_vec());
-            }
-        }
-        while let Some((&start, _)) = s.rx_ooo.iter().next() {
-            if start > s.rx_next {
-                break;
-            }
-            let data = s.rx_ooo.remove(&start).unwrap();
-            let end = start + data.len() as u64;
-            if end > s.rx_next {
-                delivered.extend_from_slice(&data[(s.rx_next - start) as usize..]);
-                s.rx_next = end;
-            }
-        }
-        s.ack_burst = h.burst_id;
-        s.ack_bitmap = bitmap;
-
-        match h.kind {
-            Kind::Disc => {
-                s.phase = Phase::Respond { at: now + turnaround, kind: Kind::DiscAck, initiated: false };
-            }
-            Kind::DiscAck => {
-                if s.closing.is_some() {
-                    self.stats.bytes_delivered += delivered.len() as u64;
-                    if !delivered.is_empty() {
-                        self.events.push(LinkEvent::Data(delivered));
-                    }
-                    self.close();
-                    return;
-                }
-            }
-            _ => {
-                let has_data = s.has_data();
-                s.phase = if h.ncw > 0 || h.flags & FLAG_POLL != 0 || has_data {
-                    Phase::Respond { at: now + turnaround, kind: Kind::Data, initiated: false }
-                } else {
-                    Phase::Idle
-                };
-            }
-        }
-        self.stats.bytes_delivered += delivered.len() as u64;
-        if !delivered.is_empty() {
-            self.events.push(LinkEvent::Data(delivered));
-        }
-    }
-
-    // ------------------------------------------------------------ transmit
-
-    /// Called regularly while not transmitting. Returns a burst to transmit now.
-    pub fn poll(&mut self, now: f64, busy: bool) -> Option<Burst> {
-        if let Some(b) = self.oneshot.take() {
-            self.last_tx = TxInfo { kind: b.header.kind, ..TxInfo::default() };
-            self.stats.bursts_sent += 1;
-            return Some(b);
-        }
-        let cfg = self.cfg.clone();
-        let backoff = self.rand_s(0.4);
-        match &mut self.state {
-            State::Idle => None,
-            State::Connecting { session, mycall, target, attempts, next_tx, sending } => {
-                if *sending {
-                    return None;
-                }
-                if busy {
-                    *next_tx = next_tx.max(now + 0.3);
-                    return None;
-                }
-                if now < *next_tx {
-                    return None;
-                }
-                if *attempts >= cfg.connect_attempts {
-                    self.close();
-                    return None;
-                }
-                *attempts += 1;
-                *sending = true;
-                let burst = Burst {
-                    header: Header {
-                        kind: Kind::ConnectReq,
-                        session: *session,
-                        level: 0,
-                        ncw: 1,
-                        req_level: cfg.start_level,
-                        ..Header::default()
-                    },
-                    payload: vec![calls_payload(mycall, target)],
-                };
-                self.last_tx = TxInfo { kind: Kind::ConnectReq, ncw: 1, retry: *attempts - 1, ..TxInfo::default() };
-                self.stats.bursts_sent += 1;
-                Some(burst)
-            }
-            State::Connected(s) => {
-                // Advance timers.
-                match s.phase {
-                    Phase::Sending { .. } => return None,
-                    Phase::Wait { deadline, retry } => {
-                        if busy {
-                            s.phase = Phase::Wait { deadline: deadline.max(now + 0.3), retry };
-                            return None;
-                        }
-                        if now < deadline {
-                            return None;
-                        }
-                        if retry {
-                            s.retries += 1;
-                            self.stats.retries += 1;
-                            if s.retries > cfg.max_retries || (s.closing.is_some() && s.disc_tries >= 4) {
-                                self.close();
-                                return None;
-                            }
-                            // Unanswered: the peer may not have decoded us. Step down.
-                            s.peer_level = s.peer_level.saturating_sub(1);
-                            let kind = if s.closing.is_some() && s.disc_tries > 0 { Kind::Disc } else { Kind::Data };
-                            s.phase = Phase::Respond { at: now + backoff, kind, initiated: false };
-                        } else {
-                            s.phase = Phase::Idle;
-                        }
-                        return None;
-                    }
-                    Phase::Respond { at, .. } if now < at => return None,
-                    Phase::Respond { .. } => {}
-                    Phase::Idle => {
-                        if busy {
-                            return None;
-                        }
-                        let ready_to_close =
-                            s.closing.is_some_and(|t| now >= t + cfg.disconnect_grace_s) && s.tx_buf.is_empty();
-                        if ready_to_close {
-                            s.phase = Phase::Respond { at: now, kind: Kind::Disc, initiated: true };
-                        } else if s.has_data()
-                            || now - s.last_heard > cfg.keepalive_s * if s.caller { 1.0 } else { 1.5 }
-                        {
-                            // Start a burst on a quiet channel, after a short random wait.
-                            s.phase =
-                                Phase::Respond { at: now + 0.05 + backoff * 0.5, kind: Kind::Data, initiated: true };
-                        }
-                        return None;
-                    }
-                }
-                let Phase::Respond { kind, initiated, .. } = s.phase else { return None };
-                if busy && initiated {
-                    // Someone else started talking; go back to listening.
-                    s.phase = Phase::Idle;
-                    return None;
-                }
-                let retry = s.retries;
-                let (burst, info) = s.build(kind, &self.modem, now, cfg.keepalive_s);
-                let needs_reply = matches!(kind, Kind::Disc)
-                    || burst.header.ncw > 0 && kind == Kind::Data
-                    || burst.header.flags & FLAG_POLL != 0;
-                if kind == Kind::Disc {
-                    s.disc_tries += 1;
-                }
-                s.phase = Phase::Sending { kind, retry: needs_reply };
-                self.stats.bursts_sent += 1;
-                self.stats.payload_bytes_sent += info.bytes as u64;
-                self.stats.bytes_resent += info.resent_bytes as u64;
-                self.last_tx = TxInfo { retry, ..info };
-                Some(burst)
-            }
-        }
-    }
-
-    /// Called when the burst returned by `poll` has finished transmitting.
-    pub fn tx_done(&mut self, now: f64) {
-        let timeout = self.cfg.response_timeout_s;
-        match &mut self.state {
-            State::Connecting { next_tx, sending, .. } => {
-                *sending = false;
-                *next_tx = now + timeout + self.rng.next_u32() as f64 / u32::MAX as f64 * 0.5;
-            }
-            State::Connected(s) => {
-                if let Phase::Sending { kind, retry } = s.phase {
-                    match kind {
-                        Kind::DiscAck => {
-                            self.close();
-                        }
-                        Kind::ConnectAck => {
-                            // We may speak first: go straight to idle.
-                            s.phase = Phase::Idle;
-                        }
-                        _ => s.phase = Phase::Wait { deadline: now + timeout, retry },
-                    }
-                }
-            }
-            State::Idle => {}
-        }
-    }
-}
-
-impl Session {
-    /// True if there are bytes the peer has not received.
-    fn has_data(&self) -> bool {
-        let covered: u64 = self.delivered.iter().map(|(a, b)| b - a.max(&self.tx_base)).sum();
-        (self.tx_buf.len() as u64) > covered
-    }
-
-    /// Byte ranges to send, in order, skipping ranges the peer already has.
-    fn pending_ranges(&self) -> Vec<(u64, u64)> {
-        let mut out = Vec::new();
-        let mut pos = self.tx_base;
-        let end = self.tx_base + self.tx_buf.len() as u64;
-        let mut d = self.delivered.clone();
-        d.sort_unstable();
-        for (a, b) in d {
-            if a > pos {
-                out.push((pos, a.min(end)));
-            }
-            pos = pos.max(b);
-        }
-        if pos < end {
-            out.push((pos, end));
-        }
-        out
-    }
-
-    fn build(&mut self, kind: Kind, modem: &Modem, now: f64, keepalive: f64) -> (Burst, TxInfo) {
-        self.burst_id = (self.burst_id + 1) % 8;
-        let level = if kind == Kind::ConnectAck { 0 } else { self.peer_level };
-        let mut payload = Vec::new();
-        if kind == Kind::ConnectAck {
-            payload.push(calls_payload(&self.remote, &self.local));
-        }
-        let mut info = TxInfo { kind, level, ..TxInfo::default() };
-        self.in_flight.clear();
-        if kind == Kind::Data {
-            let cw_bytes = Modem::payload_bytes(level);
-            let cap = cw_bytes - SEGMENT_HEADER;
-            let max = modem.max_ncw(level);
-            'outer: for (a, b) in self.pending_ranges() {
-                let mut pos = a;
-                while pos < b {
-                    if payload.len() >= max {
-                        break 'outer;
-                    }
-                    let len = ((b - pos) as usize).min(cap);
-                    let off = (pos % OFFSET_MOD) as u32;
-                    let mut cw = Vec::with_capacity(cw_bytes);
-                    cw.extend_from_slice(&off.to_be_bytes()[1..]);
-                    cw.push(len as u8);
-                    let i = (pos - self.tx_base) as usize;
-                    cw.extend(self.tx_buf.range(i..i + len));
-                    cw.resize(cw_bytes, 0);
-                    payload.push(cw);
-                    self.in_flight.push((pos, pos + len as u64));
-                    info.bytes += len;
-                    info.resent_bytes += (self.sent_high.min(pos + len as u64)).saturating_sub(pos) as usize;
-                    self.sent_high = self.sent_high.max(pos + len as u64);
-                    pos += len as u64;
-                }
-            }
-        }
-        info.ncw = payload.len();
-        let poll = kind == Kind::Data && payload.is_empty() && now - self.last_heard > keepalive;
-        let header = Header {
-            kind,
-            session: self.id,
-            level: if payload.is_empty() { 0 } else { level },
-            ncw: payload.len() as u8,
-            req_level: self.req_level,
-            burst_id: self.burst_id,
-            ack_burst: self.ack_burst,
-            ack_offset: (self.rx_next % OFFSET_MOD) as u32,
-            bitmap: self.ack_bitmap,
-            flags: if poll { FLAG_POLL } else { 0 },
-        };
-        (Burst { header, payload }, info)
-    }
-}
-
-/// Sort and merge overlapping or touching ranges.
-fn merge(mut r: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
-    r.sort_unstable();
-    let mut out: Vec<(u64, u64)> = Vec::with_capacity(r.len());
-    for (a, b) in r {
-        match out.last_mut() {
-            Some(last) if a <= last.1 => last.1 = last.1.max(b),
-            _ => out.push((a, b)),
-        }
-    }
-    out
-}
-
-/// Expand a 24-bit wrapped offset to the 64-bit value closest to `near`.
-fn expand(off: u32, near: u64) -> u64 {
-    let base = near - near % OFFSET_MOD;
-    let cands = [base.wrapping_sub(OFFSET_MOD), base, base + OFFSET_MOD];
-    cands.into_iter().map(|c| c.wrapping_add(off as u64)).min_by_key(|&c| c.abs_diff(near)).unwrap()
-}
-
-/// ConnectReq/ConnectAck payload: "VFM1" | len | source | len | destination, zero padded.
-fn calls_payload(src: &str, dst: &str) -> Vec<u8> {
-    let mut p = b"VFM1".to_vec();
-    for c in [src, dst] {
-        p.push(c.len() as u8);
-        p.extend_from_slice(c.as_bytes());
-    }
-    p.resize(Modem::payload_bytes(0), 0);
-    p
-}
-
-fn parse_calls(rx: &RxBurst) -> Option<(String, String)> {
-    let p = rx.payload.first()?.as_ref()?;
-    if !p.starts_with(b"VFM1") {
-        return None;
-    }
-    let mut i = 4;
-    let mut calls = Vec::new();
-    for _ in 0..2 {
-        let n = *p.get(i)? as usize;
-        let s = std::str::from_utf8(p.get(i + 1..i + 1 + n)?).ok()?;
-        calls.push(norm_call(s));
-        i += 1 + n;
-    }
-    Some((calls[0].clone(), calls[1].clone()))
 }
 
 #[cfg(test)]
