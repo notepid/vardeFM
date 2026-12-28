@@ -260,6 +260,17 @@ mod tests {
     }
 
     #[test]
+    fn connect_burst_with_an_invalid_call_is_not_repeated() {
+        let mut d = Digipeater::new(&["LA3D1".to_string()], 0.2);
+        for (src, dst) in [("LA1 AAA", "LA2BBB"), ("LA1AAA", "LA2\rBBB")] {
+            let payload = vec![Some(calls_payload(src, dst, &path(&["LA3D1"])))];
+            assert!(repeat(&mut d, 0.0, &rx(Kind::ConnectReq, 7, false, 0, payload)).is_none(), "{src:?} {dst:?}");
+            assert_eq!(d.sessions(0.0), 0);
+        }
+        assert!(repeat(&mut d, 0.0, &connect_req(7, &["LA3D1"], 0)).is_some());
+    }
+
+    #[test]
     fn failed_codewords_become_voids() {
         let mut d = Digipeater::new(&["LA3D1".to_string()], 0.2);
         repeat(&mut d, 0.0, &connect_req(7, &["LA3D1"], 0)).unwrap();

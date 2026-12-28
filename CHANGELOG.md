@@ -6,8 +6,9 @@ run the same minor version.
 
 ## [Unreleased]
 
-On-air compatible with 0.3.0 to 0.3.3: only timing changed: retries, and replies start
-sooner; and connect bursts with malformed call signs are ignored.
+On-air compatible with 0.3.0 to 0.3.3. Timing changed: retries, and replies start
+sooner. Connect bursts with malformed call signs are now ignored, which leaves out a
+0.3.0 to 0.3.3 station whose call sign has an SSID written with a plus sign.
 
 ### Added
 - **`vardefm devices` shows each sound card's id, and `--audio-in` / `--audio-out`
@@ -115,8 +116,9 @@ sooner; and connect bursts with malformed call signs are ignored.
   the `CONNECTED` line go missing, so the host was never told of the session; that
   cannot happen either. `Link::connect` refuses such call signs too, where the request
   used to go out and time out unanswered.
-- **`MYCALL` and `CONNECT` no longer accept an SSID written with a plus sign**, such as
-  `LA1ABC-+5`.
+- **Call signs (`MYCALL`, `CONNECT`, `--digi`) no longer accept an SSID written with a
+  plus sign**, such as `LA1ABC-+5`. A 0.3.0 to 0.3.3 station set up with one is no
+  longer answered or repeated.
 - **No more "audio input/output error: A buffer underrun or overrun occurred."** On
   Linux, a sound card opened directly (e.g. `plughw:CARD=...`) got 5 ms periods with
   only two in the ring buffer, so any small scheduling delay dropped audio, even on a

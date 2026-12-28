@@ -148,6 +148,19 @@ fn connect_refuses_an_invalid_call() {
     assert_eq!(link.connect(0.0, a, b, &via(&["LA3DDD"])), Ok(()));
 }
 
+/// The ConnectAck names the called station as its caller will accept it, however the
+/// call sign was given to `set_mycalls`.
+#[test]
+fn connect_ack_carries_the_normalised_call() {
+    let mut link = Link::new(Arc::new(Modem::new(OfdmParams::narrow(), 0.1)), LinkConfig::default(), 1);
+    link.set_mycalls(vec![" la2bbb-1 ".to_string()]);
+    link.set_listen(true);
+    link.on_burst(0.0, &connect_burst(Kind::ConnectReq, 9, ("LA1AAA", "LA2BBB-1"), &[], false, 0));
+    let ack = (0..200).find_map(|i| link.poll(f64::from(i) * DT, false)).expect("answers the request");
+    assert_eq!(ack.header.kind, Kind::ConnectAck);
+    assert_eq!(parse_calls_payload(&ack.payload[0]), Some(("LA1AAA".into(), "LA2BBB-1".into(), vec![])));
+}
+
 /// A received call sign ends up in the host's `CONNECTED` line, so one that is not a
 /// call sign must never get that far, wherever in the payload it stands.
 #[test]

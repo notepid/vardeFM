@@ -550,8 +550,10 @@ impl Link {
         &self.cfg
     }
 
+    /// The call signs we answer to. They are kept trimmed and in upper case, the form a
+    /// ConnectAck must carry them in for the caller to accept it.
     pub fn set_mycalls(&mut self, calls: Vec<String>) {
-        self.mycalls = calls;
+        self.mycalls = calls.iter().map(|c| norm_call(c)).collect();
     }
 
     pub fn set_listen(&mut self, on: bool) {

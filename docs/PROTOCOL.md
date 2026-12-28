@@ -261,7 +261,9 @@ and checked by the `fer_gate` test. That file is the reference; roughly, the poi
 - **Mixed versions:** a 0.3.0 to 0.3.2 station as the caller connects on the called
   station's first Data burst too. As the called station it does not resend its `ConnectAck`
   unprompted, so a caller of this version that missed it recovers only if a later
-  `ConnectReq` gets through, and gives up more often on a lossy channel.
+  `ConnectReq` gets through, and gives up more often on a lossy channel. A 0.3.0 to
+  0.3.3 station accepts a call sign whose SSID is written with a plus sign (`-+5`) from
+  its host and sends it as given; this version ignores its connect bursts.
 - **Turns:** the called station may send first right after `ConnectAck`; the caller
   waits one response period for it.
 - Bursts with a different session id are ignored.
