@@ -13,6 +13,7 @@ mod abort_connect;
 mod abort_refused;
 mod busy;
 mod connect;
+mod crossed;
 mod direct;
 mod events;
 mod invariants;
