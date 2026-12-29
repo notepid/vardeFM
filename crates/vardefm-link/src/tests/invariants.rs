@@ -424,8 +424,8 @@ struct Owed {
     peer_closed: bool,
     /// The answer to the peer's last burst, not yet sent.
     answer: Option<Kind>,
-    /// The peer does not send that burst again: a second Disc may follow the answer.
-    ack: bool,
+    /// A second Disc may follow the answer: to an ack, or on a routed session.
+    again: bool,
     /// Discs sent before the end.
     discs: u32,
     /// Discs the station may still start itself after the end.
@@ -441,8 +441,8 @@ struct Owed {
 ///   answered; after a later `DiscAck`, nothing.
 /// - two `Disc`s of its own after the end of a session, before any answer, and two for
 ///   each `ConnectAck` heard since the end, unless an answer goes first. One on an ABORT
-///   after a DISCONNECT's `Disc`, and one after a `Disc` that answered an ack. None once
-///   the peer has closed.
+///   after a DISCONNECT's `Disc`, and one after a `Disc` that answered an ack, or any
+///   burst of a routed session. None once the peer has closed.
 ///
 /// Nothing at all for a session never answered. Looser than the link: the log does not
 /// tell a link loss from the busy timeout, so a `Disc` after a link loss passes; a burst
@@ -469,7 +469,7 @@ fn quiet_idle(log: &[Event], sessions: &[HostSession], stations: usize, out: &mu
                             o.own = own.saturating_sub(1);
                             own > 0 && header.kind == Kind::Disc
                         } else {
-                            o.own = u8::from(o.ack && header.kind == Kind::Disc);
+                            o.own = u8::from(o.again && header.kind == Kind::Disc);
                             o.answer.take() == Some(header.kind)
                         }
                     });
@@ -501,7 +501,7 @@ fn quiet_idle(log: &[Event], sessions: &[HostSession], stations: usize, out: &mu
                         Kind::ConnectAck => {}
                         _ => {
                             o.answer = Some(Kind::Disc);
-                            o.ack = header.ncw == 0 && header.flags & FLAG_POLL == 0;
+                            o.again = header.routed() || header.ncw == 0 && header.flags & FLAG_POLL == 0;
                         }
                     }
                 }
@@ -1000,6 +1000,10 @@ mod checks {
         let own = || key(A, h(Kind::Disc), true);
         let ack = hear(A, B1, h(Kind::Data));
         assert_eq!(quiet_breaches(aborted(), vec![ack, disc(), own(), own()]), [3]);
+        // Also after the answer to data on a routed session.
+        let mut routed = Header { flags: FLAG_POLL, ..h(Kind::Data) };
+        routed.set_hop(0);
+        assert_eq!(quiet_breaches(aborted(), vec![hear(A, B1, routed), disc(), own(), own()]), [3]);
         // An answer of the wrong kind.
         assert_eq!(quiet_breaches(aborted(), vec![late(), key(A, h(Kind::DiscAck), false)]), [1]);
         // Once B has closed, only its Disc is answered.

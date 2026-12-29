@@ -185,6 +185,10 @@ impl Link {
             extends: self.cfg.max_retries + 2,
             disc_wait_s: self.response_wait(hops, self.disc_s()),
             disc_again_s: self.cfg.response_timeout_s + self.relay_s(hops, self.disc_s(), self.disc_s()),
+            peer_retry_s: self.cfg.response_timeout_s
+                + Self::direct_retry_slots(!route.caller, 1, 0) as f64 * self.retry_slot_s()
+                + RETRY_BACKOFF_S
+                + BUSY_LAG_S,
             peer_first_s: self.response_wait(hops, 0.0),
             busy_limit_s: if busy.is_finite() { busy } else { self.busy_floor_s(hops) },
         }

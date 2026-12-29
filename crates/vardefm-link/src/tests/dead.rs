@@ -42,9 +42,8 @@ fn an_abort_while_connecting_closes_a_peer_that_answered() {
 
 /// #86 through a digipeater, with B's first burst written so that it meets A's Disc: B
 /// starts it 7.5 s to 9 s after its ConnectAck, as A's wait for it ends, and neither end
-/// hears the other start. The Disc is lost. A's second Disc, after the wait for a
-/// DiscAck, closes B within 20 s of the ABORT; B's own retry would come only some 25 s
-/// later.
+/// hears the other start. The Disc is lost. A's second Disc closes B within 25 s of the
+/// ABORT; B's own retry would come only some 25 s after its burst.
 #[test]
 fn a_disc_that_met_the_called_stations_first_burst_is_sent_again() {
     let digis = &["LA3DDD"][..];
@@ -63,7 +62,7 @@ fn a_disc_that_met_the_called_stations_first_burst_is_sent_again() {
         net.write(b, &data(200, seed));
         let closed = run_for(&mut net, 60.0, |n| n.has(b, &LinkEvent::Disconnected));
         let case = format!("seed {seed}, written {after} s after B's ConnectAck");
-        assert!(closed && net.now - t0 < 20.0, "{case}: B closed {:.1} s after A's ABORT", net.now - t0);
+        assert!(closed && net.now - t0 < 25.0, "{case}: B closed {:.1} s after A's ABORT", net.now - t0);
         assert_eq!(sent_by(&net, A, Kind::Disc, t0).len(), 2, "{case}: the first Disc did not meet B's burst");
     }
 }
@@ -259,8 +258,8 @@ fn the_repeat_of_our_own_disc_does_not_end_the_answers() {
     assert_eq!(sent_by(&net, A, Kind::Disc, 0.0).len(), 2);
 }
 
-/// A connect burst on an aborted call's id whose call signs cannot be read stops the
-/// answers but not the refusal: the caller's next readable retry is still refused.
+/// A connect burst on an aborted call's id whose call signs cannot be read changes nothing:
+/// the caller's next readable retry is still refused.
 #[test]
 fn an_unreadable_retry_does_not_end_the_refusal_of_an_aborted_call() {
     let mut link = bare_link("LA2BBB", 873);
@@ -477,6 +476,93 @@ fn a_lost_disc_after_an_ack_is_sent_again() {
             assert!(net.lose_next.is_none(), "{case}: no Disc was lost");
             assert!(closed && net.now - t0 < limit, "{case}: B closed {:.1} s after the ABORT", net.now - t0);
             assert!(run_for(&mut net, 60.0, |n| n.both_connected()), "{case}: the new call failed");
+        }
+    }
+}
+
+/// A session with LA2BBB-1 through `digis`, quiet, the station that is to ABORT (the caller or the
+/// called one), the other end, and the path as a new call from the first one names it.
+fn quiet_pair(seed: u32, digis: &'static [&'static str], caller: bool) -> (Net, usize, usize, Vec<&'static str>) {
+    let mut net = quiet_session(seed, digis);
+    let b = net.b();
+    net.nodes[A].node.link.set_listen(true);
+    let mut path = digis.to_vec();
+    if caller {
+        return (net, A, b, path);
+    }
+    path.reverse();
+    (net, b, A, path)
+}
+
+/// `me` ABORTs and calls the other end again at once.
+fn abort_and_call(net: &mut Net, me: usize, path: &[&str]) {
+    net.abort(me);
+    let calls = if me == A { ("LA1AAA", "LA2BBB-1") } else { ("LA2BBB-1", "LA1AAA") };
+    net.connect(me, calls.0, calls.1, path);
+}
+
+/// The peer must close the old session and take the new call.
+fn abort_and_redial(net: &mut Net, me: usize, peer: usize, path: &[&str]) {
+    abort_and_call(net, me, path);
+    let connected = |n: &Net| disconnects(n, peer) == 1 && n.both_connected();
+    assert!(run_for(net, 60.0, connected), "{path:?}, station {me} aborts: the new call failed");
+}
+
+/// Both ends' first bursts meet at the digipeater. The called station ABORTs while its burst
+/// is on the air, or in the wait after it: the caller's retry must not take both Discs.
+#[test]
+fn an_abort_after_two_bursts_met_does_not_lose_both_discs_to_the_retry() {
+    for (seed, after) in (930..934u32).flat_map(|s| [(s, 1.0), (s, 5.0), (s, 9.0)]) {
+        let (mut net, me, peer, path) = quiet_pair(seed, &["LA3DDD"], false);
+        net.write(me, &data(20_000, seed));
+        net.write(peer, &data(20_000, seed + 1));
+        pass(&mut net, after);
+        abort_and_redial(&mut net, me, peer, &path);
+    }
+}
+
+/// The peer is sending a file, and the Disc that answers its burst is lost. On a routed
+/// session a second Disc closes it. A direct one gets a Disc after its retry, which the new
+/// call's ConnectReq must not meet.
+#[test]
+fn a_lost_answer_disc_to_data_is_made_good() {
+    for (digis, limit) in [(&[][..], 15.0), (&["LA3DDD"][..], 12.0), (&["LA3A", "LA3B"][..], 20.0)] {
+        for (seed, caller) in (940..943u32).flat_map(|s| [(s, true), (s, false)]) {
+            let (mut net, me, peer, path) = quiet_pair(seed, digis, caller);
+            net.write(peer, &data(8000, seed));
+            let due = |n: &Net| {
+                matches!(&n.nodes[me].node.link.state,
+                    State::Connected(s) if matches!(s.phase, Phase::Respond { initiated: false, .. }))
+            };
+            assert!(run_for(&mut net, 60.0, due), "no answer was due");
+            let t0 = net.now;
+            abort_and_call(&mut net, me, &path);
+            let next = if caller { peer - 1 } else { peer + 1 };
+            net.run_until(60.0, |n| !sent_by(n, me, Kind::Disc, t0).is_empty());
+            net.lose_next = Some((next, peer));
+            let closed = run_for(&mut net, 120.0, |n| disconnects(n, peer) == 1);
+            let case = format!("via {digis:?}, seed {seed}, caller aborts {caller}");
+            assert!(net.lose_next.is_none(), "{case}: no Disc was lost");
+            assert!(closed && net.now - t0 < limit, "{case}: the peer closed after {:.1} s", net.now - t0);
+            assert!(run_for(&mut net, 60.0, |n| n.both_connected()), "{case}: the new call failed");
+        }
+    }
+}
+
+/// The ABORT comes just as the peer starts a burst that we cannot hear. It takes the first
+/// Disc with it, but must not take the second.
+#[test]
+fn a_burst_we_cannot_hear_does_not_take_both_discs() {
+    for digis in [&["LA3DDD"][..], &["LA3A", "LA3B"][..]] {
+        for (seed, caller) in (950..953u32).flat_map(|s| [(s, true), (s, false)]) {
+            for after in [0.1, 0.5] {
+                let (mut net, me, peer, path) = quiet_pair(seed, digis, caller);
+                net.write(peer, &data(20_000, seed));
+                let from = net.now;
+                net.run_until(60.0, |n| !sent_by(n, peer, Kind::Data, from).is_empty());
+                pass(&mut net, after);
+                abort_and_redial(&mut net, me, peer, &path);
+            }
         }
     }
 }

@@ -51,27 +51,19 @@ pub(crate) struct Lifetime {
     pub(crate) extends: u32,
     /// Wait for the DiscAck after our Disc.
     pub(crate) disc_wait_s: f64,
-    /// Wait after the first Disc of our own before the second: time for a DiscAck only.
-    /// `disc_wait_s` allows for the peer's longest burst, and the retry of a peer whose
-    /// burst met our Disc comes after a wait of that kind: a second Disc then would meet
-    /// the retry too.
+    /// Wait after an answer Disc that no second one follows: until we would hear a direct
+    /// peer's retry. A ConnectReq of ours sooner than that would meet the retry.
+    pub(crate) peer_retry_s: f64,
+    /// Wait after an answer Disc before the second: time for a DiscAck only. The peer's
+    /// burst has just ended, and its retry comes after a wait like `disc_wait_s`: a second
+    /// Disc then would meet the retry. A Disc of our own takes `disc_wait_s` instead: the
+    /// peer may be sending a burst we cannot hear, and both Discs must not meet it.
     pub(crate) disc_again_s: f64,
     /// Wait after the peer's ConnectAck for its first burst, as a caller that takes the
     /// ConnectAck waits.
     pub(crate) peer_first_s: f64,
     /// How long a busy channel may hold back our own Disc.
     pub(crate) busy_limit_s: f64,
-}
-
-impl Lifetime {
-    /// Wait after a Disc of ours. `again`: another follows if nothing is heard.
-    fn wait_after_disc(&self, again: bool) -> f64 {
-        if again {
-            self.disc_again_s
-        } else {
-            self.disc_wait_s
-        }
-    }
 }
 
 /// Our own Disc for an entry, due from `at`. `held`: since when a busy channel has held
@@ -92,14 +84,21 @@ impl Own {
 }
 
 /// An answer of `kind`, due in its slot: from `at` to one turnaround after it, busy
-/// channel or not. `again`: a Disc to a burst that the peer does not send again if it
-/// hears nothing (an ack). If the Disc is lost, the peer falls quiet, so one more goes,
-/// as after the first Disc of our own.
+/// channel or not. `again`: a Disc that one more follows if nothing is heard, as after the
+/// first Disc of our own (see `answer_again`).
 #[derive(Clone, Copy, Debug)]
 struct Due {
     at: f64,
     kind: Kind,
     again: bool,
+}
+
+/// True if a second Disc follows an answer Disc over `route`. `asks`: the peer's burst
+/// asked for an answer. If not (an ack), the peer does not send it again and falls quiet if
+/// the Disc is lost. If it did, a direct peer's retry gets the next Disc: we wait for it
+/// (`Lifetime::peer_retry_s`). A routed peer's retry comes too late to wait for.
+fn answer_again(route: &Route, asks: bool) -> bool {
+    !asks || route.hops() > 0
 }
 
 struct Entry {
@@ -225,7 +224,7 @@ impl Dead {
                     Phase::Respond { kind: Kind::ConnectAck, initiated: false, .. } => None,
                     // Our own Disc stays as a fallback, in case the answer misses its slot.
                     Phase::Respond { at, initiated: false, .. } => {
-                        e.due = Some(Due { at, kind: Kind::Disc, again: !s.peer_asks });
+                        e.due = Some(Due { at, kind: Kind::Disc, again: answer_again(&s.route, s.peer_asks) });
                         Some(at)
                     }
                     // A direct session's Data retry may be waiting out its retry slots,
@@ -353,7 +352,7 @@ impl Dead {
         let at = now + self.turnaround_s;
         e.until = e.until.max(at + self.turnaround_s);
         let asks = h.ncw > 0 || h.flags & FLAG_POLL != 0;
-        e.due = Some(Due { at, kind, again: kind == Kind::Disc && !asks });
+        e.due = Some(Due { at, kind, again: kind == Kind::Disc && answer_again(&e.route, asks) });
         true
     }
 
@@ -393,7 +392,11 @@ impl Dead {
             let Due { kind, again, .. } = e.due.take().unwrap();
             let wait = if kind == Kind::Disc {
                 e.own = None;
-                e.life.wait_after_disc(again)
+                if again {
+                    e.life.disc_again_s
+                } else {
+                    e.life.peer_retry_s
+                }
             } else {
                 0.0
             };
@@ -407,8 +410,7 @@ impl Dead {
             if !busy {
                 own.held = None;
                 if !waits && live_quiet && out.is_none() {
-                    let wait = e.life.wait_after_disc(own.again);
-                    out = Some((e.key, e.disc, wait, own.again));
+                    out = Some((e.key, e.disc, e.life.disc_wait_s, own.again));
                     e.own = None;
                 }
             } else if now - *own.held.get_or_insert(now) > e.life.busy_limit_s {
@@ -483,6 +485,7 @@ mod tests {
             extends: 3,
             disc_wait_s: 1.2,
             disc_again_s: 0.8,
+            peer_retry_s: 1.6,
             peer_first_s: 1.2,
             busy_limit_s: 60.0,
         };
@@ -558,7 +561,7 @@ mod tests {
         let t = 100.0 - 0.1;
         assert!(dead.on_rx(t, &from_peer(Kind::Data, 5), None));
         assert_eq!(sent(&mut dead, t + TURNAROUND), Some((Kind::Disc, 5)));
-        let wait_ends = t + TURNAROUND + 0.2 + 1.2;
+        let wait_ends = t + TURNAROUND + 0.2 + 1.6;
         assert_eq!(sent(&mut dead, wait_ends - 0.1), None);
         assert!(dead.holds(wait_ends - 0.1), "the wait ended with the entry");
         assert!(!dead.holds(wait_ends + 0.1));
@@ -577,7 +580,7 @@ mod tests {
     fn the_second_disc_goes_though_the_entry_would_expire() {
         let mut dead = own_disc_due();
         assert_eq!(sent(&mut dead, 99.9), Some((Kind::Disc, 5)));
-        assert_eq!(sent(&mut dead, 99.9 + 0.2 + 0.8 + 0.01), Some((Kind::Disc, 5)));
+        assert_eq!(sent(&mut dead, 99.9 + 0.2 + 1.2 + 0.01), Some((Kind::Disc, 5)));
     }
 
     /// The busy limit counts one stretch of busy channel. A clear channel ends the stretch,
@@ -591,18 +594,18 @@ mod tests {
         assert_eq!(sent(&mut dead, 64.0), Some((Kind::Disc, 5)));
     }
 
-    /// The wait after a Disc of ours covers a DiscAck only if another Disc follows: after
-    /// the first of our own, and after the answer to an ack. Else it is the full one.
+    /// The wait after a Disc of our own is the full one. After an answer it is short if a
+    /// second Disc follows (to an ack, or on a routed session), else it covers the peer's retry.
     #[test]
     fn the_wait_after_a_disc_depends_on_whether_another_follows() {
-        let ends = |dead: &Dead| (0..400).map(|i| i as f64 * 0.01).find(|&t| !dead.waits(t)).unwrap();
-        let (again, full) = (0.8, 1.2);
+        let ends = |dead: &Dead| (0..500).map(|i| i as f64 * 0.01).find(|&t| !dead.waits(t)).unwrap();
+        let (again, full, retry) = (0.8, 1.2, 1.6);
         let mut own = own_disc_due();
         assert_eq!(sent(&mut own, 1.2), Some((Kind::Disc, 5)));
-        assert!((ends(&own) - (1.4 + again)).abs() < 0.02, "first Disc of our own");
-        assert_eq!(sent(&mut own, 2.21), Some((Kind::Disc, 5)));
-        assert!((ends(&own) - (2.41 + full)).abs() < 0.02, "second Disc of our own");
-        for (asks, wait) in [(true, full), (false, again)] {
+        assert!((ends(&own) - (1.4 + full)).abs() < 0.02, "first Disc of our own");
+        assert_eq!(sent(&mut own, 2.61), Some((Kind::Disc, 5)));
+        assert!((ends(&own) - (2.81 + full)).abs() < 0.02, "second Disc of our own");
+        for (asks, wait) in [(true, retry), (false, again)] {
             let mut dead = table(&[5]);
             let mut burst = from_peer(Kind::Data, 5);
             if !asks {
@@ -631,8 +634,8 @@ mod tests {
         let mut dead = own_disc_due();
         assert_eq!(sent(&mut dead, 1.2), Some((Kind::Disc, 5)));
         assert!(!dead.on_rx(1.5, &connect_burst(Kind::ConnectReq, 5, ("LA3CCC", "LA4DDD"), &[], true, 0), None));
-        assert!(dead.holds(1.4 + 0.8 - 0.05), "the wait for the DiscAck was dropped");
-        assert!(!dead.holds(1.4 + 0.8 + 0.05), "our second Disc was kept");
+        assert!(dead.holds(1.4 + 1.2 - 0.05), "the wait for the DiscAck was dropped");
+        assert!(!dead.holds(1.4 + 1.2 + 0.05), "our second Disc was kept");
     }
 
     #[test]

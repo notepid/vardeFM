@@ -70,9 +70,10 @@ sooner), and the `Disc`s after a session ends.
   (#85). Now ABORT ends the session at once and sends its `Disc`: in the answer slot after
   the peer's next burst, or else on a clear channel, giving way to a busy channel up to
   the busy timeout. If nothing of the session is heard after that `Disc`, one more goes
-  after the time a `DiscAck` takes, so that a quiet peer that missed the first does not
-  stay in the session and ignore a new call. The same holds for a `Disc` that answered an
-  acknowledgement, which the peer does not send again. An ABORT after a DISCONNECT whose
+  after its answer wait, so that a quiet peer that missed the first does not stay in the
+  session and ignore a new call. One more also follows a `Disc` that answered an
+  acknowledgement, which the peer does not send again, or any burst of a session through
+  digipeaters. An ABORT after a DISCONNECT whose
   `Disc` went out sends one more. A `CONNECT`, or a call from another station,
   starts at once, and once a session was aborted a `ConnectReq` waits only for the
   `Disc`s and their `DiscAck` (each `Disc`'s answer wait, again after each burst of a peer

@@ -124,7 +124,8 @@ const VOID_LEN: u8 = 0xff;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct LinkConfig {
-    /// Gap between receiving a burst and answering it.
+    /// Gap between receiving a burst and answering it. Must be above 0: it is also how long
+    /// an answer for an ended session stays due.
     pub turnaround_s: f64,
     /// How long to wait for the peer to start answering before retrying.
     /// The wait is extended while the channel is busy.
