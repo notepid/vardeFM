@@ -426,7 +426,8 @@ and checked by the `fer_gate` test. That file is the reference; roughly, the poi
   A peer that missed our `Disc`s and is still sending hears one after its next burst. A
   quiet one that missed both hears one at its next keepalive (by default 30 s after it last heard us,
   45 s on the called side). Until then it is still in the session, and ignores a new
-  call from our station. Because the `Disc` and the answers follow DISCONNECTED, the
+  call from our station: a CONNECT to it right after an ABORT can then use up its tries and
+  fail. Because the `Disc` and the answers follow DISCONNECTED, the
   radio can key after DISCONNECTED until the answers stop (rule 3). By default that is
   up to about 150 s after the end direct, and longer through digipeaters; each burst of
   a peer that keeps sending extends it. The radio can key during a later session too,
