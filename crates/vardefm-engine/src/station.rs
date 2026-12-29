@@ -369,7 +369,8 @@ mod tests {
             for (step, chunk) in air.chunks(CHUNK).enumerate() {
                 let now = step as f64 * 0.01;
                 if repeat && step == key_up {
-                    st.node.on_burst(now - st.link_config().turnaround_s, routed);
+                    // Heard long enough ago for the repeat to be due.
+                    st.node.on_burst(now - 1.0, routed);
                     assert!(st.poll_tx(now).is_some_and(|tx| tx.repeat), "did not key up");
                     st.tx_done(now);
                 }

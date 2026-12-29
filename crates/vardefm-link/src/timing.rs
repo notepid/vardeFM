@@ -1,6 +1,7 @@
 //! How long the link waits: a random time, answer and retry waits, keepalives, and the
 //! busy and abort deadlines.
 
+use super::digi::REPEAT_DELAY_S;
 use super::{
     Link, Route, BUSY_LAG_S, BUSY_RECHECK_S, CALLED_RETRY_SLOTS, CONNECT_JITTER_S, MAX_DISC_TRIES, RETRY_BACKOFF_S,
     RETRY_SLOTS, RETRY_SLOT_S,
@@ -12,9 +13,9 @@ impl Link {
     }
 
     /// Extra time an answer takes through `hops` digipeaters: each repeats our burst
-    /// (`own_s`) and then the answer (at most `reply_s`), after its turnaround.
+    /// (`own_s`) and then the answer (at most `reply_s`), each after `REPEAT_DELAY_S`.
     pub(crate) fn relay_s(&self, hops: u8, own_s: f64, reply_s: f64) -> f64 {
-        hops as f64 * (own_s + reply_s + 2.0 * self.cfg.turnaround_s + self.cfg.hop_margin_s)
+        hops as f64 * (own_s + reply_s + 2.0 * REPEAT_DELAY_S + self.cfg.hop_margin_s)
     }
 
     /// Longest time a caller keeps retrying its ConnectReq through `hops` digipeaters:
@@ -116,7 +117,7 @@ impl Link {
         }
         let caller_period =
             self.max_burst_s + self.response_wait(hops, self.max_burst_s) + RETRY_BACKOFF_S * Self::retry_spread(hops);
-        let reach = hops as f64 * (self.max_burst_s + self.cfg.turnaround_s + self.cfg.hop_margin_s);
+        let reach = hops as f64 * (self.max_burst_s + REPEAT_DELAY_S + self.cfg.hop_margin_s);
         caller_period - own_s + reach
     }
 

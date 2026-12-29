@@ -136,8 +136,8 @@ pub struct LinkConfig {
     /// Level used until the peer asks for another.
     pub start_level: u8,
     pub max_level: u8,
-    /// Extra wait per digipeater hop, beyond airtime and turnaround: a digipeater's
-    /// decoding time and the delay before its transmitter is up. From 0 to
+    /// Extra wait per digipeater hop, beyond airtime and the digipeater's fixed
+    /// 0.2 s wait: its decoding time and the delay before its transmitter is up. From 0 to
     /// [`MAX_HOP_MARGIN_S`].
     pub hop_margin_s: f64,
     /// Give up once a busy channel has held back a burst we want to start (a connect

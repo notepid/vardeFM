@@ -324,7 +324,7 @@ fn called_station_outwaits_the_callers_retry() {
                 // retry takes to reach the called station.
                 let caller = (0..=20).map(|i| max * i as f64 / 20.0).map(|t| t + link.response_wait(n, t));
                 let caller = caller.fold(0.0, f64::max) + RETRY_BACKOFF_S * Link::retry_spread(n);
-                let reach = n as f64 * (max + cfg.turnaround_s + cfg.hop_margin_s);
+                let reach = n as f64 * (max + digi::REPEAT_DELAY_S + cfg.hop_margin_s);
                 for own in lengths {
                     let called = own + link.retry_wait(n, false, own);
                     let what = format!("{n} hops, {own:.2} s burst: {called:.1} < {caller:.1} + {reach:.1}");
