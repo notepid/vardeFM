@@ -264,16 +264,21 @@ mod tests {
             .collect()
     }
 
-    /// Silence, then a burst from another station starting at `BURST_AT`, then
-    /// silence; whole chunks.
+    /// A burst from another station, laid out by [`air_with`].
     fn air() -> Vec<f32> {
         let other = Modem::new(params(), 0.15);
         let level = 2;
         let header = Header { kind: Kind::Data, session: 0x33, level, ncw: 1, ..Header::default() };
         let burst = other.modulate(&Burst { header, payload: vec![vec![0x5a; Modem::payload_bytes(level)]] });
+        air_with(&burst, 300)
+    }
+
+    /// Silence, then `burst` starting at `BURST_AT`, then at least `tail` chunks of
+    /// silence; whole chunks.
+    fn air_with(burst: &[f32], tail: usize) -> Vec<f32> {
         let mut air = vec![0.0f32; BURST_AT];
-        air.extend(&burst);
-        air.resize(air.len().div_ceil(CHUNK) * CHUNK + 300 * CHUNK, 0.0);
+        air.extend(burst);
+        air.resize((air.len().div_ceil(CHUNK) + tail) * CHUNK, 0.0);
         air
     }
 
@@ -350,9 +355,7 @@ mod tests {
         };
         let call = request("CONNECT LA2BBB LA1AAA");
         let key_up = (BURST_AT + call.len() / 2) / CHUNK;
-        let mut air = vec![0.0f32; BURST_AT];
-        air.extend(call);
-        air.resize(air.len().div_ceil(CHUNK) * CHUNK + 30 * CHUNK, 0.0);
+        let air = air_with(&call, 30);
         let mut routed = request("CONNECT LA5CCC LA6FFF VIA LA3DDD");
         routed.resize(routed.len() + 30 * CHUNK, 0.0);
         let events = Receiver::new(station().modem().clone()).push(&routed);

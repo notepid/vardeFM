@@ -120,8 +120,7 @@ const VOID_LEN: u8 = 0xff;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct LinkConfig {
-    /// Gap between receiving a burst and answering it, or repeating it as a digipeater.
-    /// A digipeater's must be shorter than a connect burst: see [`Node::set_digi`].
+    /// Gap between receiving a burst and answering it.
     pub turnaround_s: f64,
     /// How long to wait for the peer to start answering before retrying.
     /// The wait is extended while the channel is busy.
@@ -382,7 +381,7 @@ impl Closed {
 
 /// A call the host aborted: until `until`, the end of the call window, the caller may
 /// still be retrying its ConnectReq, and that is not taken as a new call, except while we
-/// are calling that station ourselves (see `Link::on_crossed_call`).
+/// are calling that station ourselves (see `Link::on_connect_req`).
 struct Refused {
     call: Closed,
     until: f64,

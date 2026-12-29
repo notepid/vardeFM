@@ -265,13 +265,12 @@ and checked by the `fer_gate` test. That file is the reference; roughly, the poi
   neither station can know what the other has decoded. Up to 0.3.3 a calling station
   ignores the request, and two such stations both give up; it is enough that one of the
   two has this rule.
-  - A station does not receive while it transmits, so a request it is still decoding when
-    it starts its own is lost. A station whose receiver runs on must ignore a request that
-    overlaps its own `ConnectReq`, even in part: the other may decode and answer that one,
-    and if both answered, neither would be left calling.
-  - Through digipeaters that is not enough: the two requests can be on their way at once
-    without either station hearing the other's during its own. What prevents it is that a
-    digipeater repeats a request before it can receive a whole second one (section 3.4).
+  - The two stations must not both answer, as neither would be left calling. So a
+    station must ignore a request that overlaps its own `ConnectReq`, even in part: the
+    other may decode and answer that one. A station that does not receive while it
+    transmits, and drops a request it is still decoding when it keys up, does so by
+    itself. Through digipeaters, what prevents it is that each repeats a request before
+    it can receive a whole second one (section 3.4).
   - A station that calls its own call sign through a digipeater ignores the repeat of its
     own request.
   - With `LISTEN OFF` a station ignores the request and keeps calling, as its host may
@@ -466,9 +465,7 @@ not on-air compatible with VARA FM digipeaters.
   plus one and every other field unchanged, whether or not the channel is busy. A
   digipeater with a session of its own sends repeats first, and starts no burst of its
   own while a repeat is waiting for its 0.2 s. That wait must be shorter than a connect
-  burst. Otherwise the digipeater can receive the requests of two stations that call each
-  other before it repeats either, and both stations then answer (section 3.1, crossed
-  calls). VardeFM refuses to start a digipeater with a longer one. A path
+  burst (section 3.1, crossed calls). A path
   may name one station more than once (the same call twice, or two calls of one
   station). It never hears its own repeat, so when it holds the next positions in a row
   it passes them all in one repeat, adding one to the route field for each.
@@ -550,9 +547,9 @@ Each command gets `OK`, or `WRONG` if it is invalid.
 ### 4.2 Modem → host
 | Line | When |
 |---|---|
-| `CONNECTED <source> <destination> NARROW` (or `WIDE`) | Session up. `source` is the calling station: after our own `CONNECT`, the target if we answered its call to us instead (section 3.1). The host then has the called station's role. |
-| `DISCONNECTED` | Session closed for any reason: DISCONNECT, ABORT, peer closed, link lost, or connect failed. Also sent when a host's own call ends because the station it called was calling too (section 4.4). |
-| `PENDING` | Called side: a connect request for us arrived (followed by `CONNECTED`). Also after the `DISCONNECTED` for our own `CONNECT`, if we answered a call from its target instead (section 4.4). |
+| `CONNECTED <source> <destination> NARROW` (or `WIDE`) | Session up. `source` is the calling station, which can be the target of our own `CONNECT` (section 4.4). |
+| `DISCONNECTED` | Session closed for any reason: DISCONNECT, ABORT, peer closed, link lost, connect failed, or our own call ended by a call from its target (section 4.4). |
+| `PENDING` | Called side: a connect request for us arrived (followed by `CONNECTED`). Can follow our own `CONNECT` (section 4.4). |
 | `CANCELPENDING` | Reserved; not sent yet. |
 | `BUFFER <n>` | Bytes queued and not yet acknowledged. Sent after every read from the data port (even if *n* is unchanged), and whenever acknowledgements change *n*, down to `BUFFER 0`. A report that follows a write therefore already counts that write. |
 | `PTT ON` / `PTT OFF` | Transmitter keyed / released. |

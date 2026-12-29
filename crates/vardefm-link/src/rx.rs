@@ -31,10 +31,11 @@ impl Link {
         let turnaround = self.cfg.turnaround_s;
 
         match &mut self.state {
+            State::Idle | State::Connecting { .. } if h.kind == Kind::ConnectReq => {
+                self.on_connect_req(now, rx, req);
+            }
             State::Idle => {
-                if h.kind == Kind::ConnectReq {
-                    self.on_connect_req(now, rx, req);
-                } else if h.kind == Kind::Disc {
+                if h.kind == Kind::Disc {
                     // Peer did not hear our DiscAck: answer again.
                     if let Some(c) = &self.closed {
                         if c.id == h.session && c.route.accepts(&h) {
@@ -52,10 +53,6 @@ impl Link {
                 }
             }
             State::Connecting { session, mycall, target, digis, .. } => {
-                if h.kind == Kind::ConnectReq {
-                    self.on_crossed_call(now, rx, req);
-                    return;
-                }
                 let route = Route { digis: digis.clone(), caller: true };
                 if h.session != *session || !route.accepts(&h) {
                     return;
@@ -103,69 +100,51 @@ impl Link {
         }
     }
 
-    /// Caller, called station and route of a ConnectReq we may answer: we listen, and a
-    /// routed request has passed every digipeater. Its header must agree with its payload:
-    /// a VFM1 request unrouted, a VFM2 one routed.
-    fn incoming_call(&self, rx: &RxBurst) -> Option<(String, String, Route)> {
-        let (src, dst, digis) = parse_calls(rx)?;
-        let route = Route { digis, caller: false };
-        (self.listen && route.accepts(&rx.header)).then_some((src, dst, route))
-    }
-
+    /// A ConnectReq while idle, or while calling. A call from the station we are calling,
+    /// over our own path, ends our call and is then answered like any other (PROTOCOL.md
+    /// 3.1, crossed calls, gives the reason for each condition). That the two stations do
+    /// not both answer rests on [`Node::on_burst`](crate::Node::on_burst) not getting a
+    /// request that overlaps ours, and on `digi::REPEAT_DELAY_S`.
     fn on_connect_req(&mut self, now: f64, rx: &RxBurst, req: u8) {
-        let Some((src, dst, route)) = self.incoming_call(rx) else { return };
-        let Some(local) = self.mycalls.iter().find(|c| norm_call(c) == dst).cloned() else { return };
-        // The caller of a call we aborted, still retrying within its call window.
-        let aborted = self.refused.as_ref().is_some_and(|r| {
-            r.call.id == rx.header.session
-                && r.call.remote == src
-                && norm_call(&r.call.local) == dst
-                && r.call.route == route
-                && now < r.until
-        });
-        if aborted {
+        let Some((src, dst, digis)) = parse_calls(rx) else { return };
+        let route = Route { digis, caller: false };
+        // A routed request counts only once it has passed every digipeater, and its header
+        // must agree with its payload: a VFM1 request unrouted, a VFM2 one routed.
+        if !self.listen || !route.accepts(&rx.header) {
             return;
         }
-        self.answer_call(now, rx.header.session, local, src, route, req);
-    }
-
-    /// A ConnectReq while we are calling. If it is our target calling us, we answer it like
-    /// any other call, and our own call ends. There is no tie-break: neither station can
-    /// know what the other has decoded. That the two do not both answer rests on
-    /// [`Node::on_burst`](crate::Node::on_burst) not getting a request that overlaps ours,
-    /// and, through digipeaters, on each repeating a request before it can take in another
-    /// ([`Node::set_digi`](crate::Node::set_digi)).
-    ///
-    /// Not when we call our own call sign: through a digipeater, its repeat of our request
-    /// looks like the target calling us.
-    ///
-    /// Not with LISTEN OFF: a host may hang up on a session it did not start (Pat does).
-    /// Not over another path: hearing the request does not show that our answer would get
-    /// back, and our own call may be on the only path that works. `refused` is not checked:
-    /// our host is now asking for a session with this station.
-    ///
-    /// The host is told DISCONNECTED for its own call first. Otherwise Pat takes the
-    /// CONNECTED for the answer to its CONNECT as well as for an incoming call, and may
-    /// wait for the other station to start, which waits for us.
-    fn on_crossed_call(&mut self, now: f64, rx: &RxBurst, req: u8) {
-        let State::Connecting { mycall, target, digis: ours, .. } = &self.state else { return };
-        let Some((src, dst, route)) = self.incoming_call(rx) else { return };
-        let crossed = mycall != target && src == *target && dst == *mycall && route.digis.iter().rev().eq(ours);
-        if !crossed {
-            return;
-        }
-        self.events.push(LinkEvent::Disconnected);
-        self.answer_call(now, rx.header.session, dst, src, route, req);
-    }
-
-    /// Becomes the called station of session `id`, and answers `remote`'s ConnectReq.
-    fn answer_call(&mut self, now: f64, id: u8, local: String, remote: String, route: Route, req: u8) {
+        let local = if let State::Connecting { mycall, target, digis: ours, .. } = &self.state {
+            // When we call our own call sign, a digipeater's repeat of our own request
+            // looks like the target calling us.
+            let crossed = mycall != target && src == *target && dst == *mycall && route.digis.iter().rev().eq(ours);
+            if !crossed {
+                return;
+            }
+            // Tells the host DISCONNECTED for its own call. Without it, Pat may hang
+            // (PROTOCOL.md 4.4).
+            self.close(now);
+            dst
+        } else {
+            let Some(local) = self.mycalls.iter().find(|c| norm_call(c) == dst).cloned() else { return };
+            // The caller of a call we aborted, still retrying within its call window.
+            let aborted = self.refused.as_ref().is_some_and(|r| {
+                r.call.id == rx.header.session
+                    && r.call.remote == src
+                    && norm_call(&r.call.local) == dst
+                    && r.call.route == route
+                    && now < r.until
+            });
+            if aborted {
+                return;
+            }
+            local
+        };
         self.events.push(LinkEvent::Pending);
-        self.events.push(LinkEvent::Connected { source: remote.clone(), destination: local.clone() });
+        self.events.push(LinkEvent::Connected { source: src.clone(), destination: local.clone() });
         // The caller has not heard us yet, so its requested level is just a default.
         // Our own measurement of its request is a better guess (same radio path).
         let window = self.connect_window_s(route.hops());
-        let mut s = self.new_session(id, local, remote, route, now, req, req);
+        let mut s = self.new_session(rx.header.session, local, src, route, now, req, req);
         s.ack_until = now + window;
         s.call_until = now + window;
         s.phase = Phase::Respond { at: now + self.cfg.turnaround_s, kind: Kind::ConnectAck, initiated: false };

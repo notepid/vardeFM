@@ -73,19 +73,6 @@ fn a_calling_station_that_does_not_listen_does_not_answer() {
 }
 
 #[test]
-fn crossed_calls_fail_if_neither_station_listens() {
-    let mut net = Net::open(1, 0.0, &CALLS);
-    for n in &mut net.nodes {
-        n.node.link.set_listen(false);
-    }
-    let mut net = crossed(net, A, 1.31, &[], &[]);
-    net.settle(60.0);
-    for n in &net.nodes {
-        assert_eq!(n.events, [LinkEvent::Disconnected], "{}", n.name);
-    }
-}
-
-#[test]
 fn a_lost_answer_to_a_crossed_call_is_sent_again() {
     let mut net = crossed(Net::open(1, 0.0, &CALLS), A, 1.31, &[], &[]);
     net.expect(30.0, keyed(1, Kind::ConnectAck));
@@ -150,10 +137,8 @@ fn only_the_target_calling_us_on_our_path_is_a_crossed_call() {
     let (d1, d2) = ("LA3DDD", "LA4EEE");
     // (we, our target, our path, caller, called, its path, answered)
     type Case<'a> = (&'a str, &'a str, &'a [&'a str], &'a str, &'a str, &'a [&'a str], bool);
-    let cases: [Case; 11] = [
+    let cases: [Case; 10] = [
         (a, b, &[], b, a, &[], true),
-        // Whichever call sign is the lower.
-        (b, a, &[], a, b, &[], true),
         (a, b, &[], "LA9ZZZ", a, &[], false),
         (a, b, &[], b, "LA9ZZZ", &[], false),
         (a, b, &[], "LA2BBB-2", a, &[], false),

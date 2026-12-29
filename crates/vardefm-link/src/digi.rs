@@ -19,6 +19,12 @@ use super::wire::{parse_calls_payload, void_codeword};
 use std::collections::HashMap;
 use vardefm_modem::{Burst, Kind, RxBurst};
 
+/// A digipeater repeats a burst this long after it ends (PROTOCOL.md 3.4). Not a setting:
+/// it must stay well below a connect burst. A digipeater that waits longer can take in the
+/// requests of two stations that call each other before it repeats either. Both stations
+/// then answer, and both sessions are dead.
+pub(crate) const REPEAT_DELAY_S: f64 = 0.2;
+
 // The three lifetimes below must outlast the end stations' timers at the largest hop
 // margin (`MAX_HOP_MARGIN_S`); `lifetimes_outlast_the_end_stations_timers` checks them
 // against the link's own waits.
