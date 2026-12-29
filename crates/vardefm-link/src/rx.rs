@@ -131,11 +131,8 @@ impl Link {
 
     /// A ConnectReq while we are calling. If it is our target calling us, we answer it like
     /// any other call, and our own call ends. There is no tie-break: neither station can
-    /// know what the other has decoded.
-    ///
-    /// Not while our own request is on the air: the target may decode and answer it too,
-    /// and then neither is left calling. The engine's `Station` drops what it was receiving
-    /// when it transmits, so this only matters to a user of `Link` whose receiver runs on.
+    /// know what the other has decoded. That the two do not both answer rests on
+    /// [`Node::on_burst`](crate::Node::on_burst) not getting a request that overlaps ours.
     ///
     /// Not when we call our own call sign: through a digipeater, its repeat of our request
     /// looks like the target calling us.
@@ -145,10 +142,10 @@ impl Link {
     /// back, and our own call may be on the only path that works. `refused` is not checked:
     /// our host is now asking for a session with this station.
     fn on_crossed_call(&mut self, now: f64, rx: &RxBurst, req: u8) {
-        let State::Connecting { mycall, target, digis: ours, sending, .. } = &self.state else { return };
+        let State::Connecting { mycall, target, digis: ours, .. } = &self.state else { return };
         let Some((src, dst, route)) = self.incoming_call(rx) else { return };
         let crossed = mycall != target && src == *target && dst == *mycall && route.digis.iter().rev().eq(ours);
-        if !crossed || *sending {
+        if !crossed {
             return;
         }
         self.answer_call(now, rx.header.session, dst, src, route, req);

@@ -266,15 +266,16 @@ and checked by the `fer_gate` test. That file is the reference; roughly, the poi
   ignores the request, and two such stations both give up; it is enough that one of the
   two has this rule.
   - A station does not receive while it transmits, so a request it is still decoding when
-    it starts its own is lost. A station whose receiver runs on must ignore such a request
-    while its own `ConnectReq` is on the air: the other may decode and answer that one, and
-    if both answered, neither would be left calling.
+    it starts its own is lost. A station whose receiver runs on must ignore a request that
+    overlaps its own `ConnectReq`, even in part: the other may decode and answer that one,
+    and if both answered, neither would be left calling.
   - A station that calls its own call sign through a digipeater ignores the repeat of its
     own request.
   - With `LISTEN OFF` a station ignores the request and keeps calling, as its host may
     hang up on a session it did not start. The other answers if it has `LISTEN ON`; if
     neither has, both calls fail. Pat's driver, from its source, does hang up. With
-    `LISTEN ON` it hands such a session to both its dialer and its listener.
+    `LISTEN ON` it hands such a session to both its dialer and its listener, and may then
+    hang (section 4.4).
   - Over different paths both keep calling. A request heard on one path does not show
     that the answer would get back on it. A call can still come up once the other
     station has given up its own, if that station has `LISTEN ON`.
@@ -579,6 +580,13 @@ travel on different sockets.
   own connect or session timeouts may need raising, most of all for two digipeaters.
 - `CONNECTED` always ends with `NARROW` or `WIDE`, like VARA FM's bandwidth field
   (the VARA document's example is `CONNECTED EA5HVK-7 EB1MS-3 WIDE`).
+- With `LISTEN ON`, a `CONNECT` can end in a session that the other station called
+  (section 3.1, crossed calls): `PENDING`, then `CONNECTED` with the target as `source`.
+  The host must take its role from that order. Whether real VARA does this is unverified.
+  Pat may hang, going by its source (not tried): its dialer and its listener race for the
+  session, and if the dialer comes first, both ends wait for the other to start. The
+  keepalives then hold the session up until a host ends it. To avoid this, turn listening
+  off in Pat while calling a station that may be calling you.
 - `LISTEN ON/OFF` does not drop an active session (VARA's document says it does).
 - After `ABORT`, `DISCONNECTED` is always sent (Pat notes that VARA sometimes omits it).
 - `DISCONNECT` or `ABORT` with no session gives `OK` and nothing else.

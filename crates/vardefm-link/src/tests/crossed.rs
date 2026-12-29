@@ -84,25 +84,6 @@ fn crossed_calls_fail_if_neither_station_listens() {
     }
 }
 
-/// For a receiver that runs on while the station transmits: B decodes A's request after it
-/// has started its own. If it answered then, A could decode B's request and answer it too,
-/// and neither would be calling.
-#[test]
-fn a_crossed_call_is_not_answered_while_our_own_request_is_on_the_air() {
-    let modem = Arc::new(Modem::new(OfdmParams::narrow(), 0.1));
-    let mut link = Link::new(modem, LinkConfig::default(), 1);
-    link.set_mycalls(vec![CALLS[1].into()]);
-    link.set_listen(true);
-    link.connect(0.0, CALLS[1], CALLS[0], &[]).unwrap();
-    link.poll(0.0, false).expect("our request is due at once");
-    let request = connect_burst(Kind::ConnectReq, 9, (CALLS[0], CALLS[1]), &[], false, 0);
-    link.on_burst(0.1, &request);
-    assert!(matches!(link.state, State::Connecting { sending: true, .. }), "answered while sending");
-    link.tx_done(1.85);
-    link.on_burst(1.9, &request);
-    assert!(link.is_connected(), "did not answer after sending");
-}
-
 #[test]
 fn a_lost_answer_to_a_crossed_call_is_sent_again() {
     let mut net = crossed(Net::open(1, 0.0, &CALLS), A, 1.31, &[], &[]);

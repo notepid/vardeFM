@@ -253,6 +253,8 @@ in the program.
 - **HamBBS:** tested with VardeFM.
 - **Pat:** in Pat's configuration, set `"varafm": { "addr": "localhost:8300", "ptt_ctrl": false }`,
   then connect with `pat connect varafm:///<CALLSIGN>`.
+  Turn listening off in Pat while you call a station that may be calling you: if the two
+  calls cross, Pat may hang and keep the session up until you end it.
 - **Winlink Express:** use a VARA FM session with the TNC address 127.0.0.1 and port 8300.
 
 Pat and Winlink Express use the same interface as HamBBS, but they have not been
