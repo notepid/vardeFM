@@ -49,7 +49,10 @@ pub(crate) struct Lifetime {
     /// after `max_retries` + 1 unanswered bursts; one more is a margin. Without a limit,
     /// a station we cannot tell from the peer would keep the entry for as long as it sends.
     pub(crate) extends: u32,
-    /// Wait for the DiscAck after our Disc.
+    /// Wait after a Disc of our own: for the DiscAck, and on a direct session with the
+    /// caller as the peer also until we would hear its retry (`peer_retry_s`). If its burst
+    /// met one of ours, that retry would meet the second Disc. A called peer retries later,
+    /// after the second Disc.
     pub(crate) disc_wait_s: f64,
     /// Wait after an answer Disc that no second one follows: until we would hear a direct
     /// peer's retry. A ConnectReq of ours sooner than that would meet the retry.

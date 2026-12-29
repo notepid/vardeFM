@@ -291,8 +291,8 @@ fn host_events_follow_the_call_that_caused_them() {
 }
 
 /// Both ends abort, at once or B 0.1 s after A. Each sends at most its two Discs,
-/// initiated, and both are idle well within a minute. At once, each end's Discs go
-/// together with the other's. With B a little later, B hears A's Disc first: it answers
+/// initiated, and both are idle well within a minute. At once, the first Discs collide. The
+/// called station waits longer before its second, so it hears A's and answers it. With B a little later, B hears A's Disc first: it answers
 /// it with a DiscAck, which ends its own Discs.
 #[test]
 fn both_ends_abort() {
@@ -323,7 +323,8 @@ fn both_ends_abort() {
             assert!(net.nodes[at].node.link.is_idle(), "delay {delay}: station {at} is not idle");
         }
         if delay == 0.0 {
-            assert_eq!((own(A), own(b)), (2, 2), "at once: each end's Discs\n{}", net.describe(log));
+            assert_eq!((own(A), own(b)), (2, 1), "at once: each end's Discs\n{}", net.describe(log));
+            assert!(log.iter().any(keyed(b, Kind::DiscAck)), "B sent no DiscAck to A's second Disc");
         } else {
             let heard = log.iter().position(
                 |e| matches!(e, Event::Heard { to, from: A, header, .. } if *to == b && header.kind == Kind::Disc),

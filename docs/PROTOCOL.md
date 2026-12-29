@@ -380,9 +380,11 @@ and checked by the `fer_gate` test. That file is the reference; roughly, the poi
      missed the only `Disc` would stay in the session until its next keepalive, and ignore
      a new call from our station meanwhile. The wait allows for the peer's longest burst:
      through digipeaters the peer may be sending one that we cannot hear, and it must not
-     take both `Disc`s. An answer `Disc` (rule 2) takes the place of both. Each gives way
-     to a busy channel, and is dropped once a busy channel has held it back for the busy
-     timeout, or when the session is forgotten at the horizon (rule 3), if that is sooner.
+     take both `Disc`s. A called station on a direct session waits 2.3 s instead, until it
+     would hear the caller's retry: if their bursts met, that retry would meet the second
+     `Disc`. An answer `Disc` (rule 2) takes the place of both. Each gives way to a busy
+     channel, and is dropped once a busy channel has held it back for the busy timeout, or
+     when the session is forgotten at the horizon (rule 3), if that is sooner.
 
      An ABORT after a DISCONNECT's `Disc` sends one, not two: the DISCONNECT's counts as
      the first. An ABORT sends none if a called station's `ConnectAck` has not gone out
@@ -424,7 +426,7 @@ and checked by the `fer_gate` test. That file is the reference; roughly, the poi
      during that `Disc`'s answer wait over its session's route: the wait of rule 1 after a
      `Disc` of its own, and the shorter one of rule 2 after an answer that a second `Disc`
      follows. After any other answer it waits until it would hear a direct peer's first
-     retry (2.0 s, or 4.1 s if the peer is the called station), so that a `ConnectReq`
+     retry (2.3 s, or 4.4 s if the peer is the called station), so that a `ConnectReq`
      does not meet it. The peer's `DiscAck` ends the wait. Nor does it while an answer is
      due, while a `Disc` of its own is still to go, or, after an ABORT, until the burst on
      the air at the ABORT has ended and its answer wait has run out. That is the time an

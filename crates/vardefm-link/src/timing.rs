@@ -179,16 +179,17 @@ impl Link {
     pub(crate) fn lifetime(&self, route: &Route) -> Lifetime {
         let hops = route.hops();
         let busy = self.busy_timeout_s(hops);
+        let answer_s = self.response_wait(hops, self.disc_s());
+        // One slot more than the peer waits: the time to hear its retry.
+        let slots = Self::direct_retry_slots(!route.caller, 1, 0) + 1;
+        let peer_retry_s = self.cfg.response_timeout_s + RETRY_BACKOFF_S + slots as f64 * self.retry_slot_s();
         Lifetime {
             horizon_s: self.peer_horizon_s(route),
             retries_s: self.peer_retries_s(route),
             extends: self.cfg.max_retries + 2,
-            disc_wait_s: self.response_wait(hops, self.disc_s()),
+            disc_wait_s: if hops == 0 && !route.caller { peer_retry_s } else { answer_s },
             disc_again_s: self.cfg.response_timeout_s + self.relay_s(hops, self.disc_s(), self.disc_s()),
-            peer_retry_s: self.cfg.response_timeout_s
-                + Self::direct_retry_slots(!route.caller, 1, 0) as f64 * self.retry_slot_s()
-                + RETRY_BACKOFF_S
-                + BUSY_LAG_S,
+            peer_retry_s,
             peer_first_s: self.response_wait(hops, 0.0),
             busy_limit_s: if busy.is_finite() { busy } else { self.busy_floor_s(hops) },
         }

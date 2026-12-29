@@ -549,6 +549,31 @@ fn a_lost_answer_disc_to_data_is_made_good() {
     }
 }
 
+/// Direct, and just connected: the first bursts of both ends met. The called station ABORTs
+/// as the caller sends its burst again, and its first Disc is lost. The caller's next retry
+/// must not meet the second Disc.
+#[test]
+fn a_direct_callers_retry_does_not_meet_the_second_disc() {
+    for (seed, after) in [960, 964, 967, 970].into_iter().flat_map(|s| [(s, 7.0), (s, 9.0)]) {
+        let mut net = Net::chain(seed, 0.0, &[], LinkConfig::default());
+        let b = net.b();
+        net.nodes[A].node.link.set_listen(true);
+        net.connect(A, "LA1AAA", "LA2BBB-1", &[]);
+        net.run_until(60.0, |n| n.both_connected());
+        pass(&mut net, 8.0);
+        net.write(b, &data(20_000, seed));
+        net.write(A, &data(20_000, seed + 1));
+        pass(&mut net, after);
+        let t0 = net.now;
+        abort_and_call(&mut net, b, &[]);
+        net.run_until(30.0, |n| !sent_by(n, b, Kind::Disc, t0).is_empty());
+        net.lose_next = Some((b, A));
+        let connected = |n: &Net| disconnects(n, A) == 1 && n.both_connected();
+        assert!(run_for(&mut net, 40.0, connected), "seed {seed}, ABORT after {after} s: the new call failed");
+        assert!(net.lose_next.is_none(), "seed {seed}: no Disc was lost");
+    }
+}
+
 /// The ABORT comes just as the peer starts a burst that we cannot hear. It takes the first
 /// Disc with it, but must not take the second.
 #[test]
