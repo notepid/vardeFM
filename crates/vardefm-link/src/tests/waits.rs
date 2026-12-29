@@ -279,6 +279,40 @@ fn closing_session_reports_busy_only_once_its_disc_is_due() {
     assert!((closing + grace..closing + grace + 2.0 * DT).contains(&waits[0].at_s), "{waits:?}");
 }
 
+/// An aborted session's Disc goes before the ConnectReq of a CONNECT right after the
+/// ABORT. Under a carrier that Disc holds the ConnectReq back too, so the busy channel is
+/// not reported as what does.
+#[test]
+fn a_connect_held_back_by_an_ended_session_is_not_reported_as_busy() {
+    let mut net = quiet_session(15, &[]);
+    take(&mut net, A);
+    let start = net.now;
+    net.carrier(1, start - 1.0, start + 5.0);
+    net.abort(A);
+    net.connect(A, "LA1AAA", "LA2BBB-1", &[]);
+    net.run_until(30.0, |n| !sent_by(n, A, Kind::ConnectReq, start).is_empty() && n.nodes[A].tx.is_none());
+    assert_eq!(sent_by(&net, A, Kind::Disc, start).len(), 1);
+    let waits = take(&mut net, A);
+    assert_eq!(reasons(&waits), [ConnectRetry], "{waits:?}");
+}
+
+/// Our burst for an ended session ends a stretch of busy channel as any burst of ours
+/// does: the busy channel after it is reported again.
+#[test]
+fn a_burst_of_an_ended_session_ends_a_stretch_of_busy_channel() {
+    let (mut net, id, _) = aborted_alone(16, LinkConfig::default());
+    pass(&mut net, 5.0);
+    take(&mut net, A);
+    let start = net.now;
+    net.carrier(1, start - 1.0, start + 20.0);
+    net.connect(A, "LA1AAA", "LA9ZZZ", &[]);
+    pass(&mut net, 1.0);
+    assert_eq!(reasons(&take(&mut net, A)), [Busy]);
+    assert!(answered_with_a_disc(&mut net, id));
+    pass(&mut net, 5.0);
+    assert_eq!(reasons(&take(&mut net, A)), [Busy]);
+}
+
 #[test]
 fn only_the_latest_waits_are_kept() {
     let mut net = quiet_session(7, &[]);

@@ -22,8 +22,8 @@ pub struct Wait {
 
 /// Why the link waits. Not reported: the turnaround before every answer
 /// (`LinkConfig::turnaround_s`) and the short random wait before a burst started on a
-/// quiet channel, both short and before nearly every burst; and a closed session's
-/// last Disc held back by a busy channel, as no session is left to report it for.
+/// quiet channel, both short and before nearly every burst; and what an ended session
+/// holds back (see `Dead::holds`): its own Disc, and a burst of ours that waits for it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WaitReason {
     /// The caller, after the ConnectAck: the called station may speak first.

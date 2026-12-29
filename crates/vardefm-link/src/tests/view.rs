@@ -32,18 +32,17 @@ fn view_follows_a_session_from_call_to_close() {
     assert_eq!(net.nodes[b].node.link.view().state, LinkState::Listening);
 }
 
-/// After ABORT the host has its DISCONNECTED, but the Disc is still on its way: the
-/// view says disconnecting, with nothing queued, until the exchange ends.
+/// After ABORT the link is free for a new call at once, though its Disc is still on its
+/// way: the view is that of an idle link, with nothing queued.
 #[test]
-fn view_shows_an_abort_as_disconnecting() {
+fn view_shows_an_aborted_link_as_idle_at_once() {
     let mut net = Net::new(32, 0.0, 0.0);
     let b = net.b();
     net.connect(A, "LA1AAA", "LA2BBB-1", &[]);
     net.run_until(60.0, |n| n.both_connected());
     net.write(A, &data(5000, 32));
     net.abort(A);
-    let v = net.nodes[A].node.link.view();
-    assert_eq!((v.state, v.peer.as_deref(), v.tx_queued), (LinkState::Disconnecting, Some("LA2BBB-1"), 0));
+    assert_eq!(net.nodes[A].node.link.view(), LinkView::default());
 
     net.run_until(30.0, |n| n.both_idle());
     assert_eq!(net.nodes[A].node.link.view(), LinkView::default());
