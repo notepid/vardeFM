@@ -61,7 +61,7 @@ impl Link {
     }
 
     /// Hard stop. The host is told DISCONNECTED at once, and the link is free for a new
-    /// call, incoming or outgoing. A session's one `Disc` still goes out, so the peer does
+    /// call, incoming or outgoing. A session's `Disc` still goes out, so the peer does
     /// not wait for a timeout: in our answer slot after the peer's next burst, or on a
     /// clear channel, giving way to a busy channel and to a new session's answers and
     /// waits. A new session's own bursts wait for it. Any later burst of the session gets

@@ -40,6 +40,33 @@ fn an_abort_while_connecting_closes_a_peer_that_answered() {
     }
 }
 
+/// #86 through a digipeater, with B's first burst written so that it meets A's Disc: B
+/// starts it 7 s to 9 s after its ConnectAck, as A's wait for it ends, and neither end
+/// hears the other start. The Disc is lost. A's second Disc, after the wait for a
+/// DiscAck, closes B within 20 s of the ABORT; B's own retry would come only some 25 s
+/// later.
+#[test]
+fn a_disc_that_met_the_called_stations_first_burst_is_sent_again() {
+    let digis = &["LA3DDD"][..];
+    for (seed, after) in (900..904u32).flat_map(|s| [(s, 7.0), (s, 8.0), (s, 9.0)]) {
+        let mut net = Net::chain(seed, 0.0, digis, LinkConfig::default());
+        let b = net.b();
+        net.connect(A, "LA1AAA", "LA2BBB-1", digis);
+        net.run_until(30.0, |n| !sent_by(n, b, Kind::ConnectAck, 0.0).is_empty());
+        // A's neighbour's next burst to A, the repeat of B's ConnectAck, is lost.
+        net.lose_next = Some((1, A));
+        net.run_until(30.0, |n| sent_by(n, A, Kind::ConnectReq, 0.0).len() == 2 && n.nodes[A].tx.is_none());
+        let t0 = net.now;
+        net.abort(A);
+        net.run_until(10.0, |n| sent_by(n, b, Kind::ConnectAck, t0).len() == 1 && n.nodes[b].tx.is_none());
+        pass(&mut net, after);
+        net.write(b, &data(200, seed));
+        let closed = run_for(&mut net, 60.0, |n| n.has(b, &LinkEvent::Disconnected));
+        let case = format!("seed {seed}, written {after} s after B's ConnectAck");
+        assert!(closed && net.now - t0 < 20.0, "{case}: B closed {:.1} s after A's ABORT", net.now - t0);
+    }
+}
+
 /// A session that ended by a link loss still answers a late data burst of its peer with a
 /// Disc. One that ended by a DISCONNECT the peer answered does not: the peer's DiscAck was
 /// its last burst, so a later one on the id is another session's.
@@ -88,8 +115,8 @@ fn a_connect_after_an_abort_between_connect_reqs_waits_for_the_last_ones_answer(
 }
 
 /// Rule 4 is kept per entry: a later end does not shorten an earlier Disc's wait for its
-/// DiscAck. A, the called station, ABORTs a session through two digipeaters; its Disc
-/// goes, and its long wait runs. Meanwhile A takes a direct call, answers a poll in it,
+/// DiscAck. A, the called station, ABORTs a session through two digipeaters; its Discs
+/// go, and the second one's long wait runs. Meanwhile A takes a direct call, answers a poll in it,
 /// and ABORTs that session while it waits for the peer's next burst, a much shorter wait.
 /// A CONNECT follows. Nothing of A's own goes before the first wait ends.
 #[test]
@@ -113,6 +140,14 @@ fn a_later_end_does_not_shorten_an_earlier_discs_wait() {
     let first = loop {
         t += 0.01;
         assert!(t < 60.0, "the first ABORT's Disc never went");
+        if let Some(sent) = send(&mut link, t) {
+            break sent;
+        }
+    };
+    assert_eq!((first.0, first.1), (Kind::Disc, 5), "{first:?}");
+    let first = loop {
+        t += 0.01;
+        assert!(t < 60.0, "the first ABORT's second Disc never went");
         if let Some(sent) = send(&mut link, t) {
             break sent;
         }

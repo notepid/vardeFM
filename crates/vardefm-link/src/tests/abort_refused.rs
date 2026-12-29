@@ -37,7 +37,7 @@ fn an_aborted_call_is_not_taken_again_while_listening() {
 }
 
 /// As above, but B's ConnectAck went out and was lost, so the caller, still connecting,
-/// retries. B sends its ABORT's one Disc (which a station still connecting ignores),
+/// retries. B sends its ABORT's two Discs (which a station still connecting ignores),
 /// does not answer the retries, and does not take the call again.
 #[test]
 fn an_aborted_call_is_not_taken_again_after_its_discs() {
@@ -54,7 +54,7 @@ fn an_aborted_call_is_not_taken_again_after_its_discs() {
     net.abort(b);
     net.run_until(300.0, |n| n.nodes[A].node.link.is_idle() || n.both_connected());
     let discs = sent_by(&net, b, Kind::Disc, t0);
-    assert_eq!(discs.len(), 1, "B's Discs at {discs:.2?}");
+    assert_eq!(discs.len(), 2, "B's Discs at {discs:.2?}");
     let again: Vec<_> = net.nodes[b].events[ev0..]
         .iter()
         .filter(|e| matches!(e, LinkEvent::Connected { .. } | LinkEvent::Pending))

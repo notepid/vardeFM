@@ -410,6 +410,9 @@ fn same_burst(a: &Header, b: &Header) -> bool {
     a == b
 }
 
+/// `Disc`s a station may start itself for an ended session (PROTOCOL 3.3, rule 1).
+const OWN_DISCS: u8 = 2;
+
 /// What a station may still send for a session or connect attempt of its own.
 #[derive(Clone, Copy, Default)]
 struct Owed {
@@ -423,8 +426,8 @@ struct Owed {
     answer: Option<Kind>,
     /// Discs sent before the end.
     discs: u32,
-    /// The one Disc the station may start itself after the end is still to go.
-    own: bool,
+    /// Discs the station may still start itself after the end.
+    own: u8,
 }
 
 /// Invariant 8: Every burst of a link's own belongs to its session or connect attempt, or to one
@@ -434,7 +437,7 @@ struct Owed {
 ///   `DiscAck` for a `Disc`, a `Disc` for anything else but a connect burst. Once the
 ///   peer has sent a `Disc`, or the session ended on its `DiscAck`, only a `Disc` is
 ///   answered; after a later `DiscAck`, nothing.
-/// - one `Disc` of its own after the end of a session, before any answer, and one for
+/// - two `Disc`s of its own after the end of a session, before any answer, and two for
 ///   each `ConnectAck` heard since the end, unless an answer goes first. None once the
 ///   peer has closed, nor on an ABORT after a DISCONNECT's `Disc`.
 ///
@@ -460,7 +463,8 @@ fn quiet_idle(log: &[Event], sessions: &[HostSession], stations: usize, out: &mu
                     let ok = owed.get_mut(&key).filter(|o| o.ended && !o.silent).is_some_and(|o| {
                         let own = std::mem::take(&mut o.own);
                         if *initiated {
-                            own && header.kind == Kind::Disc
+                            o.own = own.saturating_sub(1);
+                            own > 0 && header.kind == Kind::Disc
                         } else {
                             o.answer.take() == Some(header.kind)
                         }
@@ -483,13 +487,14 @@ fn quiet_idle(log: &[Event], sessions: &[HostSession], stations: usize, out: &mu
                     match header.kind {
                         Kind::Disc => {
                             o.peer_closed = true;
-                            o.own = false;
+                            o.own = 0;
                             o.answer = Some(Kind::DiscAck);
                         }
                         Kind::DiscAck => o.silent |= o.ended,
                         Kind::ConnectReq => {}
                         _ if o.peer_closed => {}
-                        Kind::ConnectAck => o.own |= o.ended,
+                        Kind::ConnectAck if o.ended => o.own = OWN_DISCS,
+                        Kind::ConnectAck => {}
                         _ => o.answer = Some(Kind::Disc),
                     }
                 }
@@ -508,7 +513,7 @@ fn quiet_idle(log: &[Event], sessions: &[HostSession], stations: usize, out: &mu
                     o.ended = true;
                     o.silent = s.open && !s.answered;
                     o.peer_closed |= on_disc;
-                    o.own = s.open && !o.peer_closed && !(on_abort && o.discs > 0);
+                    o.own = if s.open && !o.peer_closed && !(on_abort && o.discs > 0) { OWN_DISCS } else { 0 };
                 }
             }
             _ => {}
@@ -944,14 +949,14 @@ mod checks {
     }
 
     #[test]
-    fn quiet_idle_allows_one_own_disc_only_while_the_peer_has_not_closed() {
+    fn quiet_idle_allows_two_own_discs_only_while_the_peer_has_not_closed() {
         // A's session ended on B's DiscAck.
         let mut log = session();
         log.push(key(A, h(Kind::Disc), true));
         fails(&log, 3, Invariant::QuietIdle, A);
         // A's Discs ran out unanswered.
-        passes(&with_discs(0, 1), 3);
-        fails(&with_discs(0, 2), 3, Invariant::QuietIdle, A);
+        passes(&with_discs(0, 2), 3);
+        fails(&with_discs(0, 3), 3, Invariant::QuietIdle, A);
         // An ABORT, before and after a DISCONNECT's Disc.
         let mut log = aborted();
         log.push(key(A, h(Kind::Disc), true));

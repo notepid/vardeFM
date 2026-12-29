@@ -879,16 +879,16 @@ fn pass(net: &mut Net, s: f64) {
     net.run_until(s + 1.0, |n| n.now >= end);
 }
 
-/// A quiet direct session of A's with `cfg`, B then switched off, that A ABORTs; A's Disc
-/// has gone out. Returns the session's id, and when the ABORT was.
+/// A quiet direct session of A's with `cfg`, B then switched off, that A ABORTs; both of
+/// A's Discs have gone out. Returns the session's id, and when the ABORT was.
 fn aborted_alone(seed: u32, cfg: LinkConfig) -> (Net, u8, f64) {
     let mut net = quiet_session_with(seed, &[], cfg);
     let id = session_id(&net);
     net.nodes[1].dead = true;
     let t0 = net.now;
     net.abort(A);
-    pass(&mut net, 1.0);
-    assert_eq!(sent_since(&net, t0), [(Kind::Disc, id)], "the abort's Disc did not go");
+    pass(&mut net, 3.0);
+    assert_eq!(sent_since(&net, t0), [(Kind::Disc, id); 2], "the abort's Discs did not go");
     (net, id, t0)
 }
 
@@ -1019,20 +1019,23 @@ fn add_caller(net: &mut Net, seed: u32, neighbour: usize) -> usize {
     c
 }
 
-/// A ABORTs its session with B through `digis`; B closes on A's Disc, but its DiscAck
-/// never reaches A, so A still answers the session. Returns the net once all is quiet,
+/// A ABORTs its session with B through `digis`; B closes on A's Disc, but neither of its
+/// DiscAcks reaches A, so A still answers the session. Returns the net once all is quiet,
 /// with A's old session id.
 fn aborted_with_a_lost_disc_ack(seed: u32, digis: &[&str]) -> (Net, u8) {
     let mut net = quiet_session(seed, digis);
     let b = net.b();
     let id = session_id(&net);
-    // The next burst from B to its neighbour towards A, the DiscAck, is lost.
+    // The next bursts from B to its neighbour towards A, the DiscAcks to A's two Discs,
+    // are lost.
     net.lose_next = Some((b, b - 1));
     let t0 = net.now;
     net.abort(A);
-    net.run_until(30.0, |n| n.now >= t0 + 10.0 && n.nodes.iter().all(|x| x.tx.is_none()));
+    net.run_until(30.0, |n| n.lose_next.is_none());
+    net.lose_next = Some((b, b - 1));
+    net.run_until(60.0, |n| n.now >= t0 + 20.0 && n.nodes.iter().all(|x| x.tx.is_none()));
     assert_eq!((disconnects(&net, A), disconnects(&net, b)), (1, 1), "via {digis:?}: not both closed");
-    assert_eq!(sent_by(&net, b, Kind::DiscAck, t0).len(), 1, "via {digis:?}: B sent no DiscAck");
+    assert_eq!(sent_by(&net, b, Kind::DiscAck, t0).len(), 2, "via {digis:?}: B's DiscAcks");
     assert!(net.nodes[A].node.link.dead.until(id).is_some(), "via {digis:?}: A stopped answering");
     (net, id)
 }

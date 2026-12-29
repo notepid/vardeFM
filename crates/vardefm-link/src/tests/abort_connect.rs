@@ -4,7 +4,7 @@
 use super::*;
 
 /// CONNECT right after ABORT starts at once: it does not wait for the old peer, who may be
-/// gone (#85). The abort's one Disc still goes first, and the ConnectReq follows B's
+/// gone (#85). The abort's Disc still goes first, and the ConnectReq follows B's
 /// DiscAck. Direct, it goes no later than the end of the Disc's answer wait; through
 /// digipeaters, where that wait is long, well before it.
 #[test]
@@ -58,11 +58,11 @@ fn connect_right_after_abort_starts_at_once_and_follows_the_disc_ack() {
     }
 }
 
-/// As above with B switched off: the ConnectReq waits only for the Disc's answer wait
-/// (`response_wait`), and no more Discs go out (#85). Direct and through one or two
-/// digipeaters.
+/// As above with B switched off: the ConnectReq waits only for the two Discs and the
+/// second one's answer wait (`response_wait`), and no more Discs go out (#85). Direct and
+/// through one or two digipeaters.
 #[test]
-fn connect_right_after_abort_with_the_peer_gone_waits_one_disc_exchange() {
+fn connect_right_after_abort_with_the_peer_gone_waits_two_disc_exchanges() {
     for (seed, digis) in [(206, &[][..]), (208, &["LA3DDD"][..]), (213, &["LA3DDD", "LA4EEE"][..])] {
         let mut net = quiet_session(seed, digis);
         let b = net.b();
@@ -74,15 +74,39 @@ fn connect_right_after_abort_with_the_peer_gone_waits_one_disc_exchange() {
         let case = format!("seed {seed}, via {digis:?}");
         let discs = sent_by(&net, A, Kind::Disc, t0);
         let reqs = sent_by(&net, A, Kind::ConnectReq, t0);
-        assert_eq!(discs.len(), 1, "{case}: A's Discs at {discs:.2?}");
+        assert_eq!(discs.len(), 2, "{case}: A's Discs at {discs:.2?}");
         let link = &net.nodes[A].node.link;
         let disc_s = link.disc_s();
-        let due = discs[0].1 + link.response_wait(digis.len() as u8, disc_s);
+        let due = discs[1].1 + link.response_wait(digis.len() as u8, disc_s);
         assert!(
             reqs.first().is_some_and(|r| r.0 >= due - DT && r.0 <= due + 3.0 * DT),
             "{case}: A's ConnectReqs at {reqs:.2?}, the first due at {due:.2}"
         );
         assert_eq!(disconnects(&net, A), 2, "{case}: one DISCONNECTED for the session, one for the failed CONNECT");
+    }
+}
+
+/// CONNECT to the same station right after ABORT, with the abort's first Disc lost on its
+/// last hop to B and B quiet. B is still in the old session and ignores the ConnectReqs
+/// until a Disc reaches it: the second Disc, after the first one's wait for a DiscAck.
+/// Direct and through a digipeater, over a few seeds.
+#[test]
+fn a_redial_after_a_lost_abort_disc_connects_on_the_second_disc() {
+    for digis in [&[][..], &["LA3DDD"][..]] {
+        for seed in 430..442u32 {
+            let mut net = quiet_session(seed, digis);
+            let b = net.b();
+            net.lose_next = Some((b - 1, b));
+            let t0 = net.now;
+            net.abort(A);
+            net.connect(A, "LA1AAA", "LA2BBB-1", digis);
+            let connected = run_for(&mut net, 60.0, |n| n.both_connected());
+            let case = format!("via {digis:?}, seed {seed}");
+            let discs = sent_by(&net, A, Kind::Disc, t0);
+            assert_eq!(discs.len(), 2, "{case}: A's Discs at {discs:.2?}");
+            assert_eq!(disconnects(&net, b), 1, "{case}: B did not close the old session");
+            assert!(connected, "{case}: not connected 60 s after the CONNECT");
+        }
     }
 }
 

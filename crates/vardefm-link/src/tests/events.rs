@@ -223,10 +223,10 @@ fn retries_are_numbered_in_the_log() {
     assert_eq!(retries(&net.log[from..], A, Kind::Data), (0..=cfg.max_retries).collect::<Vec<_>>());
 }
 
-/// An unanswered abort keys up one Disc, initiated, and nothing more; the host hears
+/// An unanswered abort keys up two Discs, initiated, and nothing more; the host hears
 /// nothing more either.
 #[test]
-fn an_unanswered_abort_keys_one_disc() {
+fn an_unanswered_abort_keys_two_discs() {
     let mut net = quiet_session(20, &[]);
     let b = net.b();
     net.nodes[b].dead = true;
@@ -235,8 +235,8 @@ fn an_unanswered_abort_keys_one_disc() {
     let t = net.now;
     net.run_until(60.0, |n| n.now > t + 50.0);
     let discs: Vec<&Event> = net.log[from..].iter().filter(|e| keyed(A, Kind::Disc)(e)).collect();
-    assert_eq!(discs.len(), 1, "{discs:?}");
-    assert!(matches!(discs[0], Event::Keyed { initiated: true, .. }), "{:?}", discs[0]);
+    assert_eq!(discs.len(), 2, "{discs:?}");
+    assert!(discs.iter().all(|d| matches!(d, Event::Keyed { initiated: true, .. })), "{discs:?}");
     assert!(net.nodes[A].node.link.is_idle());
     assert_eq!(disconnects(&net, A), 1);
 }
@@ -290,10 +290,10 @@ fn host_events_follow_the_call_that_caused_them() {
     net.expect_next(1.0, host(b, LinkEvent::Disconnected));
 }
 
-/// Both ends abort, at once or B 0.1 s after A. Each sends at most its one Disc,
-/// initiated, and both are idle well within a minute. At once, the two Discs go
-/// together. With B a little later, B hears A's Disc first: it answers it with a
-/// DiscAck, which ends its own Disc.
+/// Both ends abort, at once or B 0.1 s after A. Each sends at most its two Discs,
+/// initiated, and both are idle well within a minute. At once, each end's Discs go
+/// together with the other's. With B a little later, B hears A's Disc first: it answers
+/// it with a DiscAck, which ends its own Discs.
 #[test]
 fn both_ends_abort() {
     for delay in [0.0, 0.1] {
@@ -315,7 +315,7 @@ fn both_ends_abort() {
         };
         for at in [A, b] {
             assert!(
-                own(at) <= 1,
+                own(at) <= 2,
                 "delay {delay}: station {at} sent {} Discs of its own:\n{}",
                 own(at),
                 net.describe(log)
@@ -323,7 +323,7 @@ fn both_ends_abort() {
             assert!(net.nodes[at].node.link.is_idle(), "delay {delay}: station {at} is not idle");
         }
         if delay == 0.0 {
-            assert_eq!((own(A), own(b)), (1, 1), "at once: each end's Disc\n{}", net.describe(log));
+            assert_eq!((own(A), own(b)), (2, 2), "at once: each end's Discs\n{}", net.describe(log));
         } else {
             let heard = log.iter().position(
                 |e| matches!(e, Event::Heard { to, from: A, header, .. } if *to == b && header.kind == Kind::Disc),

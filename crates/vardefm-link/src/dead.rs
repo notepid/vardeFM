@@ -50,6 +50,11 @@ pub(crate) struct Lifetime {
     pub(crate) extends: u32,
     /// Wait for the DiscAck after our Disc.
     pub(crate) disc_wait_s: f64,
+    /// Wait after the first Disc of our own before the second: time for a DiscAck only.
+    /// `disc_wait_s` allows for the peer's longest burst, and the retry of a peer whose
+    /// burst met our Disc comes after a wait of that kind: a second Disc then would meet
+    /// the retry too.
+    pub(crate) disc_again_s: f64,
     /// Wait after the peer's ConnectAck for its first burst, as a caller that takes the
     /// ConnectAck waits.
     pub(crate) peer_first_s: f64,
@@ -58,11 +63,20 @@ pub(crate) struct Lifetime {
 }
 
 /// Our own Disc for an entry, due from `at`. `held`: since when a busy channel has held
-/// it back; a clear channel resets it.
+/// it back; a clear channel resets it. `again`: if nothing of the entry is heard after
+/// it, one more goes. A quiet peer that missed the only Disc would stay in the session
+/// until its keepalive, and ignore a new call from us meanwhile.
 #[derive(Clone, Copy, Debug)]
 struct Own {
     at: f64,
     held: Option<f64>,
+    again: bool,
+}
+
+impl Own {
+    fn first(at: f64) -> Self {
+        Own { at, held: None, again: true }
+    }
 }
 
 struct Entry {
@@ -90,11 +104,13 @@ struct Entry {
     own: Option<Own>,
 }
 
-/// A burst of an entry on the air, and the wait that follows it.
+/// A burst of an entry on the air, and the wait that follows it. `again`: a second Disc
+/// of our own is due when the wait ends.
 #[derive(Clone, Copy, Debug)]
 struct OnAir {
     key: u32,
     wait: f64,
+    again: bool,
 }
 
 pub(crate) struct Dead {
@@ -174,7 +190,7 @@ impl Dead {
         }
         let mut on_air = None;
         match (end, s.phase) {
-            (End::Dropped, _) => e.own = Some(Own { at: now, held: Some(now) }),
+            (End::Dropped, _) => e.own = Some(Own { held: Some(now), ..Own::first(now) }),
             (End::Abort, phase) => {
                 // The session's next burst goes as the Disc, at its own time. If the peer
                 // has had a DISCONNECT's Disc, none of our own goes, but an answer due
@@ -198,7 +214,7 @@ impl Dead {
                     Phase::Respond { at, .. } if s.route.hops() == 0 => Some(at.min(now + RETRY_BACKOFF_S)),
                     Phase::Respond { at, .. } => Some(at),
                     Phase::Sending { .. } => {
-                        on_air = Some(OnAir { key, wait: after_tx_s });
+                        on_air = Some(OnAir { key, wait: after_tx_s, again: false });
                         Some(now)
                     }
                     Phase::Wait { deadline, recheck, .. } => {
@@ -209,7 +225,7 @@ impl Dead {
                 };
                 // None once the peer has closed, nor after DISCONNECT's Disc.
                 if e.answers == Answers::All && s.disc_tries == 0 {
-                    e.own = at.map(|at| Own { at, held: None });
+                    e.own = at.map(Own::first);
                 }
             }
             (End::Closed | End::Lost, _) => {}
@@ -236,7 +252,7 @@ impl Dead {
         e.wait_until = wait_until;
         let key = e.key;
         if let Some(wait) = on_air {
-            self.on_air = Some(OnAir { key, wait });
+            self.on_air = Some(OnAir { key, wait, again: false });
         }
     }
 
@@ -302,7 +318,7 @@ impl Dead {
         if h.kind == Kind::ConnectAck {
             let at = now + e.life.peer_first_s;
             e.until = e.until.max(at + self.turnaround_s);
-            e.own = Some(Own { at, held: None });
+            e.own = Some(Own::first(at));
             return true;
         }
         // The entry lasts until the answer's slot has passed.
@@ -332,8 +348,8 @@ impl Dead {
     ///
     /// An answer goes in its slot, busy channel or not, and is dropped once its slot has
     /// passed. Our own Disc goes once the channel is clear, no entry waits and no answer
-    /// is due; an answer Disc to its entry takes its place. It is dropped once a busy
-    /// channel has held it back for `busy_limit_s`, or with its entry.
+    /// is due; an answer Disc to its entry takes its place, and that of the second. It is
+    /// dropped once a busy channel has held it back for `busy_limit_s`, or with its entry.
     pub(crate) fn poll(&mut self, now: f64, busy: bool, live_quiet: bool) -> Option<Burst> {
         // A second burst would take `on_air` from the first, and its wait with it.
         debug_assert!(self.on_air.is_none(), "polled while an ended session's burst is on the air");
@@ -353,7 +369,7 @@ impl Dead {
                 0.0
             };
             let (key, header) = (e.key, Header { kind, ..e.disc });
-            return Some(self.send(key, header, wait));
+            return Some(self.send(key, header, wait, false));
         }
         let waits = self.entries.iter().any(|e| e.due.is_some()) || self.waits(now);
         let mut out = None;
@@ -362,18 +378,19 @@ impl Dead {
             if !busy {
                 own.held = None;
                 if !waits && live_quiet && out.is_none() {
+                    let wait = if own.again { e.life.disc_again_s } else { e.life.disc_wait_s };
+                    out = Some((e.key, e.disc, wait, own.again));
                     e.own = None;
-                    out = Some((e.key, e.disc, e.life.disc_wait_s));
                 }
             } else if now - *own.held.get_or_insert(now) > e.life.busy_limit_s {
                 e.own = None;
             }
         }
-        out.map(|(key, header, wait)| self.send(key, header, wait))
+        out.map(|(key, header, wait, again)| self.send(key, header, wait, again))
     }
 
-    fn send(&mut self, key: u32, header: Header, wait: f64) -> Burst {
-        self.on_air = Some(OnAir { key, wait });
+    fn send(&mut self, key: u32, header: Header, wait: f64, again: bool) -> Burst {
+        self.on_air = Some(OnAir { key, wait, again });
         Burst { header, payload: Vec::new() }
     }
 
@@ -382,7 +399,12 @@ impl Dead {
     pub(crate) fn tx_done(&mut self, now: f64) -> bool {
         let Some(a) = self.on_air.take() else { return false };
         match self.entries.iter_mut().find(|e| e.key == a.key) {
-            Some(e) => e.wait_until = e.wait_until.max(now + a.wait),
+            Some(e) => {
+                e.wait_until = e.wait_until.max(now + a.wait);
+                if a.again {
+                    e.own = Some(Own { at: now + a.wait, held: None, again: false });
+                }
+            }
             None => self.gone_wait = self.gone_wait.max(now + a.wait),
         }
         true
@@ -427,6 +449,7 @@ mod tests {
             retries_s: 50.0,
             extends: 3,
             disc_wait_s: 1.2,
+            disc_again_s: 1.2,
             peer_first_s: 1.2,
             busy_limit_s: 60.0,
         };

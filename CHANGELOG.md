@@ -67,12 +67,14 @@ sooner), and the `Disc`s after a session ends.
 - **ABORT no longer holds the station.** In 0.3.3 an aborting station repeated its `Disc`
   up to 4 times, until a deadline from the ABORT (the busy timeout, or longer if the 4
   `Disc`s needed it), and meanwhile ignored incoming calls (#84) and held back a `CONNECT`
-  (#85). Now ABORT ends the session at once and sends one `Disc`: in the answer slot after
+  (#85). Now ABORT ends the session at once and sends its `Disc`: in the answer slot after
   the peer's next burst, or else on a clear channel, giving way to a busy channel up to
-  the busy timeout. A `CONNECT`, or a call from another station, starts at once, and once
-  a session was aborted a `ConnectReq` waits only for the `Disc` and its `DiscAck` (the
-  `Disc`'s answer wait, again after each burst of a peer that cannot hear us, until it
-  gives up); that wait on a clear channel does not count toward the busy timeout. A
+  the busy timeout. If nothing of the session is heard after that `Disc`, one more goes
+  after the time a `DiscAck` takes, so that a quiet peer that missed the first does not
+  stay in the session and ignore a new call. A `CONNECT`, or a call from another station,
+  starts at once, and once a session was aborted a `ConnectReq` waits only for the
+  `Disc`s and their `DiscAck` (each `Disc`'s answer wait, again after each burst of a peer
+  that cannot hear us, until it gives up); that wait on a clear channel does not count toward the busy timeout. A
   carrier that lasts the busy timeout now fails that `CONNECT` (DISCONNECTED), as for any
   call; in 0.3.3 the `CONNECT` waited for the abort's deadline and then started. (#58,
   #84, #85)
@@ -92,7 +94,7 @@ sooner), and the `Disc`s after a session ends.
 - **A connect attempt that ABORT, DISCONNECT or the busy timeout ends** closes a called
   station that answered it, instead of leaving it connected until its link-lost timeout.
   After a late `ConnectAck` the station lets the called station speak first, answers its
-  burst with a `Disc`, and sends a `Disc` anyway if none comes. A `CONNECT` made
+  burst with a `Disc`, and sends a `Disc` anyway if none comes, twice if it gets no answer. A `CONNECT` made
   meanwhile waits for this too. (#86)
 - `Receiver::push` and `Station::rx_audio` return `Vec<RxEvent>`, a burst or a
   miss each, instead of `Vec<RxBurst>`. `RxEvent::burst` and `RxEvent::into_burst`
