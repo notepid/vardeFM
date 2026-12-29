@@ -1,5 +1,6 @@
 //! Transmit: which burst goes out when, and what follows once it has been sent.
 
+use super::digi::REPEAT_DELAY_S;
 use super::wire::calls_payload;
 use super::{
     Link, Phase, Route, State, TxInfo, Wait, WaitReason, BUSY_RECHECK_S, CONNECT_JITTER_S, MAX_DISC_TRIES,
@@ -57,7 +58,7 @@ impl Link {
             },
             _ => return false,
         };
-        let repeat = self.max_burst_s + self.cfg.turnaround_s + self.cfg.hop_margin_s;
+        let repeat = self.max_burst_s + REPEAT_DELAY_S + self.cfg.hop_margin_s;
         since < until && now - since <= self.max_burst_s + hops as f64 * repeat
     }
 
@@ -335,7 +336,7 @@ impl Link {
             State::Connected(s) | State::Aborting(s) => {
                 // Time for every digipeater to repeat our ConnectAck.
                 let hops = s.route.hops() as f64;
-                let echo = hops * (connect_s + self.cfg.turnaround_s + self.cfg.hop_margin_s);
+                let echo = hops * (connect_s + REPEAT_DELAY_S + self.cfg.hop_margin_s);
                 // A burst we started ourselves, or a retry, may have met one of the peer's.
                 // Not a Disc: the digipeaters forget a session soon after its DiscAck, so
                 // a Disc resent much later would no longer be repeated. A Disc and the

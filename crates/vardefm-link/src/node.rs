@@ -3,6 +3,7 @@
 //! The radio's side of a [`Link`] (bursts heard, bursts to send) can only be reached
 //! through a [`Node`], so a station cannot drive its link past the digipeater.
 
+use crate::digi::REPEAT_DELAY_S;
 use crate::{Digipeater, Link};
 use vardefm_modem::{Burst, RxBurst};
 
@@ -22,8 +23,7 @@ impl Node {
     /// Repeat the bursts of sessions routed through any of `calls` (none: off).
     /// Works alongside the link's own sessions.
     pub fn set_digi(&mut self, calls: &[String]) {
-        let turnaround_s = self.link.config().turnaround_s;
-        self.digi = (!calls.is_empty()).then(|| Digipeater::new(calls, turnaround_s));
+        self.digi = (!calls.is_empty()).then(|| Digipeater::new(calls, REPEAT_DELAY_S));
     }
 
     /// Bursts repeated so far.
@@ -31,7 +31,10 @@ impl Node {
         self.digi.as_ref().map_or(0, |d| d.repeated())
     }
 
-    /// Handle a decoded burst.
+    /// Handle a decoded burst. It must not overlap a transmission of ours, not even in part:
+    /// two stations that call each other could then both answer, and both sessions would be
+    /// dead. So drop what the receiver has when a transmission starts, as the engine's
+    /// `Station` does.
     pub fn on_burst(&mut self, now: f64, rx: &RxBurst) {
         self.link.on_burst(now, rx);
         if let Some(d) = &mut self.digi {

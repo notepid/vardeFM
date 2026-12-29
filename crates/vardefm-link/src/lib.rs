@@ -9,7 +9,8 @@
 //! # Protocol summary
 //! - **Connect:** the caller sends `ConnectReq` (session id + call signs) and the
 //!   called station answers `ConnectAck`. Requests are retried
-//!   `connect_attempts` times.
+//!   `connect_attempts` times. A calling station that listens answers a request from
+//!   the station it is calling, over the same path, and its own call ends.
 //! - **Data:** a byte stream in each direction, numbered by byte offset. Each
 //!   payload codeword carries one segment: `offset (24 bits) | length (8 bits) | data`.
 //! - **Acknowledgements:** every burst carries `ack_offset`, the next byte expected
@@ -135,8 +136,8 @@ pub struct LinkConfig {
     /// Level used until the peer asks for another.
     pub start_level: u8,
     pub max_level: u8,
-    /// Extra wait per digipeater hop, beyond airtime and turnaround: a digipeater's
-    /// decoding time and the delay before its transmitter is up. From 0 to
+    /// Extra wait per digipeater hop, beyond airtime and the digipeater's fixed
+    /// 0.2 s wait: its decoding time and the delay before its transmitter is up. From 0 to
     /// [`MAX_HOP_MARGIN_S`].
     pub hop_margin_s: f64,
     /// Give up once a busy channel has held back a burst we want to start (a connect
@@ -379,7 +380,8 @@ impl Closed {
 }
 
 /// A call the host aborted: until `until`, the end of the call window, the caller may
-/// still be retrying its ConnectReq, and that is not taken as a new call.
+/// still be retrying its ConnectReq, and that is not taken as a new call, except while we
+/// are calling that station ourselves (see `Link::on_connect_req`).
 struct Refused {
     call: Closed,
     until: f64,

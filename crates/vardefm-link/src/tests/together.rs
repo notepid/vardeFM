@@ -79,12 +79,9 @@ fn trial_with(
     net.key_up_s = key_up_s;
     net.tail_s = tail_s;
     net.burst_loss = burst_loss;
-    // Nearby seeds give this generator nearly the same first numbers, and the channel has
-    // drawn only a few so far: without this, a burst is lost in every trial or in none.
-    net.rng = Prng::new((seed + 1).wrapping_mul(0x9e37_79b9));
-    for _ in 0..32 {
-        net.rng.next_u32();
-    }
+    // The channel has drawn only a few numbers so far: with nearby seeds, a burst is lost
+    // in every trial or in none.
+    net.rng = spread(seed);
     let mut want = Vec::new();
     for &s in senders.iter().chain(third.then_some(&2)) {
         let d = data(bytes[s], seed + s as u32);
@@ -103,8 +100,18 @@ fn trial_with(
     Outcome { dropped: lost(&net), first, done: net.now - from, retries }
 }
 
+/// A generator for `seed` whose first numbers are unrelated to those for nearby seeds.
+/// `Prng::new` gives nearby seeds nearly the same first numbers.
+pub(super) fn spread(seed: u32) -> Prng {
+    let mut rng = Prng::new((seed + 1).wrapping_mul(0x9e37_79b9));
+    for _ in 0..32 {
+        rng.next_u32();
+    }
+    rng
+}
+
 /// One trial for each of `seeds` seeds, in seed order, run on every core.
-fn trials(seeds: u32, trial: impl Fn(u32) -> Outcome + Sync) -> Vec<Outcome> {
+pub(super) fn trials<T: Send>(seeds: u32, trial: impl Fn(u32) -> T + Sync) -> Vec<T> {
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get() as u32);
     let trial = &trial;
     std::thread::scope(|scope| {

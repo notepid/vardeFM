@@ -256,13 +256,40 @@ and checked by the `fer_gate` test. That file is the reference; roughly, the poi
   back while the channel is busy, rechecked every 0.3 s. It also answers a repeated
   `ConnectReq` with its `ConnectAck`, but only one that names its caller, itself and its
   path: another is a different caller's that happens to use the same session id.
+- **Crossed calls:** two stations may call each other before either has decoded the
+  other's `ConnectReq`. A caller with `LISTEN ON` that decodes a `ConnectReq` from the
+  station it is calling, addressed to the call sign it is calling from and over the same
+  path (both direct, or the same digipeaters in the opposite order), answers it like any
+  other call: with a `ConnectAck` as the called station, under the session id of that
+  request. Its own call ends there. There is no tie-break between the two calls, as
+  neither station can know what the other has decoded. Up to 0.3.3 a calling station
+  ignores the request, and two such stations both give up; it is enough that one of the
+  two has this rule.
+  - The two stations must not both answer, as neither would be left calling. So a
+    station must ignore a request that overlaps its own `ConnectReq`, even in part: the
+    other may decode and answer that one. A station that does not receive while it
+    transmits, and drops a request it is still decoding when it keys up, does so by
+    itself. Through digipeaters, what prevents it is that each repeats a request before
+    it can receive a whole second one (section 3.4).
+  - A station that calls its own call sign through a digipeater ignores the repeat of its
+    own request.
+  - With `LISTEN OFF` a station ignores the request and keeps calling, as its host may
+    hang up on a session it did not start. The other answers if it has `LISTEN ON`; if
+    neither has, both calls fail. Pat's driver, from its source, does hang up.
+  - Over different paths both keep calling. A request heard on one path does not show
+    that the answer would get back on it. A call can still come up once the other
+    station has given up its own, if that station has `LISTEN ON`.
+  - One request must get through first: calls that start before either station hears the
+    other key up collide, and as retries differ by at most 0.5 s they may collide until
+    both give up. Through digipeaters, where the two do not hear each other at all, that
+    takes in calls further apart.
 - **Mixed versions:** a 0.3.0 to 0.3.2 station as the caller connects on the called
   station's first Data burst too. As the called station it does not resend its `ConnectAck`
   unprompted, so a caller of this version that missed it recovers only if a later
   `ConnectReq` gets through, and gives up more often on a lossy channel.
 - **Turns:** the called station may send first right after `ConnectAck`; the caller
   waits one response period for it.
-- Bursts with a different session id are ignored.
+- Bursts with a different session id are ignored, except a crossed `ConnectReq` (above).
 
 ### 3.2 Data transfer
 - Each direction is a byte stream numbered by offset. A payload codeword carries one
@@ -379,11 +406,12 @@ and checked by the `fer_gate` test. That file is the reference; roughly, the poi
   was waiting, it starts at the deadline instead, and no `Disc` is sent.
 
   A called station that aborts before its `ConnectAck` has gone out sends no `Disc`,
-  because the caller has never heard it. After the ABORT it ignores the caller's
-  retries of that call (same caller, call sign, route and session id, within the
-  caller's call window). Any other call connects, including a new call from the same
-  caller with a new id. If it aborts two calls within one window, only the later one's
-  retries are ignored.
+  because the caller has never heard it. After the ABORT it ignores the caller's retries
+  of that call (same caller, call sign, route and session id, within the caller's call
+  window), except while it is calling that station itself: a retry is then a crossed
+  call (section 3.1). Any other call connects, including a new call from the same caller
+  with a new id. If it aborts two calls within one window, only the later one's retries
+  are ignored.
 
   Peer data received after the ABORT is neither delivered nor acknowledged. The
   `Disc`'s ack offset covers only what reached the host before the ABORT, and its
@@ -436,7 +464,8 @@ not on-air compatible with VARA FM digipeaters.
   It sends the burst again 0.2 s after it ends, at the same level, with the route field
   plus one and every other field unchanged, whether or not the channel is busy. A
   digipeater with a session of its own sends repeats first, and starts no burst of its
-  own while a repeat is waiting for its 0.2 s. A path
+  own while a repeat is waiting for its 0.2 s. That wait must be shorter than a connect
+  burst (section 3.1, crossed calls). A path
   may name one station more than once (the same call twice, or two calls of one
   station). It never hears its own repeat, so when it holds the next positions in a row
   it passes them all in one repeat, adding one to the route field for each.
@@ -518,9 +547,9 @@ Each command gets `OK`, or `WRONG` if it is invalid.
 ### 4.2 Modem → host
 | Line | When |
 |---|---|
-| `CONNECTED <source> <destination> NARROW` (or `WIDE`) | Session up. `source` is the calling station. |
-| `DISCONNECTED` | Session closed for any reason: DISCONNECT, ABORT, peer closed, link lost, or connect failed. |
-| `PENDING` | Called side: a connect request for us arrived (followed by `CONNECTED`). |
+| `CONNECTED <source> <destination> NARROW` (or `WIDE`) | Session up. `source` is the calling station, which can be the target of our own `CONNECT` (section 4.4). |
+| `DISCONNECTED` | Session closed for any reason: DISCONNECT, ABORT, peer closed, link lost, connect failed, or our own call ended by a call from its target (section 4.4). |
+| `PENDING` | Called side: a connect request for us arrived (followed by `CONNECTED`). Can follow our own `CONNECT` (section 4.4). |
 | `CANCELPENDING` | Reserved; not sent yet. |
 | `BUFFER <n>` | Bytes queued and not yet acknowledged. Sent after every read from the data port (even if *n* is unchanged), and whenever acknowledgements change *n*, down to `BUFFER 0`. A report that follows a write therefore already counts that write. |
 | `PTT ON` / `PTT OFF` | Transmitter keyed / released. |
@@ -552,6 +581,16 @@ travel on different sockets.
   own connect or session timeouts may need raising, most of all for two digipeaters.
 - `CONNECTED` always ends with `NARROW` or `WIDE`, like VARA FM's bandwidth field
   (the VARA document's example is `CONNECTED EA5HVK-7 EB1MS-3 WIDE`).
+- With `LISTEN ON`, a `CONNECT` can end in a session that the other station called
+  (section 3.1, crossed calls): `DISCONNECTED` for the host's own call, then `PENDING`,
+  then `CONNECTED` with the target as `source`. The host must keep listening after that
+  `DISCONNECTED`, and take its role from the order in `CONNECTED`. What real VARA does
+  here is unverified. The `DISCONNECTED` is there for Pat. Without it, Pat 1.1.0 gives the
+  session to both its dialer and its listener. If the dialer comes first, both ends wait
+  for the other to start, and the keepalives hold the session up until a host ends it.
+- Pat 1.1.0 drops a call that comes in while it waits for a clear channel to make its own:
+  it goes on to dial during the new session, and then hangs up. It has not sent `CONNECT`
+  when the call comes in, so to VardeFM this is an ordinary incoming call.
 - `LISTEN ON/OFF` does not drop an active session (VARA's document says it does).
 - After `ABORT`, `DISCONNECTED` is always sent (Pat notes that VARA sometimes omits it).
 - `DISCONNECT` or `ABORT` with no session gives `OK` and nothing else.

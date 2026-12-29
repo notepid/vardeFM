@@ -264,16 +264,21 @@ mod tests {
             .collect()
     }
 
-    /// Silence, then a burst from another station starting at `BURST_AT`, then
-    /// silence; whole chunks.
+    /// A burst from another station, laid out by [`air_with`].
     fn air() -> Vec<f32> {
         let other = Modem::new(params(), 0.15);
         let level = 2;
         let header = Header { kind: Kind::Data, session: 0x33, level, ncw: 1, ..Header::default() };
         let burst = other.modulate(&Burst { header, payload: vec![vec![0x5a; Modem::payload_bytes(level)]] });
+        air_with(&burst, 300)
+    }
+
+    /// Silence, then `burst` starting at `BURST_AT`, then at least `tail` chunks of
+    /// silence; whole chunks.
+    fn air_with(burst: &[f32], tail: usize) -> Vec<f32> {
         let mut air = vec![0.0f32; BURST_AT];
-        air.extend(&burst);
-        air.resize(air.len().div_ceil(CHUNK) * CHUNK + 300 * CHUNK, 0.0);
+        air.extend(burst);
+        air.resize((air.len().div_ceil(CHUNK) + tail) * CHUNK, 0.0);
         air
     }
 
@@ -336,6 +341,177 @@ mod tests {
         assert_eq!(st.link_view().state, vardefm_link::LinkState::Connecting);
     }
 
+    /// A request heard in part before we key up is lost, even if the rest is heard after
+    /// our own burst. So a station cannot decode a call from the station it is calling
+    /// while its own request is on the air (PROTOCOL.md 3.1, crossed calls). What we send
+    /// here is a digipeater repeat, as that goes out on a busy channel too: when we key up
+    /// then does not depend on how soon the busy detector hears the request.
+    #[test]
+    fn transmitting_drops_a_half_received_request() {
+        let request = |connect: &str| {
+            let mut caller = station();
+            caller.host_line(0.0, connect);
+            caller.poll_tx(0.0).expect("a call is sent at once").audio
+        };
+        let call = request("CONNECT LA2BBB LA1AAA");
+        let key_up = (BURST_AT + call.len() / 2) / CHUNK;
+        let air = air_with(&call, 30);
+        let mut routed = request("CONNECT LA5CCC LA6FFF VIA LA3DDD");
+        routed.resize(routed.len() + 30 * CHUNK, 0.0);
+        let events = Receiver::new(station().modem().clone()).push(&routed);
+        let routed = events.iter().find_map(RxEvent::burst).expect("the routed request does not decode");
+        // Whether we answer the call, with or without a repeat halfway through it.
+        let answers = |repeat: bool| {
+            let mut st = station();
+            st.set_digi(&["LA3DDD".to_string()]);
+            st.host_line(0.0, "MYCALL LA1AAA");
+            st.host_line(0.0, "LISTEN ON");
+            for (step, chunk) in air.chunks(CHUNK).enumerate() {
+                let now = step as f64 * 0.01;
+                if repeat && step == key_up {
+                    // Heard long enough ago for the repeat to be due.
+                    st.node.on_burst(now - 1.0, routed);
+                    assert!(st.poll_tx(now).is_some_and(|tx| tx.repeat), "did not key up");
+                    st.tx_done(now);
+                }
+                st.rx_audio(now, chunk);
+            }
+            lines(&mut st).iter().any(|l| l.starts_with("CONNECTED"))
+        };
+        assert!(answers(false), "the call does not decode");
+        assert!(!answers(true), "decoded a call across our own transmission");
+    }
+
+    /// A burst that a station of a [`Pair`] has just keyed up.
+    struct Keyed {
+        from: usize,
+        /// Its first sample, and the sample just past its audio.
+        start: usize,
+        end: usize,
+        header: Header,
+    }
+
+    /// Two stations, A (LA1AAA) and B (LA2BBB), that hear each other's audio unchanged, on
+    /// one sample clock.
+    struct Pair {
+        st: [Station; 2],
+        /// Per station: the audio on the air and the sample it started at.
+        tx: [Option<(Vec<f32>, usize)>; 2],
+        /// How long PTT stays on after the audio, in samples.
+        tail: usize,
+        fs: f64,
+        t: usize,
+    }
+
+    impl Pair {
+        fn new(params: OfdmParams) -> Self {
+            let fs = params.fs as f64;
+            let modem = Arc::new(Modem::new(params, 0.15));
+            let mut st =
+                [("A", 1), ("B", 2)].map(|(name, seed)| Station::new(name, modem.clone(), LinkConfig::default(), seed));
+            st[0].host_line(0.0, "MYCALL LA1AAA");
+            st[1].host_line(0.0, "MYCALL LA2BBB");
+            let tail = (crate::EngineConfig::default().txtail_s as f64 * fs) as usize;
+            Self { st, tx: [None, None], tail, fs, t: 0 }
+        }
+
+        fn now(&self) -> f64 {
+            self.t as f64 / self.fs
+        }
+
+        fn host_line(&mut self, i: usize, line: &str) {
+            let now = self.now();
+            self.st[i].host_line(now, line);
+        }
+
+        /// Advances one chunk. Returns the bursts keyed up at its end, A's first.
+        fn step(&mut self) -> Vec<Keyed> {
+            let t = self.t;
+            self.t += CHUNK;
+            let now = self.now();
+            for i in 0..2 {
+                let mut heard = [0.0f32; CHUNK];
+                if let Some((audio, start)) = &self.tx[1 - i] {
+                    for (k, x) in heard.iter_mut().enumerate() {
+                        *x = (t + k).checked_sub(*start).and_then(|j| audio.get(j)).copied().unwrap_or(0.0);
+                    }
+                }
+                self.st[i].rx_audio(now, &heard);
+            }
+            let mut keyed = Vec::new();
+            for i in 0..2 {
+                if self.tx[i].as_ref().is_some_and(|(audio, start)| self.t >= start + audio.len() + self.tail) {
+                    self.st[i].tx_done(now);
+                    self.tx[i] = None;
+                }
+                if self.tx[i].is_none() {
+                    if let Some(x) = self.st[i].poll_tx(now) {
+                        keyed.push(Keyed { from: i, start: self.t, end: self.t + x.audio.len(), header: x.header });
+                        self.tx[i] = Some((x.audio, self.t));
+                    }
+                }
+            }
+            keyed
+        }
+    }
+
+    /// The second station's host calls while the first one's request is on the air. The
+    /// second answers that request, its host is told that its own call has ended, and data
+    /// passes both ways.
+    #[test]
+    fn crossed_calls_end_in_one_session() {
+        for (params, first) in
+            [(OfdmParams::narrow(), 0), (OfdmParams::narrow(), 1), (OfdmParams::wide(), 0), (OfdmParams::wide(), 1)]
+        {
+            let at = format!("{}, station {first} first", params.name);
+            let bandwidth = params.name.to_uppercase();
+            let second = 1 - first;
+            let calls = ["LA1AAA LA2BBB", "LA2BBB LA1AAA"];
+            let mut pair = Pair::new(params);
+            for i in [0, 1] {
+                pair.host_line(i, "LISTEN ON");
+            }
+            pair.host_line(first, &format!("CONNECT {}", calls[first]));
+            while pair.now() < 0.5 {
+                pair.step();
+            }
+            assert!(pair.tx[first].is_some(), "{at}: the first request is not on the air");
+            pair.host_line(second, &format!("CONNECT {}", calls[second]));
+            // Per station: what its host was told about calls, and the data it got.
+            let (mut told, mut got) = ([Vec::new(), Vec::new()], [Vec::new(), Vec::new()]);
+            let sent = [[0x5a; 100], [0xa5; 100]];
+            let mut closing = false;
+            let ended = |told: &[Vec<String>; 2]| told.iter().all(|l| l.last().is_some_and(|l| l == "DISCONNECTED"));
+            while !(closing && ended(&told)) {
+                assert!(pair.now() < 60.0, "{at}: not over, hosts told {told:?}");
+                pair.step();
+                for i in [0, 1] {
+                    for o in pair.st[i].take_output() {
+                        match o {
+                            HostOut::Data(d) => got[i].extend(d),
+                            HostOut::Line(l) => {
+                                if l.starts_with("CONNECTED") {
+                                    pair.st[i].host_data(&sent[i]);
+                                }
+                                if ["CONNECTED", "DISCONNECTED", "PENDING"].iter().any(|p| l.starts_with(p)) {
+                                    told[i].push(l);
+                                }
+                            }
+                        }
+                    }
+                }
+                if !closing && got.iter().all(|d| d.len() == 100) {
+                    pair.host_line(first, "DISCONNECT");
+                    closing = true;
+                }
+            }
+            let connected = format!("CONNECTED {} {bandwidth}", calls[first]);
+            assert_eq!(told[first], [connected.as_str(), "DISCONNECTED"], "{at}");
+            assert_eq!(told[second], ["DISCONNECTED", "PENDING", connected.as_str(), "DISCONNECTED"], "{at}");
+            assert!(got[0] == sent[1] && got[1] == sent[0], "{at}: wrong data");
+        }
+    }
+
     /// Two stations connect, send data and disconnect, on one sample clock. An answer
     /// (to a ConnectReq, to a burst with data, to a Disc) keys up `turnaround_s` after
     /// the burst it answers was decoded, and a burst is decoded at most ncp/2 before its
@@ -354,70 +530,40 @@ mod tests {
             let mode = params.name;
             let fs = params.fs as f64;
             let answer_gap_s = link.turnaround_s - (params.ncp / 2) as f64 / fs;
-            let modem = Arc::new(Modem::new(params, 0.15));
-            let mut st =
-                [Station::new("A", modem.clone(), link.clone(), 1), Station::new("B", modem.clone(), link.clone(), 2)];
-            st[0].host_line(0.0, "MYCALL LA1AAA");
-            st[1].host_line(0.0, "MYCALL LA2BBB");
-            st[1].host_line(0.0, "LISTEN ON");
-            st[0].host_line(0.0, "CONNECT LA1AAA LA2BBB");
-            let tail = (txtail_s * fs) as usize;
-            // Per station: the audio on the air and the sample it started at.
-            let mut tx: [Option<(Vec<f32>, usize)>; 2] = [None, None];
+            let mut pair = Pair::new(params);
+            pair.host_line(1, "LISTEN ON");
+            pair.host_line(0, "CONNECT LA1AAA LA2BBB");
             // Per station: the sample just past its last burst's audio.
             let mut last_end: [Option<(usize, Header)>; 2] = [None, None];
             // Each reply: the header of the burst it answers, and the gap in seconds.
             let mut gaps: Vec<(Header, f64)> = Vec::new();
             let (mut delivered, mut closing, mut closed) = (Vec::new(), false, false);
-            let mut t = 0;
             while !closed {
-                assert!(t < 60 * fs as usize, "{mode}: session not closed, gaps {gaps:?}");
+                assert!(pair.now() < 60.0, "{mode}: session not closed, gaps {gaps:?}");
                 if delivered.len() == 100 && !closing {
-                    st[0].host_line(t as f64 / fs, "DISCONNECT");
+                    pair.host_line(0, "DISCONNECT");
                     closing = true;
                 }
-                let now = (t + CHUNK) as f64 / fs;
-                for i in 0..2 {
-                    let mut heard = [0.0f32; CHUNK];
-                    if let Some((audio, start)) = &tx[1 - i] {
-                        for (k, x) in heard.iter_mut().enumerate() {
-                            *x = (t + k).checked_sub(*start).and_then(|j| audio.get(j)).copied().unwrap_or(0.0);
-                        }
+                for k in pair.step() {
+                    // A reply: the other station's last burst ended after ours.
+                    let own = last_end[k.from].map(|(end, _)| end);
+                    if let Some((other, h)) = last_end[1 - k.from].filter(|&(e, _)| own.is_none_or(|own| e > own)) {
+                        gaps.push((h, (k.start - other) as f64 / fs));
                     }
-                    st[i].rx_audio(now, &heard);
+                    last_end[k.from] = Some((k.end, k.header));
                 }
                 for i in 0..2 {
-                    if let Some((audio, start)) = &tx[i] {
-                        if t + CHUNK >= start + audio.len() + tail {
-                            st[i].tx_done(now);
-                            tx[i] = None;
-                        }
-                    }
-                    if tx[i].is_none() {
-                        if let Some(x) = st[i].poll_tx(now) {
-                            let start = t + CHUNK;
-                            // A reply: the other station's last burst ended after ours.
-                            if let Some((other, h)) =
-                                last_end[1 - i].filter(|&(e, _)| last_end[i].is_none_or(|(own, _)| e > own))
-                            {
-                                gaps.push((h, (start - other) as f64 / fs));
-                            }
-                            last_end[i] = Some((start + x.audio.len(), x.header));
-                            tx[i] = Some((x.audio, start));
-                        }
-                    }
-                }
-                for i in 0..2 {
-                    for o in st[i].take_output() {
+                    for o in pair.st[i].take_output() {
                         match o {
-                            HostOut::Line(l) if i == 0 && l.starts_with("CONNECTED") => st[0].host_data(&[0x5a; 100]),
+                            HostOut::Line(l) if i == 0 && l.starts_with("CONNECTED") => {
+                                pair.st[0].host_data(&[0x5a; 100])
+                            }
                             HostOut::Line(l) if i == 0 && l == "DISCONNECTED" => closed = true,
                             HostOut::Data(d) if i == 1 => delivered.extend(d),
                             _ => {}
                         }
                     }
                 }
-                t += CHUNK;
             }
             let answered = |h: &Header| h.ncw > 0 || h.kind == Kind::Disc;
             // Bursts with codewords and header-only bursts are decoded on different paths.

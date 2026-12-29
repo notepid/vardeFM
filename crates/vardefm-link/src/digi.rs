@@ -19,6 +19,12 @@ use super::wire::{parse_calls_payload, void_codeword};
 use std::collections::HashMap;
 use vardefm_modem::{Burst, Kind, RxBurst};
 
+/// A digipeater repeats a burst this long after it ends (PROTOCOL.md 3.4). Not a setting:
+/// it must stay well below a connect burst. A digipeater that waits longer can take in the
+/// requests of two stations that call each other before it repeats either. Both stations
+/// then answer, and both sessions are dead.
+pub(crate) const REPEAT_DELAY_S: f64 = 0.2;
+
 // The three lifetimes below must outlast the end stations' timers at the largest hop
 // margin (`MAX_HOP_MARGIN_S`); `lifetimes_outlast_the_end_stations_timers` checks them
 // against the link's own waits.
@@ -477,6 +483,27 @@ mod tests {
         assert!(repeat(&mut d, t, &rx(Kind::Data, 7, false, 0, vec![])).is_some(), "the new session is live");
     }
 
+    /// Otherwise a digipeater can take in two requests before it repeats either, and two
+    /// stations that call each other through it can both answer.
+    #[test]
+    fn a_repeat_starts_before_another_request_can_be_received() {
+        for params in [OfdmParams::narrow(), OfdmParams::wide()] {
+            let connect_s = Modem::new(params, 0.0).burst_seconds(0, 1) as f64;
+            assert!(REPEAT_DELAY_S < connect_s, "a connect burst lasts {connect_s:.2} s");
+        }
+    }
+
+    /// `turnaround_s` is the end station's own gap; a digipeater does not know it.
+    #[test]
+    fn hop_timers_do_not_follow_the_end_stations_turnaround() {
+        let modem = Arc::new(Modem::new(OfdmParams::narrow(), 0.1));
+        let [none, long] = [0.0, 5.0].map(|turnaround_s| {
+            let link = Link::new(modem.clone(), LinkConfig { turnaround_s, ..LinkConfig::default() }, 1);
+            (link.relay_s(2, 1.0, 1.0), link.retry_wait(2, false, 1.0))
+        });
+        assert_eq!(none, long);
+    }
+
     #[test]
     fn lifetimes_outlast_the_end_stations_timers() {
         for params in [OfdmParams::narrow(), OfdmParams::wide()] {
@@ -493,7 +520,7 @@ mod tests {
                 assert!(UNCONFIRMED_EXPIRY_S > 2.0 * attempt, "{what}: {attempt:.1} s per attempt");
                 // Quiet: the called station probes last, 1.5 keepalives after it last
                 // heard the caller, whose burst passed us up to a path's length earlier.
-                let path = n as f64 * (link.max_burst_s + cfg.turnaround_s + cfg.hop_margin_s);
+                let path = n as f64 * (link.max_burst_s + REPEAT_DELAY_S + cfg.hop_margin_s);
                 let quiet = 1.5 * link.keepalive_s(n) + RETRY_BACKOFF_S + path;
                 assert!(IDLE_EXPIRY_S > quiet, "{what}: quiet for {quiet:.1} s");
                 // Closing: the DiscAck is lost after us, and the Disc comes again. At the
