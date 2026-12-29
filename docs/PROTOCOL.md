@@ -546,7 +546,7 @@ Each command gets `OK`, or `WRONG` if it is invalid.
 |---|---|
 | `CONNECTED <source> <destination> NARROW` (or `WIDE`) | Session up. `source` is the calling station: after our own `CONNECT`, the target if we answered its call to us instead (section 3.1). The host then has the called station's role. |
 | `DISCONNECTED` | Session closed for any reason: DISCONNECT, ABORT, peer closed, link lost, or connect failed. Also sent when a host's own call ends because the station it called was calling too (section 4.4). |
-| `PENDING` | Called side: a connect request for us arrived (followed by `CONNECTED`). Also after our own `CONNECT`, if we answered a call from its target instead (section 3.1). |
+| `PENDING` | Called side: a connect request for us arrived (followed by `CONNECTED`). Also after the `DISCONNECTED` for our own `CONNECT`, if we answered a call from its target instead (section 4.4). |
 | `CANCELPENDING` | Reserved; not sent yet. |
 | `BUFFER <n>` | Bytes queued and not yet acknowledged. Sent after every read from the data port (even if *n* is unchanged), and whenever acknowledgements change *n*, down to `BUFFER 0`. A report that follows a write therefore already counts that write. |
 | `PTT ON` / `PTT OFF` | Transmitter keyed / released. |

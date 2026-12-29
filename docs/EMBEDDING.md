@@ -108,7 +108,10 @@ audio callbacks only move samples:
   a callback (on `DISCONNECTED`, for example) it only marks the modem: no other
   callback fires after that, and the flush, the un-key and the free happen when the
   outer call returns. `ctx` must stay valid until then. Do not use the handle after
-  `vfm_free`.
+  `vfm_free`. With `LISTEN ON`, a `DISCONNECTED` while your `CONNECT` is pending may be
+  followed at once by `PENDING` and `CONNECTED`, for a call from the station you were
+  calling (section 4.4 of [PROTOCOL.md](PROTOCOL.md)). Freeing the modem on that
+  `DISCONNECTED` ends the new session.
 - **Panic.** A Rust panic is caught at the boundary: the modem flushes, calls
   `ptt(false)`, logs, and ignores later calls. It never unwinds into the host.
 

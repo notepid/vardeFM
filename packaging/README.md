@@ -253,10 +253,12 @@ in the program.
 - **HamBBS:** tested with VardeFM.
 - **Pat:** in Pat's configuration, set `"varafm": { "addr": "localhost:8300", "ptt_ctrl": false }`,
   then connect with `pat connect varafm:///<CALLSIGN>`.
-  Tested with Pat 1.1.0 over `sim-pair`, not over real radios. If you and the other
-  station call each other at the same moment, Pat may report "connect timeout" for your
-  call and then take the other's. If the other station's call comes in while Pat waits
-  for a clear channel, Pat drops it: call again.
+  Tested with Pat 1.1.0 over `sim-pair`, not over real radios. When Pat runs as
+  `pat http` or `pat interactive` and listens on `varafm`:
+  - If you and the other station call each other at the same moment, Pat may report
+    "connect timeout" for your call and then take the other's.
+  - If the other station's call comes in while Pat waits for a clear channel to make
+    yours, Pat drops it: call again.
 - **Winlink Express:** use a VARA FM session with the TNC address 127.0.0.1 and port 8300.
 
 Winlink Express uses the same interface as HamBBS, but it has not been tested with
