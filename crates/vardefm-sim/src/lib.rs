@@ -630,6 +630,10 @@ mod tests {
             (d.deviation_hz, d.if_bandwidth_hz, d.tx_emphasis_us, d.rx_emphasis_us),
             (1500.0, 11_000.0, None, None)
         );
+        // The audio path is what tells the data port from the mic path.
+        let wide = FmChannelConfig::wide();
+        assert_eq!((d.tx_band, d.rx_band, d.clip_level), (wide.tx_band, wide.rx_band, wide.clip_level));
+        assert_eq!((w.tx_band, w.rx_band, w.clip_level), (n.tx_band, n.rx_band, n.clip_level));
         // C/N0 is the CNR in the IF bandwidth plus 10 log10 of that bandwidth.
         let ten_k = FmChannelConfig { if_bandwidth_hz: 10_000.0, ..n };
         assert!((ten_k.cn0_db(0.0) - 40.0).abs() < 1e-4 && (ten_k.cn0_db(6.0) - 46.0).abs() < 1e-4);

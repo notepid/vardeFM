@@ -74,7 +74,11 @@
 //! unset, each mode runs on its own channel, the one the baseline holds; with it
 //! the sweep cannot write, and the gate refuses to run). The sweep gives each
 //! point also as C/N0 in dB-Hz, which compares channels at equal signal strength
-//! whatever their IF bandwidth.
+//! whatever their IF bandwidth. As on the modes' own channels, the points leave
+//! detection out, and on another channel detection can be what limits a burst:
+//! `narrow` on the flat data port decodes within about 1 dB of the mic path here,
+//! while the receiver finds its bursts only from about 6 dB higher (`level_table`,
+//! which runs the receiver, shows it).
 
 use super::*;
 use crate::detect_eval::{
@@ -933,4 +937,18 @@ fn a_channel_too_narrow_for_detection_is_an_error() {
     // The same case on the mode's own channel is found.
     let own = FmChannelConfig::by_name("wide").unwrap();
     assert!(Case::on_channel(&m, "wide", None, own, Target::Level(0)).is_ok());
+}
+
+/// A case runs on the channel it is given, not on the mode's own: at a CNR between
+/// the two points of `narrow` level 0, its codewords decode on the mic path of a
+/// radio set to 25 kHz and fail on the mode's own channel.
+#[test]
+fn a_case_runs_on_its_channel() {
+    let m = modem("narrow");
+    let rate = |name: Option<&str>, channel: FmChannelConfig| {
+        Case::on_channel(&m, "narrow", name, channel, Target::Level(0)).unwrap().rate(2.0, 0, 6)
+    };
+    let own = rate(None, FmChannelConfig::by_name("narrow").unwrap());
+    let wider = rate(Some("mic-25k"), FmChannelConfig::parse_channel("mic-25k").unwrap());
+    assert!(own > 0.8 && wider < 0.2, "CER at 2 dB CNR: own channel {own}, mic-25k {wider}");
 }

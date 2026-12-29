@@ -1,5 +1,6 @@
 //! Occupied bandwidth and adjacent-channel power of real bursts on the air, per
-//! mode, channel and level: whether a mode fits a 12.5 kHz or 25 kHz channel.
+//! mode, channel and level: whether a mode fits a 12.5 kHz channel, and how much
+//! of it lies outside a 25 kHz one.
 //!
 //! Each level is measured on its own bursts at its own drive (`Modem::tx_rms`),
 //! leader and preambles included, through the channel's transmitter
@@ -12,9 +13,9 @@
 //!   `ACP_BW_12K5_HZ` centred 12.5 kHz away, dBc. It is a rectangular band sum
 //!   of the spectrum of real bursts, not the standard's measuring-receiver filter
 //!   and test tone, so read it against the -60 dBc limit to a few dB, not finer.
-//!   The 25 kHz adjacent channel
-//!   (17 to 33 kHz away) lies beyond what the simulator's complex baseband holds
-//!   at 48 kHz, so for 25 kHz spacing only `out12k5` is given;
+//!   The 25 kHz adjacent channel (17 to 33 kHz away) lies beyond what the
+//!   simulator's complex baseband holds at 48 kHz, so for 25 kHz spacing only
+//!   `out12k5` is given; a transmitter run at a higher sample rate could give it;
 //! - `far`: the power further than `FAR_HZ` from the carrier, which shows whether
 //!   the complex baseband holds the signal; it must stay far below every figure
 //!   above.
@@ -45,6 +46,16 @@ const FAR_HZ: f32 = 20_000.0;
 const FAR_MARGIN_DB: f64 = 10.0;
 /// ... unless that figure is itself below this, where it no longer matters, dBc.
 const FAR_IRRELEVANT_DBC: f64 = -100.0;
+/// What `occupied_bandwidth` measured, for `presets_fit_or_spill_as_measured`:
+/// the 99 % occupied bandwidth of `narrow` on the mic path, Hz, and the
+/// adjacent-channel power for 12.5 kHz spacing of `narrow` on the mic path at the
+/// robust and at the fastest levels, of `narrow` on the data port at 2.5 kHz, and
+/// of `wide` on its own channel, dBc.
+const OBW_NARROW_HZ: f64 = 7_200.0;
+const ACP_MIC_ROBUST_DBC: f64 = -58.3;
+const ACP_MIC_FAST_DBC: f64 = -62.1;
+const ACP_DATA_DBC: f64 = -74.8;
+const ACP_WIDE_DBC: f64 = -34.4;
 /// Codewords per burst at most, to keep the run short.
 const CODEWORDS: usize = 8;
 
@@ -112,25 +123,28 @@ fn occupied_bandwidth() {
     println!("{bursts} bursts of up to {CODEWORDS} codewords per level, Welch {NFFT} points");
 }
 
-/// The spectrum claims behind docs/RADIO.md in CI, not only in the ignored runs:
-/// `narrow` on the mic path stays inside the 11.25 kHz authorised for 12.5 kHz
-/// equipment, `narrow` on the data port at 2.5 kHz stays under the -60 dBc
-/// adjacent-channel limit (measured -75 dBc), and `wide` on
-/// its own channel spills far over the -60 dBc adjacent-channel limit. By 99 %
-/// occupied bandwidth `wide` is only about 11 kHz, so the spill is the check that
-/// tells it does not fit 12.5 kHz.
+/// The spectrum figures behind docs/RADIO.md in CI, not only in the ignored
+/// runs, each within `tol` dB of what `occupied_bandwidth` measured: `narrow` on
+/// the mic path is about 7 kHz wide and sits at about the -60 dBc
+/// adjacent-channel limit, a little under it at the robust levels and over it at
+/// the fastest; on the data port at 2.5 kHz it clears the limit by about 15 dB;
+/// and `wide` on its own channel spills far over it. By 99 % occupied bandwidth
+/// `wide` is only about 11 kHz, so the spill is the check that tells it does not
+/// fit 12.5 kHz.
 #[test]
 fn presets_fit_or_spill_as_measured() {
-    let narrow = modem("narrow");
+    let near = |what: &str, got: f64, want: f64, tol: f64| {
+        assert!((got - want).abs() < tol, "{what}: {got:.1}, expected {want} within {tol}");
+    };
+    let (narrow, wide) = (modem("narrow"), modem("wide"));
+    let acp_of = |m: &Modem, spec: &str, level: u8| {
+        acp(&spectrum(m, &FmChannelConfig::parse_channel(spec).unwrap(), level, 1), 12_500.0, ACP_BW_12K5_HZ)
+    };
     let s = spectrum(&narrow, &FmChannelConfig::parse_channel("mic-12k5").unwrap(), 0, 1);
     let (lo, hi) = s.occupied(0.99);
-    assert!(hi - lo < 11_250.0, "narrow on mic-12k5: obw99 {:.0} Hz", hi - lo);
-    let a = acp(&s, 12_500.0, ACP_BW_12K5_HZ);
-    assert!(a < -55.0, "narrow on mic-12k5: ACP {a:.1} dBc, expected about -58");
-    let s = spectrum(&narrow, &FmChannelConfig::parse_channel("data-12k5:dev=2500").unwrap(), 0, 1);
-    let a = acp(&s, 12_500.0, ACP_BW_12K5_HZ);
-    assert!(a < -65.0, "narrow on data-12k5:dev=2500: ACP {a:.1} dBc, expected well under -60");
-    let s = spectrum(&modem("wide"), &FmChannelConfig::parse_channel("data-25k").unwrap(), 0, 1);
-    let a = acp(&s, 12_500.0, ACP_BW_12K5_HZ);
-    assert!(a > -60.0, "wide on data-25k: ACP {a:.1} dBc, expected over -60");
+    near("narrow on mic-12k5 L0: obw99, Hz", (hi - lo) as f64, OBW_NARROW_HZ, 400.0);
+    near("narrow on mic-12k5 L0: ACP, dBc", acp_of(&narrow, "mic-12k5", 0), ACP_MIC_ROBUST_DBC, 2.0);
+    near("narrow on mic-12k5 L5: ACP, dBc", acp_of(&narrow, "mic-12k5", 5), ACP_MIC_FAST_DBC, 2.0);
+    near("narrow on data-12k5:dev=2500 L0: ACP, dBc", acp_of(&narrow, "data-12k5:dev=2500", 0), ACP_DATA_DBC, 3.0);
+    near("wide on data-25k L0: ACP, dBc", acp_of(&wide, "data-25k", 0), ACP_WIDE_DBC, 3.0);
 }

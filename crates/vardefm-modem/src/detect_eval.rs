@@ -1725,3 +1725,20 @@ fn mcnemar_matches_known_values() {
     let p = mcnemar(1000, 1200);
     assert!(p > 1e-6 && p < 1e-4, "p {p}");
 }
+
+/// With no `CHANNELS` a mode runs on its own channel, unnamed; with some, on each
+/// of them under its name, whatever the mode.
+#[test]
+fn channels_for_gives_the_own_channel_or_the_listed_ones() {
+    let own = channels_for("wide", &[]);
+    assert_eq!(own.len(), 1);
+    assert!(own[0].0.is_none());
+    assert_eq!(own[0].1.deviation_hz, FmChannelConfig::by_name("wide").unwrap().deviation_hz);
+    assert_eq!(mode_on("wide", own[0].0.as_deref()), "wide");
+
+    let listed = ["mic-25k", "data-12k5:dev=2500"].map(|s| (s.to_string(), FmChannelConfig::parse_channel(s).unwrap()));
+    let on = channels_for("wide", &listed);
+    let names: Vec<_> = on.iter().map(|(n, _)| mode_on("wide", n.as_deref())).collect();
+    assert_eq!(names, ["wide on mic-25k", "wide on data-12k5:dev=2500"]);
+    assert_eq!((on[0].1.deviation_hz, on[1].1.deviation_hz), (5000.0, 2500.0));
+}

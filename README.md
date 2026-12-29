@@ -131,8 +131,9 @@ vardefm sim --mode narrow --mod qpsk --cnr 12 --ppm 80
 # The same on a mobile path: Rayleigh fading with 20 Hz Doppler, 25 dB mean CNR
 vardefm sim --mode narrow --mod qpsk --cnr 25 --fading rayleigh:20
 
-# The same mode through the flat data port of a radio set to 12.5 kHz, 2.5 kHz deviation
-vardefm sim --mode narrow --mod qpsk --cnr 12 --channel data-12k5:dev=2500
+# The same mode through the flat data port of a radio set to 12.5 kHz, 2.5 kHz deviation.
+# Frames are found less easily there: at 12 dB CNR about half are lost.
+vardefm sim --mode narrow --mod qpsk --cnr 16 --channel data-12k5:dev=2500
 
 # Bit-error table over signal level for every modulation (uncoded)
 vardefm sweep --mode wide

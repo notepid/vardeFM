@@ -183,18 +183,21 @@ mod tests {
         }
     }
 
-    /// A unit carrier and a tone 12.5 kHz away at -70 and -80 dBc: the power in an
-    /// 8.5 kHz band around the tone, as `spectrum_eval` measures adjacent-channel
+    /// A unit carrier and a tone 12.5 kHz above it at -70 and -80 dBc: the power in
+    /// an 8.5 kHz band around the tone, as `spectrum_eval` measures adjacent-channel
     /// power, reads within 1 dB of the tone's level, so figures that low are
-    /// measured, not leakage.
+    /// measured, not leakage. The carrier sits half a bin off a bin centre, where
+    /// a window leaks most; on a bin centre even no window would leak nothing.
     #[test]
     fn weak_tone_reads_at_its_level() {
+        let carrier = (FS / NFFT as f32 / 2.0) as f64;
         for dbc in [-70.0f64, -80.0] {
             let a = 10f64.powf(dbc / 20.0);
             let x: Vec<Complex32> = (0..1 << 15)
                 .map(|i| {
-                    let ph = 2.0 * PI * 12_500.0 * i as f64 / FS as f64;
-                    Complex32::new((1.0 + a * ph.cos()) as f32, (a * ph.sin()) as f32)
+                    let t = i as f64 / FS as f64;
+                    let (c, tone) = (2.0 * PI * carrier * t, 2.0 * PI * (carrier + 12_500.0) * t);
+                    Complex32::new((c.cos() + a * tone.cos()) as f32, (c.sin() + a * tone.sin()) as f32)
                 })
                 .collect();
             let s = Spectrum::welch([x.as_slice()], FS, NFFT);
