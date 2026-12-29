@@ -131,6 +131,9 @@ vardefm sim --mode narrow --mod qpsk --cnr 12 --ppm 80
 # The same on a mobile path: Rayleigh fading with 20 Hz Doppler, 25 dB mean CNR
 vardefm sim --mode narrow --mod qpsk --cnr 25 --fading rayleigh:20
 
+# The same mode through the flat data port of a radio set to 12.5 kHz, 2.5 kHz deviation
+vardefm sim --mode narrow --mod qpsk --cnr 12 --channel data-12k5:dev=2500
+
 # Bit-error table over signal level for every modulation (uncoded)
 vardefm sweep --mode wide
 
@@ -183,6 +186,9 @@ cargo test --release -p vardefm-modem level_table -- --ignored --nocapture   # l
 cargo test --release -p vardefm-modem fading_table -- --ignored --nocapture  # same, Rayleigh 5/20/80 Hz
 cargo test --release -p vardefm-tnc --test simpair fading_soak -- --ignored --nocapture  # ARQ soak under fading
 cargo test --release -p vardefm-fec fer_curve -- --ignored --nocapture       # LDPC curves
+cargo test --release -p vardefm-modem occupied_bandwidth -- --ignored --nocapture  # bandwidth, adjacent-channel power
+# level_table, level_sweep and occupied_bandwidth on other channels than the modes' own
+MODES=narrow CHANNELS=mic-25k,data-12k5:dev=2500 cargo test --release -p vardefm-modem level_table -- --ignored --nocapture
 ```
 
 Performance gates (ignored by default, run by hand in release mode). They fail when a

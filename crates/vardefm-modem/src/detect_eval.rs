@@ -232,8 +232,12 @@ fn channel_seed(cnr: f32, t: u32) -> u64 {
 /// The audio the receiver gets when trial `t` sends `sent` over the `mode` channel
 /// at `cnr` dB.
 pub(crate) fn through_channel(m: &Modem, mode: &str, cnr: f32, sent: &Burst, t: u32) -> Vec<f32> {
-    let cfg =
-        FmChannelConfig { cnr_db: Some(cnr), seed: channel_seed(cnr, t), ..FmChannelConfig::by_name(mode).unwrap() };
+    through(m, &FmChannelConfig::by_name(mode).unwrap(), cnr, sent, t)
+}
+
+/// As [`through_channel`], over channel `channel` at `cnr` dB instead of the mode's.
+pub(crate) fn through(m: &Modem, channel: &FmChannelConfig, cnr: f32, sent: &Burst, t: u32) -> Vec<f32> {
+    let cfg = FmChannelConfig { cnr_db: Some(cnr), seed: channel_seed(cnr, t), ..channel.clone() };
     transmit(&cfg, &m.modulate(sent))
 }
 
@@ -772,9 +776,16 @@ fn strict_link_position(link: &Link, level: u8, ncw: usize) -> usize {
 /// decodes from it. Unlike [`link_position`], which this evaluation uses, it is a
 /// detector's position, so it favours that detector.
 pub(crate) fn true_position(m: &Modem, mode: &str, level: u8, ncw: usize) -> usize {
-    let clean = FmChannelConfig { cnr_db: None, ..FmChannelConfig::by_name(mode).unwrap() };
+    true_position_on(m, &FmChannelConfig::by_name(mode).unwrap(), level, ncw)
+        .expect("burst not found on a clean channel")
+}
+
+/// As [`true_position`], over channel `channel`. `None` when the burst is not found
+/// even without noise, as on a channel too narrow for the mode.
+pub(crate) fn true_position_on(m: &Modem, channel: &FmChannelConfig, level: u8, ncw: usize) -> Option<usize> {
+    let clean = FmChannelConfig { cnr_db: None, ..channel.clone() };
     let tx = m.modulate(&burst(level, ncw, payload_seed(0)));
-    m.ofdm.detect(&transmit(&clean, &tx), 0).at.expect("burst not found on a clean channel")
+    m.ofdm.detect(&transmit(&clean, &tx), 0).at
 }
 
 /// `f(t)` for every trial `t` in `0..trials`, spread over every core, in trial
@@ -857,6 +868,44 @@ pub(crate) fn env_modes(default: &str) -> Vec<String> {
         assert!(OfdmParams::by_name(mode).is_some(), "MODES: unknown mode {mode:?} (narrow or wide)");
     }
     modes
+}
+
+/// `CHANNELS` as a list of channel specs (`FmChannelConfig::parse_channel`), each
+/// checked up front; empty when unset, which means each mode's own channel. An
+/// unknown channel stops the run rather than falling back to a default.
+pub(crate) fn env_channels() -> Vec<(String, FmChannelConfig)> {
+    let Ok(v) = std::env::var("CHANNELS") else {
+        return Vec::new();
+    };
+    let parse = |s: &str| FmChannelConfig::parse_channel(s).unwrap_or_else(|e| panic!("CHANNELS: {e}"));
+    v.split(',').map(str::trim).map(|s| (s.to_string(), parse(s))).collect()
+}
+
+/// The channels `mode` runs on: each of `channels` (from [`env_channels`]) with its
+/// name, or the mode's own channel with no name when `channels` is empty.
+pub(crate) fn channels_for(
+    mode: &str,
+    channels: &[(String, FmChannelConfig)],
+) -> Vec<(Option<String>, FmChannelConfig)> {
+    if channels.is_empty() {
+        vec![(None, FmChannelConfig::by_name(mode).unwrap())]
+    } else {
+        channels.iter().map(|(name, cfg)| (Some(name.clone()), cfg.clone())).collect()
+    }
+}
+
+/// `mode`, or `mode on name` for a channel that is not the mode's own.
+pub(crate) fn mode_on(mode: &str, name: Option<&str>) -> String {
+    match name {
+        Some(n) => format!("{mode} on {n}"),
+        None => mode.to_string(),
+    }
+}
+
+/// Stops `eval`, which runs only the modes' own channels, when `CHANNELS` is set,
+/// rather than run something other than what was asked for.
+pub(crate) fn no_channels(eval: &str) {
+    assert!(std::env::var("CHANNELS").is_err(), "{eval} runs the modes' own channels only: unset CHANNELS");
 }
 
 /// Environment variable `name` as a switch: unset, `0` or `false` is off, `1` or
@@ -1084,6 +1133,7 @@ fn receiver_load(mode: &str, detector: Detector, audio: &[f32]) -> f64 {
 #[test]
 #[ignore]
 fn detector_eval() {
+    no_channels("detector_eval");
     let modes = env_modes("narrow,wide");
     let trials: u32 = env_or("TRIALS", 100);
     let level: u8 = env_or("LEVEL", 1);

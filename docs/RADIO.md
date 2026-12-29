@@ -118,6 +118,41 @@ your user needs to be in group `gpio` (the default user already is):
    Use `--mode wide` only with the radio's flat 9600-baud data port, on both
    stations. Stop with Ctrl-C; PTT is released on exit.
 
+   **The radio's wide/narrow setting.** Many radios have their own wide/narrow
+   (25 / 12.5 kHz channel) setting. It is not VardeFM's `--mode`; set it to suit
+   the channel you are on, on both stations.
+
+   - `--mode narrow` on the mic/speaker path fits a 12.5 kHz channel: about
+     7 kHz wide at 2.5 kHz deviation. At the robust speed levels the power it
+     puts into a neighbouring channel is about 58 dB below carrier, 2 dB short
+     of the 60 dB that commercial 12.5 kHz equipment must meet (ETSI EN 300 086);
+     the two fastest levels meet it by 2 dB. Where 25 kHz channels are allowed,
+     setting the radio to wide can make the fastest speed levels work with a
+     signal about 5 dB weaker; the robust levels hardly change. That assumes the radio itself
+     doubles the deviation in wide (to about 5 kHz); the signal is then about
+     12 kHz wide and needs a 25 kHz channel. So set the level in step 3 with the
+     radio on narrow and leave it there when you switch: if you set it to
+     2.5 kHz with the radio already on wide, the radio's wide setting gains
+     nothing.
+   - `--mode wide` needs the radio set to wide and a 25 kHz channel. On any
+     setting it spills into neighbouring 12.5 kHz channels. On a radio set to
+     narrow, with a receive filter of 9 kHz, the fastest level stops working.
+     How much the others lose depends on the deviation the radio then gives: at
+     3 kHz the two most robust levels lose nothing and the rest need 2–4 dB more
+     signal; at 1.5 kHz every level needs 4–12 dB more. With 8 kHz, level 4 needs
+     about 20 dB more signal, which no ordinary link has to spare. (Narrow
+     receive filters are commonly 6–9 kHz; none was measured.)
+   - On a 12.5 kHz channel with only the data port available, use `--mode narrow`
+     on the data port, on both stations, with the radio set to narrow. Set the
+     deviation in step 3 to 2.5 kHz with the radio already set to narrow (a radio
+     may change the data-port deviation when set to narrow). Expect it to need about
+     1 dB more signal than the mic path at the robust levels and about 3 dB more at
+     the fastest. How the link picks its speed level was tuned on the mic path
+     and has not been tested on this one, so it may choose a level slower or
+     faster than the signal allows.
+
+   These figures come from the FM channel simulator, not from radios.
+
 ### Calibrating with a carrier null
 
 An FM carrier disappears when the deviation is 2.4048 × the tone frequency (the
