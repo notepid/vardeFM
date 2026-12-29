@@ -1,6 +1,6 @@
 //! Two stations that call each other at nearly the same moment (issue #75).
 
-use super::together::trials;
+use super::together::{spread, trials};
 use super::*;
 
 const CALLS: [&str; 2] = ["LA1AAA", "LA2BBB-1"];
@@ -186,10 +186,11 @@ fn only_the_target_calling_us_on_our_path_is_a_crossed_call() {
     }
 }
 
-/// How often crossed calls connect, and how long after the first call both ends are up:
+/// How often crossed calls connect, and how long after the first call both ends are up.
+/// Fails if both stations answer: each then has a session, but not with the other.
 /// `cargo test --release -p vardefm-link crossed_call_rates -- --ignored --nocapture`.
 #[test]
-#[ignore = "prints figures, checks nothing"]
+#[ignore = "prints figures"]
 fn crossed_call_rates() {
     let seeds: u32 = std::env::var("SEEDS").map_or(200, |s| s.parse().unwrap());
     let (d1, d2) = ("LA3DDD", "LA4EEE");
@@ -205,9 +206,16 @@ fn crossed_call_rates() {
                         // With no digipeaters this is A and B, hearing each other.
                         let mut net = Net::chain(seed, 0.0, a_via, LinkConfig::default());
                         net.nodes[A].node.link.set_listen(true);
+                        // The stations' connect retries must be independent.
+                        for (i, n) in net.nodes.iter_mut().enumerate() {
+                            n.node.link.rng = spread(4 * seed + i as u32);
+                        }
                         net.key_up_s = key_up_s;
                         let mut net = call_both(net, first, offset, a_via, b_via);
                         net.run_until(300.0, |n| n.both_connected() || n.both_idle());
+                        let answered = |i: usize| net.has(i, &LinkEvent::Pending);
+                        let both = answered(A) && answered(net.b());
+                        assert!(!both, "seed {seed}, {offset} s apart: both stations answered");
                         net.both_connected().then_some(net.now)
                     })
                     .into_iter()

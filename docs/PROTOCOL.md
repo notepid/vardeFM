@@ -269,6 +269,9 @@ and checked by the `fer_gate` test. That file is the reference; roughly, the poi
     it starts its own is lost. A station whose receiver runs on must ignore a request that
     overlaps its own `ConnectReq`, even in part: the other may decode and answer that one,
     and if both answered, neither would be left calling.
+  - Through digipeaters that is not enough: the two requests can be on their way at once
+    without either station hearing the other's during its own. What prevents it is that a
+    digipeater repeats a request before it can receive a whole second one (section 3.4).
   - A station that calls its own call sign through a digipeater ignores the repeat of its
     own request.
   - With `LISTEN OFF` a station ignores the request and keeps calling, as its host may
@@ -462,7 +465,10 @@ not on-air compatible with VARA FM digipeaters.
   It sends the burst again 0.2 s after it ends, at the same level, with the route field
   plus one and every other field unchanged, whether or not the channel is busy. A
   digipeater with a session of its own sends repeats first, and starts no burst of its
-  own while a repeat is waiting for its 0.2 s. A path
+  own while a repeat is waiting for its 0.2 s. That wait must be shorter than a connect
+  burst. Otherwise the digipeater can receive the requests of two stations that call each
+  other before it repeats either, and both stations then answer (section 3.1, crossed
+  calls). VardeFM refuses to start a digipeater with a longer one. A path
   may name one station more than once (the same call twice, or two calls of one
   station). It never hears its own repeat, so when it holds the next positions in a row
   it passes them all in one repeat, adding one to the route field for each.

@@ -21,8 +21,19 @@ impl Node {
 
     /// Repeat the bursts of sessions routed through any of `calls` (none: off).
     /// Works alongside the link's own sessions.
+    ///
+    /// Panics if there are `calls` and `LinkConfig::turnaround_s` is not from 0 to less than
+    /// the airtime of a connect burst. A digipeater that waits longer can take in a second
+    /// request before it repeats the first. If two stations call each other through it, each
+    /// then gets the other's request, both answer, and both sessions are dead.
     pub fn set_digi(&mut self, calls: &[String]) {
         let turnaround_s = self.link.config().turnaround_s;
+        let connect_s = self.link.connect_s();
+        assert!(
+            calls.is_empty() || (0.0..connect_s).contains(&turnaround_s),
+            "LinkConfig::turnaround_s of a digipeater must be from 0 to less than a connect burst ({connect_s:.2} s), \
+             got {turnaround_s}"
+        );
         self.digi = (!calls.is_empty()).then(|| Digipeater::new(calls, turnaround_s));
     }
 
@@ -34,7 +45,7 @@ impl Node {
     /// Handle a decoded burst. It must not overlap a transmission of ours, not even in part:
     /// two stations that call each other could then both answer, and both sessions would be
     /// dead. So drop what the receiver has when a transmission starts, as the engine's
-    /// `Station` does.
+    /// `Station` does. Through digipeaters this is not enough: see [`Node::set_digi`].
     pub fn on_burst(&mut self, now: f64, rx: &RxBurst) {
         self.link.on_burst(now, rx);
         if let Some(d) = &mut self.digi {
@@ -106,6 +117,27 @@ mod tests {
         header.set_hop(0);
         let payload = vec![Some(calls_payload("LA1AAA", "LA2BBB", &[DIGI.to_string()]))];
         RxBurst { header, payload, snr_db: 30.0, end_sample: 0, level: Default::default() }
+    }
+
+    #[test]
+    fn a_digipeater_must_repeat_sooner_than_a_connect_burst_lasts() {
+        for params in [OfdmParams::narrow(), OfdmParams::wide()] {
+            let modem = Arc::new(Modem::new(params, 0.1));
+            let connect_s = modem.burst_seconds(0, 1) as f64;
+            let set = |turnaround_s: f64, calls: &[String]| {
+                let cfg = LinkConfig { turnaround_s, ..LinkConfig::default() };
+                let mut node = Node::new(Link::new(modem.clone(), cfg, 1));
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| node.set_digi(calls))).is_ok()
+            };
+            let digi = [DIGI.to_string()];
+            for good in [0.0, LinkConfig::default().turnaround_s, connect_s - 0.01] {
+                assert!(set(good, &digi), "{good} s refused");
+            }
+            for bad in [connect_s, 10.0, -0.1, f64::NAN, f64::INFINITY] {
+                assert!(!set(bad, &digi), "{bad} s taken");
+                assert!(set(bad, &[]), "{bad} s refused with no digipeater");
+            }
+        }
     }
 
     #[test]

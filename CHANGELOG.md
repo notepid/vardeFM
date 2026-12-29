@@ -144,8 +144,8 @@ calling station may answer a call from the station it calls.
   it, and with a second session on the channel, every station. See
   [docs/PROTOCOL.md](docs/PROTOCOL.md) section 3.2. (#76, thanks @ar3077 and @mustig)
 - **Two stations that call each other can connect.** If each sent its call
-  before it had decoded the other's, both ignored the other's call until both gave up
-  after about 20 s. Now a calling station answers a call from the station it is calling,
+  before it had decoded the other's, both ignored the other's call until both gave up.
+  Now a calling station answers a call from the station it is calling,
   and its own call ends. Its host gets `DISCONNECTED` for its own call, then `PENDING`
   and `CONNECTED <other> <own>`, with the other station as the caller. The station that
   answers must have `LISTEN ON`, and both calls must take the same path. It is enough

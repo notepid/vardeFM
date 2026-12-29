@@ -132,7 +132,9 @@ impl Link {
     /// A ConnectReq while we are calling. If it is our target calling us, we answer it like
     /// any other call, and our own call ends. There is no tie-break: neither station can
     /// know what the other has decoded. That the two do not both answer rests on
-    /// [`Node::on_burst`](crate::Node::on_burst) not getting a request that overlaps ours.
+    /// [`Node::on_burst`](crate::Node::on_burst) not getting a request that overlaps ours,
+    /// and, through digipeaters, on each repeating a request before it can take in another
+    /// ([`Node::set_digi`](crate::Node::set_digi)).
     ///
     /// Not when we call our own call sign: through a digipeater, its repeat of our request
     /// looks like the target calling us.

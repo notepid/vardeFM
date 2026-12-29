@@ -79,12 +79,9 @@ fn trial_with(
     net.key_up_s = key_up_s;
     net.tail_s = tail_s;
     net.burst_loss = burst_loss;
-    // Nearby seeds give this generator nearly the same first numbers, and the channel has
-    // drawn only a few so far: without this, a burst is lost in every trial or in none.
-    net.rng = Prng::new((seed + 1).wrapping_mul(0x9e37_79b9));
-    for _ in 0..32 {
-        net.rng.next_u32();
-    }
+    // The channel has drawn only a few numbers so far: with nearby seeds, a burst is lost
+    // in every trial or in none.
+    net.rng = spread(seed);
     let mut want = Vec::new();
     for &s in senders.iter().chain(third.then_some(&2)) {
         let d = data(bytes[s], seed + s as u32);
@@ -101,6 +98,16 @@ fn trial_with(
     net.run_until(600.0, |n| lost(n) || want.iter().all(|(to, d)| n.nodes[*to].host_rx == *d));
     let retries = net.nodes.iter().map(|n| n.node.link.stats.retries).sum::<u64>() - before;
     Outcome { dropped: lost(&net), first, done: net.now - from, retries }
+}
+
+/// A generator for `seed` whose first numbers are unrelated to those for nearby seeds.
+/// `Prng::new` gives nearby seeds nearly the same first numbers.
+pub(super) fn spread(seed: u32) -> Prng {
+    let mut rng = Prng::new((seed + 1).wrapping_mul(0x9e37_79b9));
+    for _ in 0..32 {
+        rng.next_u32();
+    }
+    rng
 }
 
 /// One trial for each of `seeds` seeds, in seed order, run on every core.
