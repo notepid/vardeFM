@@ -26,7 +26,7 @@
 
 use super::*;
 use crate::detect_eval::{
-    env_list, env_modes, env_or, env_var, header_at, modem, on_every_core, through_channel, true_position,
+    env_list, env_modes, env_or, env_var, header_at, modem, no_channels, on_every_core, through_channel, true_position,
 };
 use crate::level_eval::{crossing, trial_burst};
 use vardefm_dsp::filter::Chain;
@@ -65,6 +65,7 @@ fn parse_rx_hp(v: &str, fs: f32) -> Chain {
 #[test]
 #[ignore]
 fn header_estimator_eval() {
+    no_channels("header_estimator_eval");
     let orders: Vec<usize> = env_list("ORDERS", "2,4");
     let trials: u32 = env_or("TRIALS", 1600);
     assert!(trials > 0, "TRIALS must be at least 1");

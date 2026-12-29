@@ -469,3 +469,6 @@ mod header_eval;
 
 #[cfg(test)]
 mod rescue_eval;
+
+#[cfg(test)]
+mod spectrum_eval;

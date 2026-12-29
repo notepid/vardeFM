@@ -1,4 +1,5 @@
 use super::*;
+use crate::detect_eval::{channels_for, env_channels, env_modes, mode_on, no_channels};
 use crate::receiver::HEADER_DECODES;
 use std::sync::Arc;
 use vardefm_dsp::prng::Prng;
@@ -86,6 +87,24 @@ fn header_only_and_back_to_back_bursts() {
     assert!(got[1].payload.iter().all(|p| p.is_some()));
 }
 
+/// `narrow` decodes through channel presets other than its own, so a preset that breaks fails
+/// CI rather than only the ignored sweeps: the mic path with the radio on 25 kHz,
+/// and the flat data port on 12.5 kHz at the 2.5 kHz the docs recommend.
+#[test]
+fn narrow_decodes_over_the_other_channels() {
+    let m = modem("narrow");
+    for spec in ["mic-25k", "data-12k5:dev=2500"] {
+        for (level, cnr) in [(0, None), (4, Some(20.0))] {
+            let b = burst(level, 2, 9);
+            let cfg = FmChannelConfig { cnr_db: cnr, ..FmChannelConfig::parse_channel(spec).unwrap() };
+            let got = receive(&mut Receiver::new(m.clone()), &transmit(&cfg, &m.modulate(&b)));
+            assert_eq!(got.len(), 1, "{spec} L{level} at {cnr:?} dB");
+            assert_eq!(got[0].header, b.header, "{spec} L{level}");
+            assert!(got[0].payload.iter().all(|p| p.is_some()), "{spec} L{level} at {cnr:?} dB: codeword failed");
+        }
+    }
+}
+
 #[test]
 fn decodes_through_noisy_radio() {
     // (mode, level, CNR): all codewords must decode.
@@ -105,11 +124,20 @@ fn decodes_through_noisy_radio() {
 /// Prints, per level, the codeword success rate and estimated SNR across CNR.
 /// Used to set the rate-adaptation thresholds in vardefm-link.
 /// `cargo test --release -p vardefm-modem level_table -- --ignored --nocapture`
+///
+/// Environment: `MODES` (narrow,wide), `CHANNELS` (channel specs as in
+/// `FmChannelConfig::parse_channel`; unset, each mode on its own channel).
 #[test]
 #[ignore]
 fn level_table() {
-    for mode in ["narrow", "wide"] {
-        print_level_table(mode, None, &[6.0, 8.0, 10.0, 12.0, 14.0, 17.0, 20.0, 24.0, 28.0, 33.0, 40.0], 4);
+    let channels = env_channels();
+    let cnrs = [6.0, 8.0, 10.0, 12.0, 14.0, 17.0, 20.0, 24.0, 28.0, 33.0, 40.0];
+    for mode in env_modes("narrow,wide") {
+        let mode = mode.as_str();
+        for (name, channel) in &channels_for(mode, &channels) {
+            let name = mode_on(mode, name.as_deref());
+            print_level_table(mode, &name, channel, None, &cnrs, 4);
+        }
     }
 }
 
@@ -120,6 +148,7 @@ fn level_table() {
 #[test]
 #[ignore]
 fn fading_table() {
+    no_channels("fading_table");
     let specs: Vec<Fading> = match std::env::var("VARDEFM_FADING") {
         Ok(s) => vec![s.parse().unwrap()],
         Err(_) => [5.0, 20.0, 80.0].map(Fading::rayleigh).to_vec(),
@@ -127,36 +156,40 @@ fn fading_table() {
     let cnrs = [10.0, 14.0, 17.0, 20.0, 24.0, 28.0, 33.0, 40.0, 50.0, 60.0];
     for f in specs {
         for mode in ["narrow", "wide"] {
-            print_level_table(mode, Some(f), &cnrs, 8);
+            print_level_table(mode, mode, &FmChannelConfig::by_name(mode).unwrap(), Some(f), &cnrs, 8);
         }
     }
 }
 
+/// One mode's level table over `channel`, labelled `name` (from `mode_on`).
 /// One row per level: success rate / mean SNR per CNR, then the lowest CNR from which
 /// every burst decoded fully, and the highest reported SNR of any burst with a failed
 /// codeword (what `SNR_THRESHOLDS_DB` in vardefm-link must stay above).
-fn print_level_table(mode: &str, fading: Option<Fading>, cnrs: &[f32], trials: u32) {
+fn print_level_table(
+    mode: &str,
+    name: &str,
+    channel: &FmChannelConfig,
+    fading: Option<Fading>,
+    cnrs: &[f32],
+    trials: u32,
+) {
     let m = modem(mode);
     let fname = fading.map_or("static".into(), |f| f.to_string());
-    println!("{mode} {fname}: net rates {:?}", (0..7).map(|l| m.net_rate(l) as u32).collect::<Vec<_>>());
+    println!("{name} {fname}: net rates {:?}", (0..7).map(|l| m.net_rate(l) as u32).collect::<Vec<_>>());
     let rows: Vec<String> = std::thread::scope(|scope| {
         let handles: Vec<_> = (0..LEVELS.len() as u8)
             .map(|level| {
                 let m = m.clone();
                 scope.spawn(move || {
-                    let mut line = format!("{mode} L{level} {:>10}:", LEVELS[level as usize].name);
+                    let mut line = format!("{name} L{level} {:>10}:", LEVELS[level as usize].name);
                     let mut full_from = None;
                     let mut worst_fail = f32::NEG_INFINITY;
                     for &cnr in cnrs {
                         let (mut ok, mut total, mut snr, mut nf) = (0, 0, 0.0, 0);
                         for t in 0..trials {
                             let b = burst(level, m.max_ncw(level).min(4), 100 + t);
-                            let cfg = FmChannelConfig {
-                                cnr_db: Some(cnr),
-                                fading,
-                                seed: t as u64 + 1,
-                                ..FmChannelConfig::by_name(mode).unwrap()
-                            };
+                            let cfg =
+                                FmChannelConfig { cnr_db: Some(cnr), fading, seed: t as u64 + 1, ..channel.clone() };
                             let got = receive(&mut Receiver::new(m.clone()), &transmit(&cfg, &m.modulate(&b)));
                             total += b.payload.len();
                             if let Some(g) = got.first() {

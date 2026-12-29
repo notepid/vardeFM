@@ -24,7 +24,7 @@
 
 use super::*;
 use crate::detect_eval::{
-    burst, env_list, env_modes, env_or, modem, on_every_core, payload_seed, through_channel, true_position,
+    burst, env_list, env_modes, env_or, modem, no_channels, on_every_core, payload_seed, through_channel, true_position,
 };
 use crate::level_eval::{load, Target};
 use std::time::Instant;
@@ -115,6 +115,7 @@ fn trial(m: &Modem, mode: &str, level: u8, ncw: usize, truth: usize, cnr: f32, p
 #[test]
 #[ignore]
 fn rescue_probe() {
+    no_channels("rescue_probe");
     let modes = env_modes("narrow,wide");
     let levels: Vec<u8> = env_list("LEVELS", "3,4,5,6");
     for &level in &levels {

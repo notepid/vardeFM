@@ -118,6 +118,41 @@ your user needs to be in group `gpio` (the default user already is):
    Use `--mode wide` only with the radio's flat 9600-baud data port, on both
    stations. Stop with Ctrl-C; PTT is released on exit.
 
+   **The radio's wide/narrow setting.** Many radios have their own wide/narrow
+   (25 / 12.5 kHz channel) setting. It is not VardeFM's `--mode`; set it to suit
+   the channel you are on, on both stations.
+
+   - `--mode narrow` on the mic/speaker path fits a 12.5 kHz channel: it is
+     about 7 kHz wide, and the power it puts into a neighbouring channel is
+     about 60 dB below carrier, which is about what commercial 12.5 kHz
+     equipment must reach (ETSI EN 300 086). How close it comes depends on the
+     radio. Where 25 kHz channels are allowed, setting the radio to wide can
+     make the fastest speed levels work with a signal about 5 dB weaker; the
+     slower levels hardly change. That assumes the radio itself doubles the
+     deviation in wide; the signal is then about 12 kHz wide and needs a
+     25 kHz channel. So set the level in step 3 with the radio on narrow and
+     leave it there when you switch.
+   - `--mode wide` needs the radio set to wide and a 25 kHz channel. On any
+     setting it spills into neighbouring 12.5 kHz channels. On a radio set to
+     narrow it works poorly: the fastest level stops working, and the others
+     need from none to well over 10 dB more signal, depending on the radio's
+     receive filter and on the deviation it then gives.
+   - On a 12.5 kHz channel with only the data port available, `--mode narrow`
+     on the data port can be tried, on both stations, with the radio set to
+     narrow. Set the deviation in step 3 to 2.5 kHz with the radio already set
+     to narrow (a radio may change the data-port deviation when set to narrow).
+     It then puts far less power into a neighbouring channel than on the mic
+     path, about 75 dB below carrier, but is harder to receive: the three
+     slowest speed levels need about 6 dB more signal than on the mic path and
+     the fastest about 3 dB more, because the receiver finds bursts less
+     easily on this path
+     ([#144](https://github.com/notepid/vardeFM/issues/144)). How the link
+     picks its speed level was tuned on the mic path and has not been tested
+     on this one, so it may choose a level slower or faster than the signal
+     allows.
+
+   These figures come from the FM channel simulator, not from radios.
+
 ### Calibrating with a carrier null
 
 An FM carrier disappears when the deviation is 2.4048 × the tone frequency (the

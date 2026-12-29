@@ -43,6 +43,28 @@ struct ModemArgs {
 }
 
 #[derive(clap::Args, Clone)]
+struct ChannelArg {
+    /// Simulated radio channel instead of the mode's own: mic-12k5, mic-25k,
+    /// data-25k or data-12k5, optionally with :dev=HZ and :if=HZ
+    #[arg(long)]
+    channel: Option<String>,
+}
+
+impl ChannelArg {
+    /// The simulated channel: `--channel`, or that of `mode`.
+    fn config(&self, mode: &str) -> FmChannelConfig {
+        match &self.channel {
+            Some(spec) => FmChannelConfig::parse_channel(spec).unwrap_or_else(|e| die(&e)),
+            None => FmChannelConfig::by_name(mode).unwrap_or_else(|| die("unknown mode")),
+        }
+    }
+
+    fn name(&self) -> &str {
+        self.channel.as_deref().unwrap_or("own")
+    }
+}
+
+#[derive(clap::Args, Clone)]
 struct DetectorArg {
     /// How the receiver finds bursts (sc = Schmidl-Cox, mf = matched filter)
     #[arg(long, default_value_t = Detector::default(), value_parser = detector_parser())]
@@ -83,6 +105,8 @@ enum Cmd {
         #[command(flatten)]
         modem: ModemArgs,
         #[command(flatten)]
+        channel: ChannelArg,
+        #[command(flatten)]
         det: DetectorArg,
         /// Carrier-to-noise ratio in dB (omit for no noise)
         #[arg(long)]
@@ -103,6 +127,8 @@ enum Cmd {
     Sweep {
         #[command(flatten)]
         modem: ModemArgs,
+        #[command(flatten)]
+        channel: ChannelArg,
         #[command(flatten)]
         det: DetectorArg,
         #[arg(long, default_value_t = 5)]
@@ -361,9 +387,9 @@ fn raw_rate(ofdm: &Ofdm, m: Modulation, nsym: usize) -> f32 {
 fn main() {
     let cli = Cli::parse();
     match cli.cmd {
-        Cmd::Sim { modem, det, cnr, frames, ppm, keyup, fading } => {
+        Cmd::Sim { modem, channel, det, cnr, frames, ppm, keyup, fading } => {
             let (ofdm, m) = modem.build_rx(&det);
-            let mut cfg = FmChannelConfig::by_name(&modem.mode).unwrap();
+            let mut cfg = channel.config(&modem.mode);
             cfg.cnr_db = cnr;
             cfg.fading = fading;
             cfg.clock_offset_ppm = ppm;
@@ -372,10 +398,12 @@ fn main() {
             cfg.check().unwrap_or_else(|e| die(&e));
             let st = run_sim(&ofdm, m, modem.symbols, modem.txdelay, &cfg, frames);
             println!(
-                "mode={} mod={} cnr={} ppm={} fading={}  raw={:.0} bit/s",
+                "mode={} channel={} IF={} Hz mod={} cnr={} ppm={} fading={}  raw={:.0} bit/s",
                 modem.mode,
+                channel.name(),
+                cfg.if_bandwidth_hz,
                 m.name(),
-                cnr.map_or("none".into(), |c| format!("{c} dB")),
+                cnr.map_or("none".into(), |c| format!("{c} dB (C/N0 {:.1} dB-Hz)", cfg.cn0_db(c))),
                 ppm,
                 fading.map_or("none".into(), |f| f.to_string()),
                 raw_rate(&ofdm, m, modem.symbols)
@@ -388,23 +416,21 @@ fn main() {
                 st.snr_sum / st.snr_n.max(1) as f32
             );
         }
-        Cmd::Sweep { modem, det, frames, ppm, keyup, fading } => {
+        Cmd::Sweep { modem, channel: chosen, det, frames, ppm, keyup, fading } => {
             let (ofdm, _) = modem.build_rx(&det);
             let cnrs = [6.0, 8.0, 10.0, 12.0, 15.0, 20.0, 25.0, 30.0, 40.0];
-            let base = FmChannelConfig {
-                fading,
-                clock_offset_ppm: ppm,
-                keyup_delay_s: keyup,
-                ..FmChannelConfig::by_name(&modem.mode).unwrap()
-            };
+            let channel =
+                FmChannelConfig { fading, clock_offset_ppm: ppm, keyup_delay_s: keyup, ..chosen.config(&modem.mode) };
             check_keyup(keyup, modem.txdelay);
-            let cfgs = cnrs.map(|c| FmChannelConfig { cnr_db: Some(c), ..base.clone() });
+            let cfgs = cnrs.map(|c| FmChannelConfig { cnr_db: Some(c), ..channel.clone() });
             for cfg in &cfgs {
                 cfg.check().unwrap_or_else(|e| die(&e));
             }
             println!(
-                "mode={} symbols/frame={} ppm={} fading={} frames/point={}",
+                "mode={} channel={} IF={} Hz symbols/frame={} ppm={} fading={} frames/point={}",
                 modem.mode,
+                chosen.name(),
+                channel.if_bandwidth_hz,
                 modem.symbols,
                 ppm,
                 fading.map_or("none".into(), |f| f.to_string()),
@@ -413,6 +439,13 @@ fn main() {
             print!("{:>8} {:>8}", "mod", "raw b/s");
             for c in cnrs {
                 print!(" {:>8}", format!("{c}dB"));
+            }
+            println!();
+            // CNR is in the channel's own IF bandwidth; C/N0 compares channels at
+            // equal signal strength.
+            print!("{:>8} {:>8}", "C/N0", "dB-Hz");
+            for c in cnrs {
+                print!(" {:>8.1}", channel.cn0_db(c));
             }
             println!();
             let mut snr_row = Vec::new();
