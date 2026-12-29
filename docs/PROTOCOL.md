@@ -382,9 +382,10 @@ and checked by the `fer_gate` test. That file is the reference; roughly, the poi
      allows for the peer's longest burst: a peer whose burst met the first `Disc` retries
      after a wait of that length, and the second `Disc` would meet the retry. An answer
      `Disc` (rule 2) takes the place of either. Each gives way to a busy channel, and is
-     dropped once a busy channel has held it back for the busy timeout. After an ABORT, no `Disc` of its own goes if the peer has had a DISCONNECT's
-     `Disc` already, nor if a called station's `ConnectAck` has not gone out (the caller
-     has never heard it). Nor does one go if the called station's answer to a retry of the
+     dropped once a busy channel has held it back for the busy timeout, or when the
+     session is forgotten at the horizon (rule 3), if that is sooner. After an ABORT, no
+     `Disc` of its own goes if the peer has had a DISCONNECT's `Disc` already, nor if a
+     called station's `ConnectAck` has not gone out (the caller has never heard it). Nor does one go if the called station's answer to a retry of the
      caller's `ConnectReq` is due: the caller is still connecting, and ignores a `Disc`.
      After the busy timeout an earlier DISCONNECT's `Disc` does not prevent it: the
      carrier may have kept that `Disc` from the peer.
@@ -460,7 +461,10 @@ how this implementation chooses within the rules above.
   `ConnectAck` naming the session's call signs, over its route, starts the answers
   again: the unreadable burst was most likely a copy of it, heard before the last
   digipeater repeated it. It does not if a readable connect burst of another session
-  has come on the id. The refusal of an aborted call stays.
+  has come on the id. A called station hears no `ConnectAck` that would start them again.
+  So a call through digipeaters that is aborted during its `ConnectAck`, or in the wait
+  for the digipeaters to repeat it, ignores an unreadable repeated `ConnectAck` until
+  that wait ends. The refusal of an aborted call stays.
   The station picks none of its ended sessions' ids for a new call of its own for
   10 minutes or more (section 3.1), well past any horizon.
 - **The horizon** is how long a peer that missed our `Disc` can stay in the session:

@@ -337,45 +337,101 @@ fn another_callers_ended_session_on_the_id_does_not_hide_a_refusal() {
     assert!(matches!(link.state, State::Idle), "A's retry was taken as a new call");
 }
 
-/// A routed connect attempt, aborted after its ConnectReq. A copy of the called station's
-/// ConnectAck heard directly, its calls unreadable, silences the entry; the readable
-/// ConnectAck through the digipeater ends the silence, so our Disc goes and a later data
-/// burst is answered. Not if a readable connect burst of another session came between.
+/// A routed connect attempt, aborted after its ConnectReq. Copies of the called station's
+/// ConnectAck heard part way along the route, their calls unreadable, silence the entry;
+/// the readable ConnectAck over the whole route ends the silence, so our Disc goes and a
+/// later data burst is answered. A readable copy heard part way does not end it, nor does
+/// anything once a readable connect burst of another session has come.
 #[test]
 fn a_readable_connect_ack_ends_the_silence_of_an_unreadable_copy() {
-    for other_call in [false, true] {
-        let digis = &["LA3DDD"][..];
+    #[derive(Clone, Copy, Debug)]
+    enum Hear {
+        /// The ConnectAck with this route field: 1 as the called station sends it, one more
+        /// for each repeat.
+        Unreadable(u8),
+        Readable(u8),
+        OtherCall,
+    }
+    use Hear::*;
+    let (one, two) = (&["LA3DDD"][..], &["LA3A", "LA3B"][..]);
+    let cases = [
+        (one, &[Unreadable(1), Readable(2)][..], true),
+        (two, &[Unreadable(1), Unreadable(2), Readable(3)][..], true),
+        (one, &[Unreadable(1), Readable(1)][..], false),
+        (one, &[Unreadable(1), OtherCall, Readable(2)][..], false),
+    ];
+    for (digis, heard, answers) in cases {
         let mut link = bare_link("LA1AAA", 877);
         link.connect(0.0, "LA1AAA", "LA2BBB", &via(digis)).unwrap();
         let id = link.poll(0.0, false).expect("no ConnectReq").header.session;
         let mut t = link.connect_s();
         link.tx_done(t);
         link.abort(t + 0.1);
-        // Route field: 1 as the called station sends it, 2 once the digipeater repeated it.
-        let ack = |route| connect_burst(Kind::ConnectAck, id, ("LA1AAA", "LA2BBB"), digis, true, route);
-        let mut direct = ack(1);
-        direct.payload = vec![None];
-        link.on_burst(t + 1.0, &direct);
-        if other_call {
-            link.on_burst(t + 1.5, &connect_burst(Kind::ConnectReq, id, ("LA3CCC", "LA4DDD"), &[], true, 0));
+        for hear in heard {
+            t += 1.0;
+            let ack = |route| connect_burst(Kind::ConnectAck, id, ("LA1AAA", "LA2BBB"), digis, true, route);
+            let burst = match *hear {
+                Unreadable(route) => RxBurst { payload: vec![None], ..ack(route) },
+                Readable(route) => ack(route),
+                OtherCall => connect_burst(Kind::ConnectReq, id, ("LA3CCC", "LA4DDD"), &[], true, 0),
+            };
+            link.on_burst(t, &burst);
         }
-        link.on_burst(t + 2.0, &ack(2));
-        t += 2.0;
-        let due = t + link.response_wait(1, 0.0);
+        let hops = digis.len() as u8;
+        let due = t + link.response_wait(hops, 0.0);
         let mut sent = None;
         while sent.is_none() && t < due + 10.0 {
             t += 0.01;
             sent = link.poll(t, false).map(|b| (b.header.kind, b.header.session));
         }
-        let disc = (!other_call).then_some((Kind::Disc, id));
-        assert_eq!(sent, disc, "other call {other_call}: after the ConnectAck");
+        let disc = answers.then_some((Kind::Disc, id));
+        assert_eq!(sent, disc, "{heard:?}: after the ConnectAck");
         if sent.is_some() {
             t += link.disc_s();
             link.tx_done(t);
         }
-        link.on_burst(t + 0.5, &probe(id, true, 2));
+        link.on_burst(t + 0.5, &probe(id, true, 1 + hops));
         let answer = link.poll(t + 0.5 + link.config().turnaround_s, false).map(|b| (b.header.kind, b.header.session));
-        assert_eq!(answer, disc, "other call {other_call}: after a data burst");
+        assert_eq!(answer, disc, "{heard:?}: after a data burst");
+    }
+}
+
+/// A called station that ABORTs while its ConnectAck is on the air, or while it waits for
+/// the digipeater to repeat it, is not silenced by an unreadable repeat: its Disc goes, and
+/// the caller's data is answered. An unreadable ConnectAck after that wait does silence it.
+#[test]
+fn an_unreadable_repeat_of_our_own_connect_ack_does_not_silence_the_entry() {
+    let digis = &["LA3DDD"][..];
+    for (on_air, late) in [(true, false), (false, false), (true, true), (false, true)] {
+        let case = format!("ABORT with the ConnectAck on the air {on_air}, late {late}");
+        let mut link = bare_link("LA2BBB", 880);
+        let turnaround = link.config().turnaround_s;
+        link.on_burst(0.0, &connect_burst(Kind::ConnectReq, 5, ("LA1AAA", "LA2BBB"), digis, false, 2));
+        assert_eq!(link.poll(turnaround, false).expect("no ConnectAck").header.kind, Kind::ConnectAck);
+        let end = turnaround + link.connect_s();
+        if on_air {
+            link.abort(end - 0.1);
+        }
+        link.tx_done(end);
+        if !on_air {
+            link.abort(end + 0.1);
+        }
+        let echo_s = link.connect_s() + turnaround;
+        let wait_ends = end + echo_s + link.config().hop_margin_s;
+        let mut echo = connect_burst(Kind::ConnectAck, 5, ("LA1AAA", "LA2BBB"), digis, true, 2);
+        echo.payload = vec![None];
+        link.on_burst(if late { wait_ends + 0.1 } else { end + echo_s }, &echo);
+        let t = wait_ends + 0.2;
+        let disc = (!late).then_some((Kind::Disc, 5));
+        let sent = link.poll(t, false).map(|b| (b.header.kind, b.header.session));
+        assert_eq!(sent, disc, "{case}: our own Disc");
+        if sent.is_some() {
+            link.tx_done(t + link.disc_s());
+        }
+        let t = t + link.disc_s() + 0.5;
+        link.on_burst(t, &probe(5, false, 2));
+        let answer = link.poll(t + turnaround, false).map(|b| (b.header.kind, b.header.session));
+        assert_eq!(answer, disc, "{case}: after a data burst");
     }
 }
 

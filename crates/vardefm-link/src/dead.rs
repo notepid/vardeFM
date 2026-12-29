@@ -94,6 +94,9 @@ struct Entry {
     /// silenced it. The session's own ConnectAck, readable, brings that back: the
     /// unreadable burst was most likely a copy of it, heard part way along the route.
     unread: Option<Answers>,
+    /// Called station: until then the digipeaters may still repeat our ConnectAck.
+    /// `INFINITY` while it is on the air at the end.
+    echo_until: f64,
     life: Lifetime,
     until: f64,
     extends_left: u32,
@@ -148,6 +151,7 @@ impl Dead {
             disc,
             answers: Answers::All,
             unread: None,
+            echo_until: f64::NEG_INFINITY,
             life,
             until: now + life.horizon_s,
             extends_left: life.extends,
@@ -193,6 +197,15 @@ impl Dead {
             matches!(s.phase, Phase::Respond { kind: Kind::DiscAck, .. } | Phase::Sending { kind: Kind::DiscAck, .. });
         if disc_ack || end == End::Closed {
             e.answers = Answers::Disc;
+        }
+        // `ack_until` is finite until the caller has spoken, and `retry` is false after a
+        // ConnectAck: this wait is the one for its repeats.
+        if !s.route.caller && s.route.hops() > 0 {
+            e.echo_until = match s.phase {
+                Phase::Sending { kind: Kind::ConnectAck, .. } => f64::INFINITY,
+                Phase::Wait { deadline, retry: false, .. } if s.ack_until.is_finite() => deadline,
+                _ => f64::NEG_INFINITY,
+            };
         }
         let mut on_air = None;
         match (end, s.phase) {
@@ -279,6 +292,11 @@ impl Dead {
                     if h.kind == Kind::ConnectAck && e.route.accepts(&h) {
                         e.answers = e.unread.take().unwrap_or(e.answers);
                     }
+                    continue;
+                }
+                // A repeat of our own ConnectAck. No later burst would end the silence: no
+                // ConnectAck is addressed to a called station.
+                if !readable && h.kind == Kind::ConnectAck && h.up() && h.hop() > 0 && now <= e.echo_until {
                     continue;
                 }
                 if readable {
@@ -420,10 +438,15 @@ impl Dead {
         match self.entries.iter_mut().find(|e| e.key == a.key) {
             Some(e) => {
                 e.wait_until = e.wait_until.max(now + a.wait);
+                if e.echo_until == f64::INFINITY {
+                    e.echo_until = now + a.wait;
+                }
                 // The wait goes with the entry, so the entry lasts as long.
                 e.until = e.until.max(e.wait_until);
                 if a.again {
-                    e.own = Some(Own { at: now + a.wait, held: None, again: false });
+                    let at = now + a.wait;
+                    e.own = Some(Own { at, held: None, again: false });
+                    e.until = e.until.max(at + self.turnaround_s);
                 }
             }
             None => self.gone_wait = self.gone_wait.max(now + a.wait),
@@ -558,6 +581,14 @@ mod tests {
         let mut dead = table(&[5]);
         assert!(dead.on_rx(0.0, &connect_burst(Kind::ConnectAck, 5, ("LA1AAA", "LA2BBB"), &[], false, 0), None));
         dead
+    }
+
+    /// A first Disc of our own that goes just before expiry is still followed by the second.
+    #[test]
+    fn the_second_disc_goes_though_the_entry_would_expire() {
+        let mut dead = own_disc_due();
+        assert_eq!(sent(&mut dead, 99.9), Some((Kind::Disc, 5)));
+        assert_eq!(sent(&mut dead, 99.9 + 0.2 + 1.2 + 0.01), Some((Kind::Disc, 5)));
     }
 
     /// The busy limit counts one stretch of busy channel. A clear channel ends the stretch,
