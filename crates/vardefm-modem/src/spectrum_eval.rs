@@ -121,12 +121,13 @@ fn occupied_bandwidth() {
 /// tells it does not fit 12.5 kHz.
 #[test]
 fn presets_fit_or_spill_as_measured() {
-    let s = spectrum(&modem("narrow"), &FmChannelConfig::parse_channel("mic-12k5").unwrap(), 0, 1);
+    let narrow = modem("narrow");
+    let s = spectrum(&narrow, &FmChannelConfig::parse_channel("mic-12k5").unwrap(), 0, 1);
     let (lo, hi) = s.occupied(0.99);
     assert!(hi - lo < 11_250.0, "narrow on mic-12k5: obw99 {:.0} Hz", hi - lo);
     let a = acp(&s, 12_500.0, ACP_BW_12K5_HZ);
     assert!(a < -55.0, "narrow on mic-12k5: ACP {a:.1} dBc, expected about -58");
-    let s = spectrum(&modem("narrow"), &FmChannelConfig::parse_channel("data-12k5:dev=2500").unwrap(), 0, 1);
+    let s = spectrum(&narrow, &FmChannelConfig::parse_channel("data-12k5:dev=2500").unwrap(), 0, 1);
     let a = acp(&s, 12_500.0, ACP_BW_12K5_HZ);
     assert!(a < -65.0, "narrow on data-12k5:dev=2500: ACP {a:.1} dBc, expected well under -60");
     let s = spectrum(&modem("wide"), &FmChannelConfig::parse_channel("data-25k").unwrap(), 0, 1);

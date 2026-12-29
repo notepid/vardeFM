@@ -874,7 +874,7 @@ pub(crate) fn env_modes(default: &str) -> Vec<String> {
 /// checked up front; empty when unset, which means each mode's own channel. An
 /// unknown channel stops the run rather than falling back to a default.
 pub(crate) fn env_channels() -> Vec<(String, FmChannelConfig)> {
-    let Ok(v) = std::env::var("CHANNELS") else {
+    let Some(v) = env_var("CHANNELS") else {
         return Vec::new();
     };
     let parse = |s: &str| FmChannelConfig::parse_channel(s).unwrap_or_else(|e| panic!("CHANNELS: {e}"));
@@ -894,18 +894,18 @@ pub(crate) fn channels_for(
     }
 }
 
-/// `mode`, or `mode on name` for a channel that is not the mode's own.
-pub(crate) fn mode_on(mode: &str, name: Option<&str>) -> String {
+/// `what`, or `what on name` for a channel that is not the mode's own.
+pub(crate) fn mode_on(what: &str, name: Option<&str>) -> String {
     match name {
-        Some(n) => format!("{mode} on {n}"),
-        None => mode.to_string(),
+        Some(n) => format!("{what} on {n}"),
+        None => what.to_string(),
     }
 }
 
 /// Stops `eval`, which runs only the modes' own channels, when `CHANNELS` is set,
 /// rather than run something other than what was asked for.
 pub(crate) fn no_channels(eval: &str) {
-    assert!(std::env::var("CHANNELS").is_err(), "{eval} runs the modes' own channels only: unset CHANNELS");
+    assert!(env_var("CHANNELS").is_none(), "{eval} runs the modes' own channels only: unset CHANNELS");
 }
 
 /// Environment variable `name` as a switch: unset, `0` or `false` is off, `1` or

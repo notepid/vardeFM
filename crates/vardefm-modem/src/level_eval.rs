@@ -78,7 +78,7 @@
 
 use super::*;
 use crate::detect_eval::{
-    burst, channels_for, env_channels, env_flag, env_list, env_modes, env_or, header_at, modem, no_channels,
+    burst, channels_for, env_channels, env_flag, env_list, env_modes, env_or, header_at, mode_on, modem, no_channels,
     on_every_core, payload_seed, through, true_position_on,
 };
 use vardefm_dsp::prng::Prng;
@@ -253,10 +253,7 @@ impl Target {
 
     /// As [`Target::label`], with ` on name` for a channel that is not the mode's own.
     fn label_on(self, mode: &str, channel_name: Option<&str>) -> String {
-        match channel_name {
-            Some(n) => format!("{} on {n}", self.label(mode)),
-            None => self.label(mode),
-        }
+        mode_on(&self.label(mode), channel_name)
     }
 }
 
@@ -581,33 +578,21 @@ fn level_sweep() {
                 };
                 // On the modes' own channels a point that cannot be measured stops the
                 // run; on others it is a result, and the sweep goes on.
-                let case = match Case::on_channel(&m, mode, name, channel.clone(), target) {
-                    Ok(case) => case,
-                    Err(e) if channels.is_empty() => panic!("{e}"),
+                let label = target.label_on(mode, name);
+                let measured = Case::on_channel(&m, mode, name, channel.clone(), target)
+                    .and_then(|case| sweep(&case, *start, bursts));
+                let (p, c) = match measured {
+                    Ok(pc) => pc,
+                    Err(e) if name.is_none() => panic!("{e}"),
                     Err(e) => {
                         println!("NO POINT: {e}");
-                        let label = target.label_on(mode, name);
                         summary.push(format!("  {label:<50} drive {:.2}  no point", m.tx_rms(target.level())));
                         continue;
                     }
                 };
-                let (p, c) = match sweep(&case, *start, bursts) {
-                    Ok(pc) => pc,
-                    Err(e) if channels.is_empty() => panic!("{e}"),
-                    Err(e) => {
-                        println!("NO POINT: {e}");
-                        summary.push(format!("  {:<50} drive {:.2}  no point", case.label(), m.tx_rms(case.level)));
-                        continue;
-                    }
-                };
                 let cn0 = channel.cn0_db(p.cnr_db);
-                let line = format!(
-                    "  {:<50} drive {:.2}  CNR {:6.2} dB  C/N0 {cn0:6.2} dB-Hz",
-                    case.label(),
-                    p.drive,
-                    p.cnr_db
-                );
-                summary.push(line);
+                summary
+                    .push(format!("  {label:<50} drive {:.2}  CNR {:6.2} dB  C/N0 {cn0:6.2} dB-Hz", p.drive, p.cnr_db));
                 list.push(p);
                 *start = c;
             }

@@ -1,4 +1,5 @@
 use super::*;
+use crate::detect_eval::{channels_for, env_channels, env_modes, mode_on, no_channels};
 use crate::receiver::HEADER_DECODES;
 use std::sync::Arc;
 use vardefm_dsp::prng::Prng;
@@ -129,12 +130,12 @@ fn decodes_through_noisy_radio() {
 #[test]
 #[ignore]
 fn level_table() {
-    let channels = crate::detect_eval::env_channels();
+    let channels = env_channels();
     let cnrs = [6.0, 8.0, 10.0, 12.0, 14.0, 17.0, 20.0, 24.0, 28.0, 33.0, 40.0];
-    for mode in crate::detect_eval::env_modes("narrow,wide") {
+    for mode in env_modes("narrow,wide") {
         let mode = mode.as_str();
-        for (name, channel) in &crate::detect_eval::channels_for(mode, &channels) {
-            let name = crate::detect_eval::mode_on(mode, name.as_deref());
+        for (name, channel) in &channels_for(mode, &channels) {
+            let name = mode_on(mode, name.as_deref());
             print_level_table(mode, &name, channel, None, &cnrs, 4);
         }
     }
@@ -147,7 +148,7 @@ fn level_table() {
 #[test]
 #[ignore]
 fn fading_table() {
-    crate::detect_eval::no_channels("fading_table");
+    no_channels("fading_table");
     let specs: Vec<Fading> = match std::env::var("VARDEFM_FADING") {
         Ok(s) => vec![s.parse().unwrap()],
         Err(_) => [5.0, 20.0, 80.0].map(Fading::rayleigh).to_vec(),

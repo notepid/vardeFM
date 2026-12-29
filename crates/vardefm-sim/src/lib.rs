@@ -458,9 +458,11 @@ pub fn add_noise(cfg: &FmChannelConfig, rf: &Rf) -> Vec<Complex32> {
     let mut rng = StdRng::seed_from_u64(cfg.seed);
     let sigma = cfg.cnr_db.map(|c| cfg.noise_sigma(c));
     let normal = Normal::new(0.0f32, 1.0).unwrap();
-    (0..rf.samples.len())
-        .map(|i| {
-            let mut z = rf.samples[i];
+    rf.samples
+        .iter()
+        .enumerate()
+        .map(|(i, &sample)| {
+            let mut z = sample;
             if let Some(s) = sigma {
                 z += Complex32::new(normal.sample(&mut rng), normal.sample(&mut rng)) * s;
             } else if !rf.carrier.contains(&i) {
