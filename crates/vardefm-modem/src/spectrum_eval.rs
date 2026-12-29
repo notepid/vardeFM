@@ -56,6 +56,9 @@ const ACP_MIC_ROBUST_DBC: f64 = -58.3;
 const ACP_MIC_FAST_DBC: f64 = -62.1;
 const ACP_DATA_DBC: f64 = -74.8;
 const ACP_WIDE_DBC: f64 = -34.4;
+/// The lowest level `vardefm_sim::spectrum` checks its estimate at, dBc
+/// (`weak_tone_reads_at_its_level`).
+const CHECKED_FLOOR_DBC: f64 = -80.0;
 /// Codewords per burst at most, to keep the run short.
 const CODEWORDS: usize = 8;
 
@@ -121,13 +124,15 @@ fn occupied_bandwidth() {
         }
     }
     println!("{bursts} bursts of up to {CODEWORDS} codewords per level, Welch {NFFT} points");
+    println!("figures below {CHECKED_FLOOR_DBC} dBc are below what the estimate is checked to");
 }
 
 /// The spectrum figures behind docs/RADIO.md in CI, not only in the ignored
 /// runs, each within `tol` dB of what `occupied_bandwidth` measured: `narrow` on
 /// the mic path is about 7 kHz wide and sits at about the -60 dBc
-/// adjacent-channel limit, a little under it at the robust levels and over it at
-/// the fastest; on the data port at 2.5 kHz it clears the limit by about 15 dB;
+/// adjacent-channel limit, missing it by about 2 dB at the robust levels and
+/// clearing it by about 2 dB at the fastest; on the data port at 2.5 kHz it
+/// clears the limit by about 15 dB;
 /// and `wide` on its own channel spills far over it. By 99 % occupied bandwidth
 /// `wide` is only about 11 kHz, so the spill is the check that tells it does not
 /// fit 12.5 kHz.

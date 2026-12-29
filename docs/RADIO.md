@@ -143,9 +143,9 @@ your user needs to be in group `gpio` (the default user already is):
      of 9 kHz, the fastest level stops working. How much the others lose
      depends on the deviation the radio then gives: at 3 kHz the two most
      robust levels lose nothing and the rest need 2–4 dB more signal; at
-     1.5 kHz every level needs 4–12 dB more. With 8 kHz, level 4 needs over
-     15 dB more signal, which no ordinary link has to spare. (Narrow receive
-     filters are commonly 6–9 kHz; none was measured.)
+     1.5 kHz every level needs 4–12 dB more. With 8 kHz, level 4 needs well
+     over 10 dB more signal, which no ordinary link has to spare. (Narrow
+     receive filters are commonly 6–9 kHz; none was measured.)
    - On a 12.5 kHz channel with only the data port available, `--mode narrow`
      on the data port can be tried, on both stations, with the radio set to
      narrow. Set the deviation in step 3 to 2.5 kHz with the radio already set

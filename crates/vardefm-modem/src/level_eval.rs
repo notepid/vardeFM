@@ -76,9 +76,10 @@
 //! point also as C/N0 in dB-Hz, which compares channels at equal signal strength
 //! whatever their IF bandwidth. As on the modes' own channels, the points leave
 //! detection out, and on another channel detection can be what limits a burst:
-//! `narrow` on the flat data port decodes within about 1 dB of the mic path here,
-//! while the receiver finds its bursts only from about 6 dB higher (`level_table`,
-//! which runs the receiver, shows it).
+//! `narrow` on the flat data port decodes within about 1 dB of the mic path here
+//! at levels 0 to 3 and about 3 dB above it at levels 4 to 6, while the receiver
+//! finds its bursts only from about 6 dB above the mic path's robust levels
+//! (`level_table`, which runs the receiver, shows it).
 
 use super::*;
 use crate::detect_eval::{
@@ -939,16 +940,18 @@ fn a_channel_too_narrow_for_detection_is_an_error() {
     assert!(Case::on_channel(&m, "wide", None, own, Target::Level(0)).is_ok());
 }
 
-/// A case runs on the channel it is given, not on the mode's own: at a CNR between
-/// the two points of `narrow` level 0, its codewords decode on the mic path of a
-/// radio set to 25 kHz and fail on the mode's own channel.
+/// A case runs on the channel it is given, not on the mode's own: the codewords
+/// of `narrow` level 6 decode on the mic path of a radio set to 25 kHz and fail
+/// on the mode's own channel, at a CNR more than 3 dB from either channel's
+/// point (about 9 and 16 dB), so that a point that moves a little does not fail
+/// this.
 #[test]
 fn a_case_runs_on_its_channel() {
     let m = modem("narrow");
     let rate = |name: Option<&str>, channel: FmChannelConfig| {
-        Case::on_channel(&m, "narrow", name, channel, Target::Level(0)).unwrap().rate(2.0, 0, 6)
+        Case::on_channel(&m, "narrow", name, channel, Target::Level(6)).unwrap().rate(12.5, 0, 4)
     };
     let own = rate(None, FmChannelConfig::by_name("narrow").unwrap());
     let wider = rate(Some("mic-25k"), FmChannelConfig::parse_channel("mic-25k").unwrap());
-    assert!(own > 0.8 && wider < 0.2, "CER at 2 dB CNR: own channel {own}, mic-25k {wider}");
+    assert!(own > 0.8 && wider < 0.2, "CER at 12.5 dB CNR: own channel {own}, mic-25k {wider}");
 }
