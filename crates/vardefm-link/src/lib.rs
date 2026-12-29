@@ -9,9 +9,8 @@
 //! # Protocol summary
 //! - **Connect:** the caller sends `ConnectReq` (session id + call signs) and the
 //!   called station answers `ConnectAck`. Requests are retried
-//!   `connect_attempts` times. If two stations call each other, the one with the lower
-//!   call sign drops its own call and answers the other's, if it listens and both
-//!   calls take the same path.
+//!   `connect_attempts` times. A calling station that listens answers a request from
+//!   the station it is calling, over the same path, and its own call ends.
 //! - **Data:** a byte stream in each direction, numbered by byte offset. Each
 //!   payload codeword carries one segment: `offset (24 bits) | length (8 bits) | data`.
 //! - **Acknowledgements:** every burst carries `ack_offset`, the next byte expected
@@ -381,8 +380,8 @@ impl Closed {
 }
 
 /// A call the host aborted: until `until`, the end of the call window, the caller may
-/// still be retrying its ConnectReq, and that is not taken as a new call, unless our host
-/// has since called that station (see `Link::on_crossed_call`).
+/// still be retrying its ConnectReq, and that is not taken as a new call, except while we
+/// are calling that station ourselves (see `Link::on_crossed_call`).
 struct Refused {
     call: Closed,
     until: f64,

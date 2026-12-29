@@ -78,8 +78,9 @@ fn crossed_calls_fail_if_neither_station_listens() {
     }
 }
 
-/// B has not finished decoding A's request when it starts its own. If it answered while
-/// sending, A could decode B's request and answer it too, and neither would be calling.
+/// For a receiver that runs on while the station transmits: B decodes A's request after it
+/// has started its own. If it answered then, A could decode B's request and answer it too,
+/// and neither would be calling.
 #[test]
 fn a_crossed_call_is_not_answered_while_our_own_request_is_on_the_air() {
     let modem = Arc::new(Modem::new(OfdmParams::narrow(), 0.1));
@@ -165,7 +166,7 @@ fn only_the_target_calling_us_on_our_path_is_a_crossed_call() {
     let (d1, d2) = ("LA3DDD", "LA4EEE");
     // (we, our target, our path, caller, called, its path, answered)
     type Case<'a> = (&'a str, &'a str, &'a [&'a str], &'a str, &'a str, &'a [&'a str], bool);
-    let cases: [Case; 10] = [
+    let cases: [Case; 11] = [
         (a, b, &[], b, a, &[], true),
         // Whichever call sign is the lower.
         (b, a, &[], a, b, &[], true),
@@ -178,6 +179,8 @@ fn only_the_target_calling_us_on_our_path_is_a_crossed_call() {
         (a, b, &[d1], b, a, &[d2], false),
         (a, b, &[d1], b, a, &[], false),
         (a, b, &[], b, a, &[d1], false),
+        // Our own request, repeated by the digipeater.
+        (a, a, &[d1], a, a, &[d1], false),
     ];
     let modem = Arc::new(Modem::new(OfdmParams::narrow(), 0.1));
     for case in cases {

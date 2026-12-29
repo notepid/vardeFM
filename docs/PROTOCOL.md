@@ -265,10 +265,12 @@ and checked by the `fer_gate` test. That file is the reference; roughly, the poi
   neither station can know what the other has decoded. Up to 0.3.3 a calling station
   ignores the request, and two such stations both give up; it is enough that one of the
   two has this rule.
-  - A station ignores such a request while its own `ConnectReq` is on the air. That
-    happens if it started to send before it had finished decoding the other's. The other
-    may then decode and answer its request, and if both answered, neither would be left
-    calling.
+  - A station does not receive while it transmits, so a request it is still decoding when
+    it starts its own is lost. A station whose receiver runs on must ignore such a request
+    while its own `ConnectReq` is on the air: the other may decode and answer that one, and
+    if both answered, neither would be left calling.
+  - A station that calls its own call sign through a digipeater ignores the repeat of its
+    own request.
   - With `LISTEN OFF` a station ignores the request and keeps calling, as its host may
     hang up on a session it did not start. The other answers if it has `LISTEN ON`; if
     neither has, both calls fail. Pat's driver, from its source, does hang up. With
@@ -405,7 +407,7 @@ and checked by the `fer_gate` test. That file is the reference; roughly, the poi
   A called station that aborts before its `ConnectAck` has gone out sends no `Disc`,
   because the caller has never heard it. After the ABORT it ignores the caller's retries
   of that call (same caller, call sign, route and session id, within the caller's call
-  window), unless our host has since called that station: a retry may then be a crossed
+  window), except while it is calling that station itself: a retry is then a crossed
   call (section 3.1). Any other call connects, including a new call from the same caller
   with a new id. If it aborts two calls within one window, only the later one's retries
   are ignored.

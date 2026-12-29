@@ -134,18 +134,20 @@ impl Link {
     /// know what the other has decoded.
     ///
     /// Not while our own request is on the air: the target may decode and answer it too,
-    /// and then neither is left calling. With that, on a direct path the two cannot both
-    /// answer as long as a request is decoded in less time than it takes to send one: the
-    /// target has then decoded our last request before or while it sent the one we now hear.
+    /// and then neither is left calling. The engine's `Station` drops what it was receiving
+    /// when it transmits, so this only matters to a user of `Link` whose receiver runs on.
+    ///
+    /// Not when we call our own call sign: through a digipeater, its repeat of our request
+    /// looks like the target calling us.
     ///
     /// Not with LISTEN OFF: a host may hang up on a session it did not start (Pat does).
     /// Not over another path: hearing the request does not show that our answer would get
     /// back, and our own call may be on the only path that works. `refused` is not checked:
-    /// our host has since asked for a session with this station.
+    /// our host is now asking for a session with this station.
     fn on_crossed_call(&mut self, now: f64, rx: &RxBurst, req: u8) {
         let State::Connecting { mycall, target, digis: ours, sending, .. } = &self.state else { return };
         let Some((src, dst, route)) = self.incoming_call(rx) else { return };
-        let crossed = src == *target && dst == *mycall && route.digis.iter().rev().eq(ours);
+        let crossed = mycall != target && src == *target && dst == *mycall && route.digis.iter().rev().eq(ours);
         if !crossed || *sending {
             return;
         }
