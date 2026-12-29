@@ -62,16 +62,12 @@ sooner.
 - **`Chain::chebyshev_highpass`**, a Chebyshev type I highpass, to simulate a voice
   radio's steep CTCSS filter. `header_estimator_eval` takes one after the channel
   (`RX_HP`). (#14)
-- **Channel spacing in the simulator.** The FM channel simulator can now run a mode on a
-  channel other than its own: `mic-12k5`, `mic-25k`, `data-25k` and `data-12k5`, with
-  the deviation and IF bandwidth overridable (`data-12k5:dev=2500:if=8000`). `vardefm
-  sim` and `sweep` take `--channel`; `level_sweep` and `level_table` take `CHANNELS`, and
-  `level_sweep` also gives each threshold as C/N0, so channels compare at equal signal
-  strength. A new ignored test, `occupied_bandwidth`, reports the occupied bandwidth and
-  adjacent-channel power of real bursts. In `vardefm-sim`, `transmit` is now also
-  available as its two halves, `modulate` and `receive`, with the RF signal (`Rf`)
-  between them, and the new `spectrum` module measures it. The modem itself is
-  unchanged.
+- **Channel spacing in the simulator.** `vardefm sim` and `sweep` take `--channel`, to
+  run a mode on a channel other than its own: `mic-12k5`, `mic-25k`, `data-25k` or
+  `data-12k5`, optionally with the deviation and IF bandwidth
+  (`data-12k5:dev=2500:if=8000`). Library users get the same from
+  `FmChannelConfig::parse_channel`, and `vardefm-sim` also offers `transmit` as its two
+  halves, `modulate` and `receive`. The modem itself is unchanged.
 
 ### Changed
 - `Receiver::push` and `Station::rx_audio` return `Vec<RxEvent>`, a burst or a
@@ -115,12 +111,10 @@ sooner.
 - **`Ofdm::new` also panics with no more pilots than the header fit's order (4).**
   The built-in modes have 9 (narrow) and 12 (wide). (#14)
 - `vardefm sim` and `sweep` print the channel and its IF bandwidth on their first
-  line, and the CNR also as C/N0; `sweep` has a C/N0 row.
-- docs/RADIO.md says how the radio's own wide/narrow (25 / 12.5 kHz) setting fits each
-  mode, from simulator runs: `narrow` fits a 12.5 kHz channel on the mic path, and on
-  the data port at 2.5 kHz deviation, there with more margin to the neighbouring
-  channel but about 6 dB less sensitivity at its slowest levels; `wide` needs the
-  radio on wide and a 25 kHz channel.
+  line, and the CNR also as C/N0.
+- docs/RADIO.md says how to set the radio's own wide/narrow (25 / 12.5 kHz) setting:
+  `narrow` fits a 12.5 kHz channel, `wide` needs the radio on wide and a 25 kHz
+  channel.
 
 ### Fixed
 - **No more "audio input/output error: A buffer underrun or overrun occurred."** On
