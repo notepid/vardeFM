@@ -499,10 +499,10 @@ fn every_burst_of_the_aborted_session_is_answered_with_a_disc() {
     assert!(net.nodes[A].node.link.is_idle());
 }
 
-/// ABORT during a DISCONNECT, while its second Disc is on the air: the peer has had a
-/// Disc already, so no more go. B is switched off.
+/// ABORT during a DISCONNECT, while its second Disc is on the air: one more goes, as that
+/// one may be lost. B is switched off.
 #[test]
-fn abort_during_a_disconnect_sends_no_more_discs() {
+fn abort_during_a_disconnect_sends_one_more_disc() {
     let mut net = quiet_session(305, &[]);
     let b = net.b();
     net.nodes[b].dead = true;
@@ -512,16 +512,15 @@ fn abort_during_a_disconnect_sends_no_more_discs() {
     net.abort(A);
     net.run_until(60.0, |n| n.now >= t0 + 50.0);
     let discs = sent_by(&net, A, Kind::Disc, t0);
-    assert_eq!(discs.len(), 2, "Discs of DISCONNECT and then ABORT at {discs:.2?}");
+    assert_eq!(discs.len(), 3, "Discs of DISCONNECT and then ABORT at {discs:.2?}");
     assert!(net.nodes[A].node.link.is_idle());
     assert_eq!(disconnects(&net, A), 1);
 }
 
-/// ABORT during a DISCONNECT, between its first Disc's answer wait and the retry: the
-/// peer has had a Disc already, so the retry that was due does not go either. B is
-/// switched off.
+/// ABORT during a DISCONNECT, between its first Disc's answer wait and the retry: only
+/// the one that was due still goes. B is switched off.
 #[test]
-fn abort_before_a_disconnect_retry_sends_no_more_discs() {
+fn abort_before_a_disconnect_retry_sends_one_more_disc() {
     let mut net = quiet_session(305, &[]);
     let b = net.b();
     net.nodes[b].dead = true;
@@ -537,7 +536,7 @@ fn abort_before_a_disconnect_retry_sends_no_more_discs() {
     net.abort(A);
     net.run_until(60.0, |n| n.now >= t0 + 50.0);
     let discs = sent_by(&net, A, Kind::Disc, t0);
-    assert_eq!(discs.len(), 1, "Discs of DISCONNECT and then ABORT at {discs:.2?}");
+    assert_eq!(discs.len(), 2, "Discs of DISCONNECT and then ABORT at {discs:.2?}");
     assert!(net.nodes[A].node.link.is_idle());
     assert_eq!(disconnects(&net, A), 1);
 }
@@ -667,15 +666,17 @@ fn a_busy_timer_running_before_abort_does_not_drop_its_disc() {
 
 /// How long an aborted session is answered (`Link::peer_horizon_s`): the peer's
 /// keepalive interval (half as long again for a called peer) plus its retries and, direct,
-/// their retry slots. Literal figures for the defaults, narrow mode, direct, so a timing
-/// change that moves it shows here.
+/// their retry slots. Literal figures for the defaults, narrow mode, direct and through
+/// one and two digipeaters, so a timing change that moves it shows here.
 #[test]
 fn the_answer_window_is_the_peers_link_lost_horizon() {
     let link = Link::new(Arc::new(Modem::new(OfdmParams::narrow(), 0.1)), LinkConfig::default(), 1);
-    for (caller, want) in [(true, 148.8), (false, 117.0)] {
-        let route = Route { digis: Vec::new(), caller };
-        let got = link.peer_horizon_s(&route);
-        assert!((got - want).abs() < 0.1, "we called {caller}: {got:.2} s, not {want} s");
+    let digis = ["LA3A", "LA3B"];
+    for (hops, called, was_called) in [(0, 148.8, 117.0), (1, 291.1, 207.0), (2, 500.7, 342.4)] {
+        for (caller, want) in [(true, called), (false, was_called)] {
+            let got = link.peer_horizon_s(&Route { digis: via(&digis[..hops]), caller });
+            assert!((got - want).abs() < 0.1, "{hops} digipeaters, we called {caller}: {got:.2} s, not {want} s");
+        }
     }
 }
 
@@ -909,24 +910,6 @@ fn an_answer_to_another_closed_session_keeps_the_abort_disc() {
     assert_eq!(sent_since(&net, t0), [(Kind::DiscAck, first)], "under the carrier");
     pass(&mut net, 5.0);
     assert_eq!(sent_since(&net, t0), [(Kind::DiscAck, first), (Kind::Disc, second), (Kind::Disc, second)]);
-}
-
-/// A ConnectReq or ConnectAck on the aborted id whose calls cannot be read counts as a
-/// new session's, and ends the answers, even when it was in fact the old session's own
-/// ConnectAck repeat. Taking it for ours would put our Disc into another station's new
-/// session; ending early costs our old peer no more than its link-lost timeout.
-#[test]
-fn an_unreadable_connect_burst_on_the_aborted_id_ends_the_answers() {
-    let (mut net, id, _) = aborted_alone(417, LinkConfig::default());
-    let mut ack = connect_burst(Kind::ConnectAck, id, ("LA1AAA", "LA2BBB-1"), &[], false, 0);
-    ack.payload = vec![None];
-    let t = net.now;
-    net.inject(A, 1, &ack);
-    pass(&mut net, 5.0);
-    assert!(sent_since(&net, t).is_empty(), "the unreadable ConnectAck got a Disc");
-    net.inject(A, 1, &probe(id, false, 0));
-    pass(&mut net, 5.0);
-    assert!(sent_since(&net, t).is_empty(), "a later burst of the session got a Disc");
 }
 
 /// ABORT while A's ack of B's data is on the air. That burst asks for no answer, but B

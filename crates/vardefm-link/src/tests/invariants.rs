@@ -424,6 +424,8 @@ struct Owed {
     peer_closed: bool,
     /// The answer to the peer's last burst, not yet sent.
     answer: Option<Kind>,
+    /// The peer does not send that burst again: a second Disc may follow the answer.
+    ack: bool,
     /// Discs sent before the end.
     discs: u32,
     /// Discs the station may still start itself after the end.
@@ -438,8 +440,9 @@ struct Owed {
 ///   peer has sent a `Disc`, or the session ended on its `DiscAck`, only a `Disc` is
 ///   answered; after a later `DiscAck`, nothing.
 /// - two `Disc`s of its own after the end of a session, before any answer, and two for
-///   each `ConnectAck` heard since the end, unless an answer goes first. None once the
-///   peer has closed, nor on an ABORT after a DISCONNECT's `Disc`.
+///   each `ConnectAck` heard since the end, unless an answer goes first. One on an ABORT
+///   after a DISCONNECT's `Disc`, and one after a `Disc` that answered an ack. None once
+///   the peer has closed.
 ///
 /// Nothing at all for a session never answered. Looser than the link: the log does not
 /// tell a link loss from the busy timeout, so a `Disc` after a link loss passes; a burst
@@ -466,6 +469,7 @@ fn quiet_idle(log: &[Event], sessions: &[HostSession], stations: usize, out: &mu
                             o.own = own.saturating_sub(1);
                             own > 0 && header.kind == Kind::Disc
                         } else {
+                            o.own = u8::from(o.ack && header.kind == Kind::Disc);
                             o.answer.take() == Some(header.kind)
                         }
                     });
@@ -495,7 +499,10 @@ fn quiet_idle(log: &[Event], sessions: &[HostSession], stations: usize, out: &mu
                         _ if o.peer_closed => {}
                         Kind::ConnectAck if o.ended => o.own = OWN_DISCS,
                         Kind::ConnectAck => {}
-                        _ => o.answer = Some(Kind::Disc),
+                        _ => {
+                            o.answer = Some(Kind::Disc);
+                            o.ack = header.ncw == 0 && header.flags & FLAG_POLL == 0;
+                        }
                     }
                 }
             }
@@ -513,7 +520,11 @@ fn quiet_idle(log: &[Event], sessions: &[HostSession], stations: usize, out: &mu
                     o.ended = true;
                     o.silent = s.open && !s.answered;
                     o.peer_closed |= on_disc;
-                    o.own = if s.open && !o.peer_closed && !(on_abort && o.discs > 0) { OWN_DISCS } else { 0 };
+                    o.own = match () {
+                        _ if !s.open || o.peer_closed => 0,
+                        _ if on_abort && o.discs > 0 => 1,
+                        _ => OWN_DISCS,
+                    };
                 }
             }
             _ => {}
@@ -957,14 +968,14 @@ mod checks {
         // A's Discs ran out unanswered.
         passes(&with_discs(0, 2), 3);
         fails(&with_discs(0, 3), 3, Invariant::QuietIdle, A);
-        // An ABORT, before and after a DISCONNECT's Disc.
+        // An ABORT: two, or one after a DISCONNECT's Disc.
         let mut log = aborted();
         log.push(key(A, h(Kind::Disc), true));
         assert!(found(&log, 3, false).is_empty());
         let i = at(&log, |e| matches!(e, Event::HostIn { input: HostInput::Abort, .. }));
         log.splice(i..i, [input(A, HostInput::Disconnect), key(A, h(Kind::Disc), true)]);
-        let v = found(&log, 3, false);
-        assert!(v.len() == 1 && v[0].invariant == Invariant::QuietIdle, "{v:#?}");
+        assert!(found(&log, 3, false).is_empty());
+        assert_eq!(quiet_breaches(log, vec![key(A, h(Kind::Disc), true)]), [0]);
     }
 
     /// The breaches of `log` followed by `more`, which must all be of invariant 8 at A:
@@ -979,12 +990,16 @@ mod checks {
 
     #[test]
     fn quiet_idle_allows_one_answer_for_each_burst_of_an_ended_session() {
-        let late = || hear(A, B1, h(Kind::Data));
+        let late = || hear(A, B1, Header { flags: FLAG_POLL, ..h(Kind::Data) });
         let disc = || key(A, h(Kind::Disc), false);
         assert_eq!(quiet_breaches(aborted(), vec![late(), disc(), late(), disc()]), []);
         assert_eq!(quiet_breaches(aborted(), vec![late(), disc(), disc()]), [2]);
         // The answer takes the place of A's own Disc.
         assert_eq!(quiet_breaches(aborted(), vec![late(), disc(), key(A, h(Kind::Disc), true)]), [2]);
+        // One more goes after the answer to an ack, which the peer does not send again.
+        let own = || key(A, h(Kind::Disc), true);
+        let ack = hear(A, B1, h(Kind::Data));
+        assert_eq!(quiet_breaches(aborted(), vec![ack, disc(), own(), own()]), [3]);
         // An answer of the wrong kind.
         assert_eq!(quiet_breaches(aborted(), vec![late(), key(A, h(Kind::DiscAck), false)]), [1]);
         // Once B has closed, only its Disc is answered.

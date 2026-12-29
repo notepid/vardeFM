@@ -381,17 +381,21 @@ and checked by the `fer_gate` test. That file is the reference; roughly, the poi
      our station meanwhile. The wait is shorter than the answer wait of other bursts, which
      allows for the peer's longest burst: a peer whose burst met the first `Disc` retries
      after a wait of that length, and the second `Disc` would meet the retry. An answer
-     `Disc` (rule 2) takes the place of either. Each gives way to a busy channel, and is
+     `Disc` (rule 2) takes the place of both. Each gives way to a busy channel, and is
      dropped once a busy channel has held it back for the busy timeout, or when the
-     session is forgotten at the horizon (rule 3), if that is sooner. After an ABORT, no
-     `Disc` of its own goes if the peer has had a DISCONNECT's `Disc` already, nor if a
-     called station's `ConnectAck` has not gone out (the caller has never heard it). Nor does one go if the called station's answer to a retry of the
+     session is forgotten at the horizon (rule 3), if that is sooner.
+
+     An ABORT after a DISCONNECT's `Disc` sends one, not two: the DISCONNECT's counts as
+     the first. An ABORT sends none if a called station's `ConnectAck` has not gone out
+     (the caller has never heard it), nor if the called station's answer to a retry of the
      caller's `ConnectReq` is due: the caller is still connecting, and ignores a `Disc`.
-     After the busy timeout an earlier DISCONNECT's `Disc` does not prevent it: the
-     carrier may have kept that `Disc` from the peer.
+     The busy timeout always leads to two, as the carrier may have kept a DISCONNECT's
+     `Disc` from the peer.
   2. **Late bursts are answered,** in the station's answer slot, busy channel or not. A
      `Disc` gets a `DiscAck`. Anything else but a connect burst or a `DiscAck` gets a
-     `Disc`. A `ConnectAck` naming the session's call signs means that the called station
+     `Disc`. If that burst asked for no answer (an acknowledgement without data), the peer
+     does not send it again when the `Disc` is lost, so a second `Disc` follows on the
+     terms of rule 1. A `ConnectAck` over the session's route means that the called station
      answered a connect attempt we have given up (#86). It may send its first burst right
      after it, and a `Disc` in the slot would collide with that burst. So the station
      waits as a caller does after `ConnectAck` (1.2 s direct, longer through digipeaters).
@@ -405,31 +409,44 @@ and checked by the `fer_gate` test. That file is the reference; roughly, the poi
      that crossed ours is answered, as the peer has closed.
   3. **The answers stop** at the first of: the peer's `DiscAck`; our `DiscAck` to the
      peer's `Disc`, after which only a repeat of that `Disc` is answered; a
-     `ConnectReq` or `ConnectAck` on the session id that is not the session's own (a
-     new session may have started there; the refusal of rule 5 and the wait of rule 4
-     stay, and see below for one whose call signs cannot be read);
+     `ConnectReq` or `ConnectAck` on the session id with other call signs or another
+     path (a new session may have started there; the refusal of rule 5 and the wait of
+     rule 4 stay);
      a new call from the session's caller; the peer's link-lost horizon, after which the
      peer has given up.
   4. **No keying into the answer.** After any `Disc` the station sends, it starts no
      burst of its own (a `ConnectReq`, data, a keepalive, a retry or another `Disc` of
-     its own) during that `Disc`'s answer wait over its session's route: after the first
-     of its own two `Disc`s the shorter wait of rule 1, after any other the answer wait of
-     a burst. The peer's `DiscAck` ends the wait. Nor does it while an answer is due, while a `Disc` of its
-     own is still to go, or, after an ABORT, until the burst on the air at the ABORT has
-     ended and its answer wait has run out. The same holds for the last `ConnectReq` of
-     an ended connect attempt. Each ended session keeps its own wait, so a later end
-     does not shorten it. Answers, to an ended session or the live session's
-     peer, still go in their slot.
+     its own) during that `Disc`'s answer wait over its session's route: the shorter wait
+     of rule 1 if a second `Disc` follows, else the answer wait of a burst. The peer's
+     `DiscAck` ends the wait. Nor does it while an answer is due, while a `Disc` of its own
+     is still to go, or, after an ABORT, until the burst on the air at the ABORT has ended
+     and its answer wait has run out. That is the time an answer can take, also for a
+     called station on a routed session, whose retries wait longer. The same holds for the
+     last `ConnectReq` of an ended connect attempt. Each ended session keeps its own wait,
+     so a later end does not shorten it. Answers, to an ended session or the live
+     session's peer, still go in their slot.
   5. **An aborted call stays refused.** A called station ignores the caller's retries
      of the aborted call (same caller, call sign, route and session id, within the
      caller's call window): it neither takes them as a new call nor answers them. Any
      other call connects, including a new call from the same caller with a new id.
 
   A peer that missed our `Disc`s and is still sending hears one after its next burst. A
-  quiet one that missed both hears one at its next keepalive (by default 30 s after it last heard us,
-  45 s on the called side). Until then it is still in the session, and ignores a new
-  call from our station: a CONNECT to it right after an ABORT can then use up its tries and
-  fail. Because the `Disc` and the answers follow DISCONNECTED, the
+  quiet one that missed both hears one at its next keepalive (by default 30 s after it
+  last heard us, 45 s on the called side). Until then it is still in the session, and
+  ignores a new call from our station: a CONNECT to it right after an ABORT can then use up
+  its tries and fail.
+
+  Two ends leave a called station connected with no `Disc` to tell it. If its only
+  `ConnectAck` to a call that ABORT ended is lost, the caller does not know that it
+  answered, and sends nothing: a `Disc` after every aborted call would cost air time, and
+  delay the next call, also when nobody was there. And a connect attempt that ran out of
+  tries is not remembered, even if the called station had answered and its `ConnectAck`s
+  were lost. In the first case the called station's next burst, at the latest its
+  keepalive, gets a `Disc`, unless the digipeaters missed the `ConnectAck` too and do not
+  repeat that burst. Then, and in the second case, it stays connected until its link-lost
+  timeout.
+
+  Because the `Disc` and the answers follow DISCONNECTED, the
   radio can key after DISCONNECTED until the answers stop (rule 3). By default that is
   up to about 150 s after the end direct, and longer through digipeaters; each burst of
   a peer that keeps sending extends it. The radio can key during a later session too,
@@ -455,16 +472,10 @@ how this implementation chooses within the rules above.
   are not checked by name. A session the station never heard start, on the same id,
   hop count and direction, is therefore taken for the ended one while the answers
   last: the first of its bursts that the station decodes gets a `Disc`, which ends it.
-  A connect burst on the id whose call signs cannot be read also stops the answers,
-  though it may have been the session's own. If it was, and no readable `ConnectAck`
-  follows, its peer learns of the end only at its link-lost timeout. A readable
-  `ConnectAck` naming the session's call signs, over its route, starts the answers
-  again: the unreadable burst was most likely a copy of it, heard before the last
-  digipeater repeated it. It does not if a readable connect burst of another session
-  has come on the id. A called station hears no `ConnectAck` that would start them again.
-  So a call through digipeaters that is aborted during its `ConnectAck`, or in the wait
-  for the digipeaters to repeat it, ignores an unreadable repeated `ConnectAck` until
-  that wait ends. The refusal of an aborted call stays.
+  A connect burst on the id whose call signs cannot be read does not stop the answers. It
+  is most likely the session's own: a copy of its `ConnectAck` heard before the last
+  digipeater repeated it, or a repeat of our own connect burst. If it did start another
+  session on the id, with the same hop count and direction, our `Disc` can end that one.
   The station picks none of its ended sessions' ids for a new call of its own for
   10 minutes or more (section 3.1), well past any horizon.
 - **The horizon** is how long a peer that missed our `Disc` can stay in the session:

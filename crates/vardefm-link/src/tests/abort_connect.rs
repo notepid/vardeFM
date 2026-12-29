@@ -366,8 +366,8 @@ fn our_new_sessions_data_gives_way_to_a_busy_channel_while_it_waits_for_the_abor
     );
 }
 
-/// ABORT while a DISCONNECT's Disc waits for its DiscAck, then CONNECT: the ConnectReq
-/// waits for that answer, as after the ABORT's own Disc.
+/// ABORT while a DISCONNECT's Disc waits for its DiscAck, then CONNECT: the ABORT's Disc,
+/// and the ConnectReq after it, wait for that answer.
 #[test]
 fn abort_during_a_disconnects_answer_wait_holds_a_connect() {
     let mut net = quiet_session(450, &[]);
@@ -383,12 +383,13 @@ fn abort_during_a_disconnects_answer_wait_holds_a_connect() {
     net.abort(A);
     net.connect(A, "LA1AAA", "LA9ZZZ", &[]);
     net.run_until(20.0, |n| !sent_since(n, t).is_empty());
-    assert_eq!(sent_since(&net, t)[0].0, Kind::ConnectReq);
-    assert!(net.now >= deadline, "the ConnectReq went {:.2} s before the DiscAck's wait ended", deadline - net.now);
+    assert!(net.now >= deadline, "a burst went {:.2} s before the DiscAck's wait ended", deadline - net.now);
+    net.run_until(20.0, |n| sent_since(n, t).len() == 2);
+    assert_eq!(sent_since(&net, t).iter().map(|s| s.0).collect::<Vec<_>>(), [Kind::Disc, Kind::ConnectReq]);
 }
 
-/// ABORT while a DISCONNECT's Disc is on the air, then CONNECT: the ConnectReq waits
-/// for the Disc's answer wait after it ends.
+/// ABORT while a DISCONNECT's Disc is on the air, then CONNECT: the ABORT's Disc, and the
+/// ConnectReq after it, wait for that Disc's answer wait after it ends.
 #[test]
 fn abort_during_a_disconnects_disc_holds_a_connect() {
     let mut net = quiet_session(451, &[]);
@@ -402,11 +403,12 @@ fn abort_during_a_disconnects_disc_holds_a_connect() {
     net.abort(A);
     net.connect(A, "LA1AAA", "LA9ZZZ", &[]);
     net.run_until(20.0, |n| !sent_since(n, t).is_empty());
-    assert_eq!(sent_since(&net, t)[0].0, Kind::ConnectReq);
     let end = sent_by(&net, A, Kind::Disc, t0)[0].1;
     let link = &net.nodes[A].node.link;
     let wait = link.response_wait(0, link.disc_s());
-    assert!(net.now >= end + wait, "the ConnectReq went {:.2} s after the Disc, inside its answer wait", net.now - end);
+    assert!(net.now >= end + wait, "a burst went {:.2} s after the Disc, inside its answer wait", net.now - end);
+    net.run_until(20.0, |n| sent_since(n, t).len() == 2);
+    assert_eq!(sent_since(&net, t).iter().map(|s| s.0).collect::<Vec<_>>(), [Kind::Disc, Kind::ConnectReq]);
 }
 
 /// The first ConnectReq that station `at` decoded from `from` after log entry `since`

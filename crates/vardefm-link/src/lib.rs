@@ -346,6 +346,11 @@ struct Session {
     slots_from: f64,
     closing: Option<f64>,
     disc_tries: u32,
+    /// The peer's last burst asked for an answer: it sends it again if none comes.
+    peer_asks: bool,
+    /// When an answer to our last burst must have been heard. `Phase::Wait` may last
+    /// longer, to keep the two ends' retries apart.
+    answer_by: f64,
     /// We have sent a burst of this session, so the peer may have heard of it: the
     /// caller from the start (its ConnectReq), the called station once its ConnectAck
     /// goes out. ABORT before that ends the session without a Disc.

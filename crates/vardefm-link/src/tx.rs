@@ -79,6 +79,8 @@ impl Link {
     pub(crate) fn poll(&mut self, now: f64, busy: bool) -> Option<Burst> {
         let polled_at = std::mem::replace(&mut self.polled_at, now);
         let was_clear = std::mem::replace(&mut self.polled_clear, !busy);
+        // A burst the live session would start (`initiated: true`) counts as quiet: it waits
+        // for our own Disc (`Dead::holds`), so the two would block each other.
         let live_quiet = match &self.state {
             State::Connected(s) => matches!(s.phase, Phase::Idle | Phase::Respond { initiated: true, .. }),
             _ => true,
@@ -323,6 +325,10 @@ impl Link {
             State::Connected(s) => self.after_tx_s(s),
             State::Idle => 0.0,
         };
+        let answer_s = match &self.state {
+            State::Connected(s) => self.response_wait(s.route.hops(), s.last_tx_s),
+            _ => 0.0,
+        };
         match &mut self.state {
             State::Connecting { next_tx, recheck, sending, .. } => {
                 *sending = false;
@@ -331,6 +337,7 @@ impl Link {
                 self.waits.push(Wait { at_s: now, wait_s: Some(wait + jitter), reason: WaitReason::ConnectRetry });
             }
             State::Connected(s) => {
+                s.answer_by = now + wait.min(answer_s);
                 if let Phase::Sending { kind, retry, .. } = s.phase {
                     match kind {
                         Kind::DiscAck => self.close(now, End::Closed),

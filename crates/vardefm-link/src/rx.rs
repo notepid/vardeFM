@@ -148,6 +148,8 @@ impl Link {
             slots_from: f64::INFINITY,
             closing: None,
             disc_tries: 0,
+            peer_asks: false,
+            answer_by: f64::NEG_INFINITY,
             answered,
             last_heard: now,
             ack_until: f64::NEG_INFINITY,
@@ -233,8 +235,8 @@ impl Link {
                 }
             }
             _ => {
-                let has_data = s.has_data();
-                s.phase = if h.ncw > 0 || h.flags & FLAG_POLL != 0 || has_data {
+                s.peer_asks = h.ncw > 0 || h.flags & FLAG_POLL != 0;
+                s.phase = if s.peer_asks || s.has_data() {
                     Phase::Respond { at: now + turnaround, kind: Kind::Data, initiated: false }
                 } else {
                     Phase::Idle

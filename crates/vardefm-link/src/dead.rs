@@ -6,7 +6,7 @@
 
 use super::wire::parse_calls;
 use super::{Calls, Phase, Route, Session, OFFSET_MOD, RETRY_BACKOFF_S};
-use vardefm_modem::{Burst, Header, Kind, RxBurst};
+use vardefm_modem::{Burst, Header, Kind, RxBurst, FLAG_POLL};
 
 /// Most entries kept. A new entry evicts the oldest.
 const MAX_ENTRIES: usize = 4;
@@ -63,6 +63,17 @@ pub(crate) struct Lifetime {
     pub(crate) busy_limit_s: f64,
 }
 
+impl Lifetime {
+    /// Wait after a Disc of ours. `again`: another follows if nothing is heard.
+    fn wait_after_disc(&self, again: bool) -> f64 {
+        if again {
+            self.disc_again_s
+        } else {
+            self.disc_wait_s
+        }
+    }
+}
+
 /// Our own Disc for an entry, due from `at`. `held`: since when a busy channel has held
 /// it back; a clear channel resets it. `again`: if nothing of the entry is heard after
 /// it, one more goes. A quiet peer that missed the only Disc would stay in the session
@@ -80,6 +91,17 @@ impl Own {
     }
 }
 
+/// An answer of `kind`, due in its slot: from `at` to one turnaround after it, busy
+/// channel or not. `again`: a Disc to a burst that the peer does not send again if it
+/// hears nothing (an ack). If the Disc is lost, the peer falls quiet, so one more goes,
+/// as after the first Disc of our own.
+#[derive(Clone, Copy, Debug)]
+struct Due {
+    at: f64,
+    kind: Kind,
+    again: bool,
+}
+
 struct Entry {
     /// Tells entries apart in `on_air`, whatever was evicted meanwhile.
     key: u32,
@@ -90,13 +112,6 @@ struct Entry {
     /// an empty bitmap, so the peer does not take data we threw away as delivered.
     disc: Header,
     answers: Answers,
-    /// What the entry answered before a connect burst whose calls we could not read
-    /// silenced it. The session's own ConnectAck, readable, brings that back: the
-    /// unreadable burst was most likely a copy of it, heard part way along the route.
-    unread: Option<Answers>,
-    /// Called station: until then the digipeaters may still repeat our ConnectAck.
-    /// `INFINITY` while it is on the air at the end.
-    echo_until: f64,
     life: Lifetime,
     until: f64,
     extends_left: u32,
@@ -106,9 +121,7 @@ struct Entry {
     /// burst or after our Disc to it, over its route, set when that burst ends. A later
     /// end does not shorten it. The peer's DiscAck ends it with the entry.
     wait_until: f64,
-    /// An answer of this kind, due in its slot: from the time given to one turnaround
-    /// after it, busy channel or not.
-    due: Option<(f64, Kind)>,
+    due: Option<Due>,
     own: Option<Own>,
 }
 
@@ -150,8 +163,6 @@ impl Dead {
             calls,
             disc,
             answers: Answers::All,
-            unread: None,
-            echo_until: f64::NEG_INFINITY,
             life,
             until: now + life.horizon_s,
             extends_left: life.extends,
@@ -198,25 +209,14 @@ impl Dead {
         if disc_ack || end == End::Closed {
             e.answers = Answers::Disc;
         }
-        // `ack_until` is finite until the caller has spoken, and `retry` is false after a
-        // ConnectAck: this wait is the one for its repeats.
-        if !s.route.caller && s.route.hops() > 0 {
-            e.echo_until = match s.phase {
-                Phase::Sending { kind: Kind::ConnectAck, .. } => f64::INFINITY,
-                Phase::Wait { deadline, retry: false, .. } if s.ack_until.is_finite() => deadline,
-                _ => f64::NEG_INFINITY,
-            };
-        }
         let mut on_air = None;
         match (end, s.phase) {
             (End::Dropped, _) => e.own = Some(Own { held: Some(now), ..Own::first(now) }),
             (End::Abort, phase) => {
-                // The session's next burst goes as the Disc, at its own time. If the peer
-                // has had a DISCONNECT's Disc, none of our own goes, but an answer due
-                // still goes as a Disc: the peer's burst shows it missed DISCONNECT's.
+                // The session's next burst goes as the Disc, at its own time.
                 let at = match phase {
                     Phase::Respond { at, kind: Kind::DiscAck, .. } => {
-                        e.due = Some((at, Kind::DiscAck));
+                        e.due = Some(Due { at, kind: Kind::DiscAck, again: false });
                         Some(at)
                     }
                     // A repeated ConnectAck: the caller is still connecting, and would
@@ -225,7 +225,7 @@ impl Dead {
                     Phase::Respond { kind: Kind::ConnectAck, initiated: false, .. } => None,
                     // Our own Disc stays as a fallback, in case the answer misses its slot.
                     Phase::Respond { at, initiated: false, .. } => {
-                        e.due = Some((at, Kind::Disc));
+                        e.due = Some(Due { at, kind: Kind::Disc, again: !s.peer_asks });
                         Some(at)
                     }
                     // A direct session's Data retry may be waiting out its retry slots,
@@ -236,15 +236,18 @@ impl Dead {
                         on_air = Some(OnAir { key, wait: after_tx_s, again: false });
                         Some(now)
                     }
-                    Phase::Wait { deadline, recheck, .. } => {
-                        e.wait_until = deadline.max(recheck);
+                    // A retry keeps clear of the peer's retries too, and so may wait longer
+                    // than the answer can take. There is no retry any more.
+                    Phase::Wait { deadline, retry, recheck } => {
+                        e.wait_until = if retry { s.answer_by } else { deadline }.max(recheck);
                         Some(now)
                     }
                     Phase::Idle => Some(now),
                 };
-                // None once the peer has closed, nor after DISCONNECT's Disc.
-                if e.answers == Answers::All && s.disc_tries == 0 {
-                    e.own = at.map(Own::first);
+                // None once the peer has closed. After a DISCONNECT's Disc one goes, not two:
+                // that Disc counts as the first.
+                if e.answers == Answers::All {
+                    e.own = at.map(|at| Own { again: s.disc_tries == 0, ..Own::first(at) });
                 }
             }
             (End::Closed | End::Lost, _) => {}
@@ -280,30 +283,12 @@ impl Dead {
     pub(crate) fn on_rx(&mut self, now: f64, rx: &RxBurst, live: Option<u8>) -> bool {
         self.entries.retain(|e| now <= e.until);
         let h = rx.header;
-        // A connect burst on an entry's id that is not its session's (other calls or path,
-        // or calls we could not read), over any route: a new session may have started on
-        // the id, and our Disc would end it. The entry answers nothing more, but keeps its
-        // refusal and its wait. If the calls were only unreadable, the session's own
-        // ConnectAck ends the silence.
-        if matches!(h.kind, Kind::ConnectReq | Kind::ConnectAck) {
-            let readable = parse_calls(rx).is_some();
-            for e in self.entries.iter_mut().filter(|e| e.id == h.session) {
-                if e.calls.carried_by(rx) {
-                    if h.kind == Kind::ConnectAck && e.route.accepts(&h) {
-                        e.answers = e.unread.take().unwrap_or(e.answers);
-                    }
-                    continue;
-                }
-                // A repeat of our own ConnectAck. No later burst would end the silence: no
-                // ConnectAck is addressed to a called station.
-                if !readable && h.kind == Kind::ConnectAck && h.up() && h.hop() > 0 && now <= e.echo_until {
-                    continue;
-                }
-                if readable {
-                    e.unread = None;
-                } else if e.answers != Answers::Nothing {
-                    e.unread = Some(e.answers);
-                }
+        // A connect burst on an entry's id that carries other calls or another path, over any
+        // route: a new session may have started on the id, and our Disc would end it. The
+        // entry answers nothing more, but keeps its refusal and its wait. One whose calls we
+        // could not read changes nothing: it may be a copy or a repeat of the session's own.
+        if matches!(h.kind, Kind::ConnectReq | Kind::ConnectAck) && parse_calls(rx).is_some() {
+            for e in self.entries.iter_mut().filter(|e| e.id == h.session && !e.calls.carried_by(rx)) {
                 e.answers = Answers::Nothing;
                 e.due = None;
                 e.own = None;
@@ -315,7 +300,13 @@ impl Dead {
         // A ConnectReq belongs to the entry whose calls it carries, not to a newer entry of
         // another caller on the id: that would hide the refusal.
         let ours = |e: &Entry| {
-            e.id == h.session && e.route.accepts(&h) && (h.kind != Kind::ConnectReq || e.calls.carried_by(rx))
+            let kind_ok = match h.kind {
+                Kind::ConnectReq => e.calls.carried_by(rx),
+                // Only a caller gets one. Its calls may be unreadable: see above.
+                Kind::ConnectAck => e.route.caller,
+                _ => true,
+            };
+            e.id == h.session && e.route.accepts(&h) && kind_ok
         };
         let Some(i) = self.entries.iter().rposition(ours) else {
             return false;
@@ -361,7 +352,8 @@ impl Dead {
         // The entry lasts until the answer's slot has passed.
         let at = now + self.turnaround_s;
         e.until = e.until.max(at + self.turnaround_s);
-        e.due = Some((at, kind));
+        let asks = h.ncw > 0 || h.flags & FLAG_POLL != 0;
+        e.due = Some(Due { at, kind, again: kind == Kind::Disc && !asks });
         true
     }
 
@@ -385,28 +377,28 @@ impl Dead {
     ///
     /// An answer goes in its slot, busy channel or not, and is dropped once its slot has
     /// passed. Our own Disc goes once the channel is clear, no entry waits and no answer
-    /// is due; an answer Disc to its entry takes its place, and that of the second. It is
-    /// dropped once a busy channel has held it back for `busy_limit_s`, or with its entry.
+    /// is due; an answer Disc to its entry takes its place, and that of the second (but
+    /// see `Due::again`). It is dropped once a busy channel has held it back for `busy_limit_s`, or with its entry.
     pub(crate) fn poll(&mut self, now: f64, busy: bool, live_quiet: bool) -> Option<Burst> {
         // A second burst would take `on_air` from the first, and its wait with it.
         debug_assert!(self.on_air.is_none(), "polled while an ended session's burst is on the air");
         self.entries.retain(|e| now <= e.until);
         let turnaround = self.turnaround_s;
         for e in &mut self.entries {
-            e.due = e.due.filter(|&(at, _)| now - at <= turnaround);
+            e.due = e.due.filter(|d| now - d.at <= turnaround);
         }
-        let first = (self.entries.iter_mut().filter(|e| e.due.is_some_and(|(at, _)| at <= now)))
-            .min_by(|a, b| a.due.unwrap().0.total_cmp(&b.due.unwrap().0));
+        let first = (self.entries.iter_mut().filter(|e| e.due.is_some_and(|d| d.at <= now)))
+            .min_by(|a, b| a.due.unwrap().at.total_cmp(&b.due.unwrap().at));
         if let Some(e) = first {
-            let (_, kind) = e.due.take().unwrap();
+            let Due { kind, again, .. } = e.due.take().unwrap();
             let wait = if kind == Kind::Disc {
                 e.own = None;
-                e.life.disc_wait_s
+                e.life.wait_after_disc(again)
             } else {
                 0.0
             };
             let (key, header) = (e.key, Header { kind, ..e.disc });
-            return Some(self.send(key, header, wait, false));
+            return Some(self.send(key, header, wait, again));
         }
         let waits = self.entries.iter().any(|e| e.due.is_some()) || self.waits(now);
         let mut out = None;
@@ -415,7 +407,7 @@ impl Dead {
             if !busy {
                 own.held = None;
                 if !waits && live_quiet && out.is_none() {
-                    let wait = if own.again { e.life.disc_again_s } else { e.life.disc_wait_s };
+                    let wait = e.life.wait_after_disc(own.again);
                     out = Some((e.key, e.disc, wait, own.again));
                     e.own = None;
                 }
@@ -438,9 +430,6 @@ impl Dead {
         match self.entries.iter_mut().find(|e| e.key == a.key) {
             Some(e) => {
                 e.wait_until = e.wait_until.max(now + a.wait);
-                if e.echo_until == f64::INFINITY {
-                    e.echo_until = now + a.wait;
-                }
                 // The wait goes with the entry, so the entry lasts as long.
                 e.until = e.until.max(e.wait_until);
                 if a.again {
@@ -462,7 +451,7 @@ impl Dead {
     /// True if an answer is due now, and goes at the next `poll`.
     #[cfg(test)]
     pub(crate) fn answer_due(&self, now: f64) -> bool {
-        self.entries.iter().any(|e| e.due.is_some_and(|(at, _)| now >= at && now - at <= self.turnaround_s))
+        self.entries.iter().any(|e| e.due.is_some_and(|d| now >= d.at && now - d.at <= self.turnaround_s))
     }
 
     /// True if the burst on the air is an entry's.
@@ -493,7 +482,7 @@ mod tests {
             retries_s: 50.0,
             extends: 3,
             disc_wait_s: 1.2,
-            disc_again_s: 1.2,
+            disc_again_s: 0.8,
             peer_first_s: 1.2,
             busy_limit_s: 60.0,
         };
@@ -588,7 +577,7 @@ mod tests {
     fn the_second_disc_goes_though_the_entry_would_expire() {
         let mut dead = own_disc_due();
         assert_eq!(sent(&mut dead, 99.9), Some((Kind::Disc, 5)));
-        assert_eq!(sent(&mut dead, 99.9 + 0.2 + 1.2 + 0.01), Some((Kind::Disc, 5)));
+        assert_eq!(sent(&mut dead, 99.9 + 0.2 + 0.8 + 0.01), Some((Kind::Disc, 5)));
     }
 
     /// The busy limit counts one stretch of busy channel. A clear channel ends the stretch,
@@ -600,6 +589,50 @@ mod tests {
         assert!(dead.poll(10.0, false, false).is_none());
         assert!(dead.poll(63.0, true, true).is_none());
         assert_eq!(sent(&mut dead, 64.0), Some((Kind::Disc, 5)));
+    }
+
+    /// The wait after a Disc of ours covers a DiscAck only if another Disc follows: after
+    /// the first of our own, and after the answer to an ack. Else it is the full one.
+    #[test]
+    fn the_wait_after_a_disc_depends_on_whether_another_follows() {
+        let ends = |dead: &Dead| (0..400).map(|i| i as f64 * 0.01).find(|&t| !dead.waits(t)).unwrap();
+        let (again, full) = (0.8, 1.2);
+        let mut own = own_disc_due();
+        assert_eq!(sent(&mut own, 1.2), Some((Kind::Disc, 5)));
+        assert!((ends(&own) - (1.4 + again)).abs() < 0.02, "first Disc of our own");
+        assert_eq!(sent(&mut own, 2.21), Some((Kind::Disc, 5)));
+        assert!((ends(&own) - (2.41 + full)).abs() < 0.02, "second Disc of our own");
+        for (asks, wait) in [(true, full), (false, again)] {
+            let mut dead = table(&[5]);
+            let mut burst = from_peer(Kind::Data, 5);
+            if !asks {
+                burst.header.flags &= !FLAG_POLL;
+            }
+            assert!(dead.on_rx(0.0, &burst, None));
+            assert_eq!(sent(&mut dead, TURNAROUND), Some((Kind::Disc, 5)));
+            assert!((ends(&dead) - (TURNAROUND + 0.2 + wait)).abs() < 0.02, "answer, peer asks {asks}");
+            assert_eq!(dead.to_go(), !asks, "peer asks {asks}: a second Disc");
+        }
+    }
+
+    /// Our own Disc would make another entry's answer miss its slot.
+    #[test]
+    fn our_own_disc_waits_for_another_entrys_answer() {
+        let mut dead = table(&[5, 7]);
+        assert!(dead.on_rx(0.0, &connect_burst(Kind::ConnectAck, 5, ("LA1AAA", "LA2BBB"), &[], false, 0), None));
+        assert!(dead.on_rx(1.0, &from_peer(Kind::Disc, 7), None));
+        assert_eq!(sent(&mut dead, 1.25), None);
+        assert_eq!(sent(&mut dead, 1.0 + TURNAROUND), Some((Kind::DiscAck, 7)));
+        assert_eq!(sent(&mut dead, 1.6), Some((Kind::Disc, 5)));
+    }
+
+    #[test]
+    fn another_call_on_the_id_keeps_the_wait() {
+        let mut dead = own_disc_due();
+        assert_eq!(sent(&mut dead, 1.2), Some((Kind::Disc, 5)));
+        assert!(!dead.on_rx(1.5, &connect_burst(Kind::ConnectReq, 5, ("LA3CCC", "LA4DDD"), &[], true, 0), None));
+        assert!(dead.holds(1.4 + 0.8 - 0.05), "the wait for the DiscAck was dropped");
+        assert!(!dead.holds(1.4 + 0.8 + 0.05), "our second Disc was kept");
     }
 
     #[test]

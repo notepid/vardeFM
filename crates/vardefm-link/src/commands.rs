@@ -38,7 +38,7 @@ impl Link {
 
     /// A random non-zero session id not heard in the last [`Self::heard_id_s`]. If every
     /// id has been heard, any non-zero id.
-    fn pick_session_id(&mut self, now: f64) -> u8 {
+    pub(crate) fn pick_session_id(&mut self, now: f64) -> u8 {
         let keep = self.heard_id_s();
         let free: Vec<u8> = (1..=255).filter(|&id| now - self.heard_ids[id as usize] > keep).collect();
         let n = self.rng.next_u32();
@@ -92,7 +92,7 @@ impl Link {
         match std::mem::replace(&mut self.state, State::Idle) {
             State::Connected(s) => {
                 let life = self.lifetime(&s.route);
-                let after_tx_s = self.after_tx_s(&s);
+                let after_tx_s = self.after_tx_s(&s).min(self.response_wait(s.route.hops(), s.last_tx_s));
                 self.dead.on_end(now, &s, end, life, after_tx_s);
                 // We have used the id until now: a new session must not pick it.
                 self.heard_ids[s.id as usize] = now;
