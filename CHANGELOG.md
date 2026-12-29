@@ -146,13 +146,12 @@ calling station may answer a call from the station it calls.
 - **Two stations that call each other can connect.** If each sent its call
   before it had decoded the other's, both ignored the other's call until both gave up
   after about 20 s. Now a calling station answers a call from the station it is calling,
-  and its own call ends. Its host gets `PENDING` and then `CONNECTED <other> <own>`, with
-  the other station as the caller. The station that answers must have `LISTEN ON`, and
-  both calls must take the same path. It is enough that one of the two stations has this
-  version. Calls that start before either station hears the other key up can still fail,
-  as their retries may keep colliding. Pat may hang in such a session if it listens while
-  it calls: this is from its source, not tried. See [docs/PROTOCOL.md](docs/PROTOCOL.md)
-  sections 3.1 and 4.4. (#75)
+  and its own call ends. Its host gets `DISCONNECTED` for its own call, then `PENDING`
+  and `CONNECTED <other> <own>`, with the other station as the caller. The station that
+  answers must have `LISTEN ON`, and both calls must take the same path. It is enough
+  that one of the two stations has this version. Calls that start before either station
+  hears the other key up can still fail, as their retries may keep colliding. See
+  [docs/PROTOCOL.md](docs/PROTOCOL.md) sections 3.1 and 4.4. (#75)
 - **`tone` checks its arguments before keying the radio.** It refuses a negative or
   non-finite `--level` or `--tx-gain` or their product, a `--freq` that is not above
   0 and below 24 kHz, and a `--seconds` shorter than one sample or longer than 600.

@@ -273,9 +273,7 @@ and checked by the `fer_gate` test. That file is the reference; roughly, the poi
     own request.
   - With `LISTEN OFF` a station ignores the request and keeps calling, as its host may
     hang up on a session it did not start. The other answers if it has `LISTEN ON`; if
-    neither has, both calls fail. Pat's driver, from its source, does hang up. With
-    `LISTEN ON` it hands such a session to both its dialer and its listener, and may then
-    hang (section 4.4).
+    neither has, both calls fail. Pat's driver, from its source, does hang up.
   - Over different paths both keep calling. A request heard on one path does not show
     that the answer would get back on it. A call can still come up once the other
     station has given up its own, if that station has `LISTEN ON`.
@@ -547,7 +545,7 @@ Each command gets `OK`, or `WRONG` if it is invalid.
 | Line | When |
 |---|---|
 | `CONNECTED <source> <destination> NARROW` (or `WIDE`) | Session up. `source` is the calling station: after our own `CONNECT`, the target if we answered its call to us instead (section 3.1). The host then has the called station's role. |
-| `DISCONNECTED` | Session closed for any reason: DISCONNECT, ABORT, peer closed, link lost, or connect failed. |
+| `DISCONNECTED` | Session closed for any reason: DISCONNECT, ABORT, peer closed, link lost, or connect failed. Also sent when a host's own call ends because the station it called was calling too (section 4.4). |
 | `PENDING` | Called side: a connect request for us arrived (followed by `CONNECTED`). Also after our own `CONNECT`, if we answered a call from its target instead (section 3.1). |
 | `CANCELPENDING` | Reserved; not sent yet. |
 | `BUFFER <n>` | Bytes queued and not yet acknowledged. Sent after every read from the data port (even if *n* is unchanged), and whenever acknowledgements change *n*, down to `BUFFER 0`. A report that follows a write therefore already counts that write. |
@@ -581,12 +579,15 @@ travel on different sockets.
 - `CONNECTED` always ends with `NARROW` or `WIDE`, like VARA FM's bandwidth field
   (the VARA document's example is `CONNECTED EA5HVK-7 EB1MS-3 WIDE`).
 - With `LISTEN ON`, a `CONNECT` can end in a session that the other station called
-  (section 3.1, crossed calls): `PENDING`, then `CONNECTED` with the target as `source`.
-  The host must take its role from that order. Whether real VARA does this is unverified.
-  Pat may hang, going by its source (not tried): its dialer and its listener race for the
-  session, and if the dialer comes first, both ends wait for the other to start. The
-  keepalives then hold the session up until a host ends it. To avoid this, turn listening
-  off in Pat while calling a station that may be calling you.
+  (section 3.1, crossed calls): `DISCONNECTED` for the host's own call, then `PENDING`,
+  then `CONNECTED` with the target as `source`. The host must keep listening after that
+  `DISCONNECTED`, and take its role from the order in `CONNECTED`. What real VARA does
+  here is unverified. The `DISCONNECTED` is there for Pat. Without it, Pat 1.1.0 gives the
+  session to both its dialer and its listener. If the dialer comes first, both ends wait
+  for the other to start, and the keepalives hold the session up until a host ends it.
+- Pat 1.1.0 drops a call that comes in while it waits for a clear channel to make its own:
+  it goes on to dial during the new session, and then hangs up. It has not sent `CONNECT`
+  when the call comes in, so to VardeFM this is an ordinary incoming call.
 - `LISTEN ON/OFF` does not drop an active session (VARA's document says it does).
 - After `ABORT`, `DISCONNECTED` is always sent (Pat notes that VARA sometimes omits it).
 - `DISCONNECT` or `ABORT` with no session gives `OK` and nothing else.

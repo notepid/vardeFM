@@ -26,14 +26,15 @@ fn call_both(mut net: Net, first: usize, offset: f64, a_via: &[&str], b_via: &[&
 }
 
 /// The call of station `caller` (0 for A, 1 for B) comes up at both ends, and data passes
-/// both ways.
+/// both ways. The host of the other, which was calling too, first hears that its own call
+/// has ended.
 fn check_caller(mut net: Net, caller: usize) {
     net.run_until(120.0, |n| n.both_connected() || n.both_idle());
     assert!(net.both_connected(), "both gave up");
     let b = net.b();
     let up = LinkEvent::Connected { source: CALLS[caller].into(), destination: CALLS[1 - caller].into() };
     let ends = [A, b];
-    assert_eq!(net.nodes[ends[1 - caller]].events, [LinkEvent::Pending, up.clone()]);
+    assert_eq!(net.nodes[ends[1 - caller]].events, [LinkEvent::Disconnected, LinkEvent::Pending, up.clone()]);
     assert_eq!(net.nodes[ends[caller]].events, [up]);
     let (to_b, to_a) = (data(300, 1), data(300, 2));
     net.write(A, &to_b);

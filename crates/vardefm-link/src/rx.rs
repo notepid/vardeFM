@@ -141,6 +141,10 @@ impl Link {
     /// Not over another path: hearing the request does not show that our answer would get
     /// back, and our own call may be on the only path that works. `refused` is not checked:
     /// our host is now asking for a session with this station.
+    ///
+    /// The host is told DISCONNECTED for its own call first. Otherwise Pat takes the
+    /// CONNECTED for the answer to its CONNECT as well as for an incoming call, and may
+    /// wait for the other station to start, which waits for us.
     fn on_crossed_call(&mut self, now: f64, rx: &RxBurst, req: u8) {
         let State::Connecting { mycall, target, digis: ours, .. } = &self.state else { return };
         let Some((src, dst, route)) = self.incoming_call(rx) else { return };
@@ -148,6 +152,7 @@ impl Link {
         if !crossed {
             return;
         }
+        self.events.push(LinkEvent::Disconnected);
         self.answer_call(now, rx.header.session, dst, src, route, req);
     }
 
