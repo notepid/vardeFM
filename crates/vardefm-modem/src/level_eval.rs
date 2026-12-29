@@ -78,8 +78,8 @@
 //! detection out, and on another channel detection can be what limits a burst:
 //! `narrow` on the flat data port decodes within about 1 dB of the mic path here
 //! at levels 0 to 3 and about 3 dB above it at levels 4 to 6, while the receiver
-//! finds its bursts only from about 6 dB above the mic path's robust levels
-//! (`level_table`, which runs the receiver, shows it).
+//! needs about 6 dB more than on the mic path at levels 0 to 2, where finding
+//! the burst is what fails (`level_table`, which runs the receiver, shows it).
 
 use super::*;
 use crate::detect_eval::{

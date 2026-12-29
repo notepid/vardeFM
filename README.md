@@ -132,7 +132,7 @@ vardefm sim --mode narrow --mod qpsk --cnr 12 --ppm 80
 vardefm sim --mode narrow --mod qpsk --cnr 25 --fading rayleigh:20
 
 # The same mode through the flat data port of a radio set to 12.5 kHz, 2.5 kHz deviation.
-# Frames are found less easily there: at 12 dB CNR about half are lost.
+# Frames are found less easily there than on the mic path, so it takes more signal.
 vardefm sim --mode narrow --mod qpsk --cnr 16 --channel data-12k5:dev=2500
 
 # Bit-error table over signal level for every modulation (uncoded)
