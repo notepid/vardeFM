@@ -4,6 +4,7 @@
 //! (`poll`), and the end of our burst (`tx_done`). It also holds back the bursts we
 //! start ourselves (`holds`).
 
+use super::wire::parse_calls;
 use super::{Calls, Phase, Route, Session, OFFSET_MOD, RETRY_BACKOFF_S};
 use vardefm_modem::{Burst, Header, Kind, RxBurst};
 
@@ -89,6 +90,10 @@ struct Entry {
     /// an empty bitmap, so the peer does not take data we threw away as delivered.
     disc: Header,
     answers: Answers,
+    /// What the entry answered before a connect burst whose calls we could not read
+    /// silenced it. The session's own ConnectAck, readable, brings that back: the
+    /// unreadable burst was most likely a copy of it, heard part way along the route.
+    unread: Option<Answers>,
     life: Lifetime,
     until: f64,
     extends_left: u32,
@@ -142,6 +147,7 @@ impl Dead {
             calls,
             disc,
             answers: Answers::All,
+            unread: None,
             life,
             until: now + life.horizon_s,
             extends_left: life.extends,
@@ -264,9 +270,22 @@ impl Dead {
         // A connect burst on an entry's id that is not its session's (other calls or path,
         // or calls we could not read), over any route: a new session may have started on
         // the id, and our Disc would end it. The entry answers nothing more, but keeps its
-        // refusal and its wait.
+        // refusal and its wait. If the calls were only unreadable, the session's own
+        // ConnectAck ends the silence.
         if matches!(h.kind, Kind::ConnectReq | Kind::ConnectAck) {
-            for e in self.entries.iter_mut().filter(|e| e.id == h.session && !e.calls.carried_by(rx)) {
+            let readable = parse_calls(rx).is_some();
+            for e in self.entries.iter_mut().filter(|e| e.id == h.session) {
+                if e.calls.carried_by(rx) {
+                    if h.kind == Kind::ConnectAck && e.route.accepts(&h) {
+                        e.answers = e.unread.take().unwrap_or(e.answers);
+                    }
+                    continue;
+                }
+                if readable {
+                    e.unread = None;
+                } else if e.answers != Answers::Nothing {
+                    e.unread = Some(e.answers);
+                }
                 e.answers = Answers::Nothing;
                 e.due = None;
                 e.own = None;
@@ -401,6 +420,8 @@ impl Dead {
         match self.entries.iter_mut().find(|e| e.key == a.key) {
             Some(e) => {
                 e.wait_until = e.wait_until.max(now + a.wait);
+                // The wait goes with the entry, so the entry lasts as long.
+                e.until = e.until.max(e.wait_until);
                 if a.again {
                     e.own = Some(Own { at: now + a.wait, held: None, again: false });
                 }
@@ -514,5 +535,47 @@ mod tests {
         let ack = connect_burst(Kind::ConnectAck, 5, ("LA1AAA", "LA2BBB"), &[], false, 0);
         assert!(dead.on_rx(t, &ack, None));
         assert_eq!(sent(&mut dead, t + 1.2), Some((Kind::Disc, 5)));
+    }
+
+    /// Also once its extensions are used up, an entry lasts until the wait after its
+    /// answer has run out.
+    #[test]
+    fn expiry_does_not_shorten_the_wait_after_an_answer() {
+        let mut dead = table(&[5]);
+        dead.entries[0].extends_left = 0;
+        let t = 100.0 - 0.1;
+        assert!(dead.on_rx(t, &from_peer(Kind::Data, 5), None));
+        assert_eq!(sent(&mut dead, t + TURNAROUND), Some((Kind::Disc, 5)));
+        let wait_ends = t + TURNAROUND + 0.2 + 1.2;
+        assert_eq!(sent(&mut dead, wait_ends - 0.1), None);
+        assert!(dead.holds(wait_ends - 0.1), "the wait ended with the entry");
+        assert!(!dead.holds(wait_ends + 0.1));
+    }
+
+    /// A table with one entry, for session 5, whose own Disc is due at 1.2 s: its
+    /// ConnectAck came at 0 s.
+    fn own_disc_due() -> Dead {
+        let mut dead = table(&[5]);
+        assert!(dead.on_rx(0.0, &connect_burst(Kind::ConnectAck, 5, ("LA1AAA", "LA2BBB"), &[], false, 0), None));
+        dead
+    }
+
+    /// The busy limit counts one stretch of busy channel. A clear channel ends the stretch,
+    /// even if the live session keeps the Disc back then.
+    #[test]
+    fn a_clear_channel_restarts_the_busy_limit_of_our_own_disc() {
+        let mut dead = own_disc_due();
+        assert!(dead.poll(2.0, true, true).is_none());
+        assert!(dead.poll(10.0, false, false).is_none());
+        assert!(dead.poll(63.0, true, true).is_none());
+        assert_eq!(sent(&mut dead, 64.0), Some((Kind::Disc, 5)));
+    }
+
+    #[test]
+    fn another_call_on_the_id_drops_our_own_disc() {
+        let mut dead = own_disc_due();
+        assert!(!dead.on_rx(0.5, &connect_burst(Kind::ConnectReq, 5, ("LA3CCC", "LA4DDD"), &[], true, 0), None));
+        assert_eq!(sent(&mut dead, 2.0), None, "our Disc went into the new session");
+        assert!(!dead.holds(2.0));
     }
 }

@@ -280,10 +280,10 @@ fn abort_after_our_connect_ack_sends_the_disc() {
     assert_eq!((disconnects(&net, A), disconnects(&net, b)), (1, 1));
 }
 
-/// A jammed channel after the abort's Disc went out: nothing more goes after the
-/// carrier, since the peer has had the Disc. B cannot hear A.
+/// A carrier from the end of the abort's first Disc until past the busy timeout: the
+/// second Disc is dropped, and does not go after the carrier. B cannot hear A.
 #[test]
-fn a_jammed_channel_after_the_first_abort_disc_sends_no_parting_disc() {
+fn a_channel_jammed_after_the_first_abort_disc_drops_the_second() {
     let mut net = quiet_session(324, &[]);
     let b = net.b();
     net.set_hears(|to, from| to != from && !(to == b && from == A));
@@ -442,7 +442,7 @@ fn the_abort_disc_waits_out_a_carrier() {
 }
 
 /// As above, but the carrier outlasts the busy timeout: the Disc is dropped then, as the
-/// parting Disc of a session the busy timeout drops is, and the link is idle. It is not
+/// own Disc of a session the busy timeout drops is, and the link is idle. It is not
 /// sent whenever the channel next goes quiet. With the busy timeout turned off, the
 /// route's floor stands in for it. B is switched off, so it sends nothing A would
 /// answer.
