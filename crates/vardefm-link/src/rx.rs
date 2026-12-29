@@ -129,17 +129,24 @@ impl Link {
         self.answer_call(now, rx.header.session, local, src, route, req);
     }
 
-    /// A ConnectReq while we are calling. If our target is calling us, the station with the
-    /// lower call sign drops its own call and answers, so exactly one yields. Not with
-    /// LISTEN OFF: a host may hang up on a session it did not start (Pat does). Not over
-    /// another path: hearing the request does not show that our answer would get back, and
-    /// our own call may be on the only path that works. `refused` is not checked: our host
-    /// has since asked for a session with this station.
+    /// A ConnectReq while we are calling. If it is our target calling us, we answer it like
+    /// any other call, and our own call ends. There is no tie-break: neither station can
+    /// know what the other has decoded.
+    ///
+    /// Not while our own request is on the air: the target may decode and answer it too,
+    /// and then neither is left calling. With that, on a direct path the two cannot both
+    /// answer as long as a request is decoded in less time than it takes to send one: the
+    /// target has then decoded our last request before or while it sent the one we now hear.
+    ///
+    /// Not with LISTEN OFF: a host may hang up on a session it did not start (Pat does).
+    /// Not over another path: hearing the request does not show that our answer would get
+    /// back, and our own call may be on the only path that works. `refused` is not checked:
+    /// our host has since asked for a session with this station.
     fn on_crossed_call(&mut self, now: f64, rx: &RxBurst, req: u8) {
-        let State::Connecting { mycall, target, digis: ours, .. } = &self.state else { return };
+        let State::Connecting { mycall, target, digis: ours, sending, .. } = &self.state else { return };
         let Some((src, dst, route)) = self.incoming_call(rx) else { return };
         let crossed = src == *target && dst == *mycall && route.digis.iter().rev().eq(ours);
-        if !crossed || mycall >= target {
+        if !crossed || *sending {
             return;
         }
         self.answer_call(now, rx.header.session, dst, src, route, req);

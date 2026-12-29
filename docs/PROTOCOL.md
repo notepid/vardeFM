@@ -259,16 +259,20 @@ and checked by the `fer_gate` test. That file is the reference; roughly, the poi
 - **Crossed calls:** two stations may call each other before either has decoded the
   other's `ConnectReq`. A caller with `LISTEN ON` that decodes a `ConnectReq` from the
   station it is calling, addressed to the call sign it is calling from and over the same
-  path (both direct, or the same digipeaters in the opposite order), compares the two
-  call signs, SSID included, as upper-case ASCII strings. The lower one drops its own
-  call and answers with a `ConnectAck` as the called station, under the session id of
-  the request it heard. The higher one ignores the request and keeps calling. Up to
-  0.3.3 both ignore it and give up; it is enough that the station with the lower call
-  sign has this rule.
-  - With `LISTEN OFF` the lower one keeps calling too, as its host may hang up on a
-    session it did not start. The two calls then fail. Pat's driver, from its source,
-    does so. With `LISTEN ON` it hands such a session to both its dialer and its
-    listener.
+  path (both direct, or the same digipeaters in the opposite order), answers it like any
+  other call: with a `ConnectAck` as the called station, under the session id of that
+  request. Its own call ends there. There is no tie-break between the two calls, as
+  neither station can know what the other has decoded. Up to 0.3.3 a calling station
+  ignores the request, and two such stations both give up; it is enough that one of the
+  two has this rule.
+  - A station ignores such a request while its own `ConnectReq` is on the air. That
+    happens if it started to send before it had finished decoding the other's. The other
+    may then decode and answer its request, and if both answered, neither would be left
+    calling.
+  - With `LISTEN OFF` a station ignores the request and keeps calling, as its host may
+    hang up on a session it did not start. The other answers if it has `LISTEN ON`; if
+    neither has, both calls fail. Pat's driver, from its source, does hang up. With
+    `LISTEN ON` it hands such a session to both its dialer and its listener.
   - Over different paths both keep calling. A request heard on one path does not show
     that the answer would get back on it. A call can still come up once the other
     station has given up its own, if that station has `LISTEN ON`.
@@ -539,9 +543,9 @@ Each command gets `OK`, or `WRONG` if it is invalid.
 ### 4.2 Modem → host
 | Line | When |
 |---|---|
-| `CONNECTED <source> <destination> NARROW` (or `WIDE`) | Session up. `source` is the calling station: after our own `CONNECT`, the target if our call gave way to a crossed one (section 3.1). The host then has the called station's role. |
+| `CONNECTED <source> <destination> NARROW` (or `WIDE`) | Session up. `source` is the calling station: after our own `CONNECT`, the target if we answered its call to us instead (section 3.1). The host then has the called station's role. |
 | `DISCONNECTED` | Session closed for any reason: DISCONNECT, ABORT, peer closed, link lost, or connect failed. |
-| `PENDING` | Called side: a connect request for us arrived (followed by `CONNECTED`). Also after our own `CONNECT`, if it gave way to a call from its target (section 3.1). |
+| `PENDING` | Called side: a connect request for us arrived (followed by `CONNECTED`). Also after our own `CONNECT`, if we answered a call from its target instead (section 3.1). |
 | `CANCELPENDING` | Reserved; not sent yet. |
 | `BUFFER <n>` | Bytes queued and not yet acknowledged. Sent after every read from the data port (even if *n* is unchanged), and whenever acknowledgements change *n*, down to `BUFFER 0`. A report that follows a write therefore already counts that write. |
 | `PTT ON` / `PTT OFF` | Transmitter keyed / released. |

@@ -19,14 +19,16 @@ fn crossed(mut net: Net, first: usize, offset: f64, a_via: &[&str], b_via: &[&st
     net
 }
 
-/// B's call comes up at both ends, and data passes both ways.
-fn check_b_is_the_caller(mut net: Net) {
+/// The call of station `caller` (0 for A, 1 for B) comes up at both ends, and data passes
+/// both ways.
+fn check_caller(mut net: Net, caller: usize) {
     net.run_until(120.0, |n| n.both_connected() || n.both_idle());
     assert!(net.both_connected(), "both gave up");
     let b = net.b();
-    let up = LinkEvent::Connected { source: CALLS[1].into(), destination: CALLS[0].into() };
-    assert_eq!(net.nodes[A].events, [LinkEvent::Pending, up.clone()]);
-    assert_eq!(net.nodes[b].events, [up]);
+    let up = LinkEvent::Connected { source: CALLS[caller].into(), destination: CALLS[1 - caller].into() };
+    let ends = [A, b];
+    assert_eq!(net.nodes[ends[1 - caller]].events, [LinkEvent::Pending, up.clone()]);
+    assert_eq!(net.nodes[ends[caller]].events, [up]);
     let (to_b, to_a) = (data(300, 1), data(300, 2));
     net.write(A, &to_b);
     net.write(b, &to_a);
@@ -36,21 +38,39 @@ fn check_b_is_the_caller(mut net: Net) {
 }
 
 /// The second call comes while the first station's request is on the air. The second hears
-/// it and waits, so the two never key up over each other: each decodes the other's
-/// requests. When exactly it comes during that request makes no difference to what is sent.
+/// it and waits, so the two never key up over each other, and it decodes and answers that
+/// request before it has sent its own. When exactly it comes during that request makes no
+/// difference to what is sent.
 ///
 /// Not covered: calls so close together that the first requests collide.
 #[test]
-fn the_lower_call_sign_yields_whoever_called_first() {
+fn a_calling_station_answers_a_call_from_its_target() {
     for first in [0, 1] {
-        check_b_is_the_caller(crossed(Net::open(1, 0.0, &CALLS), first, 1.31, &[], &[]));
+        let mut net = crossed(Net::open(1, 0.0, &CALLS), first, 1.31, &[], &[]);
+        net.run_until(5.0, Net::both_connected);
+        check_caller(net, first);
+    }
+}
+
+/// The station that does not listen keeps calling, and the other answers it, also when the
+/// other called first.
+#[test]
+fn a_calling_station_that_does_not_listen_does_not_answer() {
+    for deaf in [0, 1] {
+        for first in [0, 1] {
+            let mut net = Net::open(1, 0.0, &CALLS);
+            net.nodes[deaf].node.link.set_listen(false);
+            check_caller(crossed(net, first, 1.31, &[], &[]), deaf);
+        }
     }
 }
 
 #[test]
-fn a_station_that_does_not_listen_does_not_yield() {
+fn crossed_calls_fail_if_neither_station_listens() {
     let mut net = Net::open(1, 0.0, &CALLS);
-    net.nodes[A].node.link.set_listen(false);
+    for n in &mut net.nodes {
+        n.node.link.set_listen(false);
+    }
     let mut net = crossed(net, A, 1.31, &[], &[]);
     net.settle(60.0);
     for n in &net.nodes {
@@ -58,14 +78,36 @@ fn a_station_that_does_not_listen_does_not_yield() {
     }
 }
 
+/// B has not finished decoding A's request when it starts its own. If it answered while
+/// sending, A could decode B's request and answer it too, and neither would be calling.
+#[test]
+fn a_crossed_call_is_not_answered_while_our_own_request_is_on_the_air() {
+    let modem = Arc::new(Modem::new(OfdmParams::narrow(), 0.1));
+    let mut link = Link::new(modem, LinkConfig::default(), 1);
+    link.set_mycalls(vec![CALLS[1].into()]);
+    link.set_listen(true);
+    link.connect(0.0, CALLS[1], CALLS[0], &[]).unwrap();
+    let mut now = 0.0;
+    while link.poll(now, false).is_none() {
+        now += DT;
+        assert!(now < 10.0, "no request sent");
+    }
+    let request = connect_burst(Kind::ConnectReq, 9, (CALLS[0], CALLS[1]), &[], false, 0);
+    link.on_burst(now + 0.1, &request);
+    assert!(matches!(link.state, State::Connecting { sending: true, .. }), "answered while sending");
+    link.tx_done(now + 1.85);
+    link.on_burst(now + 1.9, &request);
+    assert!(link.is_connected(), "did not answer after sending");
+}
+
 #[test]
 fn a_lost_answer_to_a_crossed_call_is_sent_again() {
     let mut net = crossed(Net::open(1, 0.0, &CALLS), A, 1.31, &[], &[]);
-    net.expect(30.0, keyed(A, Kind::ConnectAck));
-    net.lose_next = Some((A, 1));
-    net.expect(30.0, |e| matches!(e, Event::Lost { to: 1, why: Lost::Scripted, .. }));
+    net.expect(30.0, keyed(1, Kind::ConnectAck));
+    net.lose_next = Some((1, A));
+    net.expect(30.0, |e| matches!(e, Event::Lost { to: A, why: Lost::Scripted, .. }));
     net.run_until(30.0, Net::both_connected);
-    check_b_is_the_caller(net);
+    check_caller(net, A);
 }
 
 #[test]
@@ -78,7 +120,7 @@ fn crossed_calls_through_digipeaters_connect() {
     {
         let mut net = Net::chain(1, 0.0, a_via, LinkConfig::default());
         net.nodes[A].node.link.set_listen(true);
-        check_b_is_the_caller(crossed(net, A, offset, a_via, b_via));
+        check_caller(crossed(net, A, offset, a_via, b_via), A);
     }
 }
 
@@ -109,9 +151,12 @@ fn a_crossed_call_is_answered_though_its_host_aborted_it_before() {
     net.run_until(30.0, |n| n.nodes[A].node.link.is_connected());
     net.abort(A);
     assert!(net.nodes[A].node.link.refused.is_some());
+    // Well into B's retry: A hears the channel busy, and decodes the retry before its own
+    // request goes out.
+    net.run_until(10.0, |n| n.nodes[1].tx.as_ref().is_some_and(|t| n.now >= t.0 + 1.0));
     net.nodes[A].events.clear();
     net.connect(A, CALLS[0], CALLS[1], &[]);
-    check_b_is_the_caller(net);
+    check_caller(net, 1);
 }
 
 #[test]
@@ -122,8 +167,8 @@ fn only_the_target_calling_us_on_our_path_is_a_crossed_call() {
     type Case<'a> = (&'a str, &'a str, &'a [&'a str], &'a str, &'a str, &'a [&'a str], bool);
     let cases: [Case; 10] = [
         (a, b, &[], b, a, &[], true),
-        // The higher call sign keeps calling.
-        (b, a, &[], a, b, &[], false),
+        // Whichever call sign is the lower.
+        (b, a, &[], a, b, &[], true),
         (a, b, &[], "LA9ZZZ", a, &[], false),
         (a, b, &[], b, "LA9ZZZ", &[], false),
         (a, b, &[], "LA2BBB-2", a, &[], false),
