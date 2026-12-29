@@ -104,7 +104,7 @@ fn trial_with(
 }
 
 /// One trial for each of `seeds` seeds, in seed order, run on every core.
-fn trials(seeds: u32, trial: impl Fn(u32) -> Outcome + Sync) -> Vec<Outcome> {
+pub(super) fn trials<T: Send>(seeds: u32, trial: impl Fn(u32) -> T + Sync) -> Vec<T> {
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get() as u32);
     let trial = &trial;
     std::thread::scope(|scope| {

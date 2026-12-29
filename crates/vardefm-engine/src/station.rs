@@ -336,6 +336,52 @@ mod tests {
         assert_eq!(st.link_view().state, vardefm_link::LinkState::Connecting);
     }
 
+    /// A request heard in part before we key up is lost, even if the rest is heard after
+    /// our own burst. So a station cannot decode a call from the station it is calling
+    /// while its own request is on the air (PROTOCOL.md 3.1, crossed calls). The request is
+    /// at -50 dBFS, under the busy detector: a louder one raises BUSY as it starts, and
+    /// then we do not key up over it.
+    #[test]
+    fn transmitting_drops_a_half_received_request() {
+        let mut other = station();
+        other.host_line(0.0, "MYCALL LA2BBB");
+        other.host_line(0.0, "CONNECT LA2BBB LA1AAA");
+        let call = other.poll_tx(0.0).expect("a call is sent at once").audio;
+        let rms = (call.iter().map(|x| x * x).sum::<f32>() / call.len() as f32).sqrt();
+        let mut air = vec![0.0f32; BURST_AT];
+        air.extend(call.iter().map(|x| x * 10f32.powf(-50.0 / 20.0) / rms));
+        air.resize(air.len().div_ceil(CHUNK) * CHUNK + 30 * CHUNK, 0.0);
+        // Hears the call, and sends its own before chunk `key_up`, if any. Returns the
+        // chunk in which it first heard the channel busy, and its host's lines.
+        let hear = |key_up: Option<usize>| {
+            let mut st = station();
+            st.host_line(0.0, "MYCALL LA1AAA");
+            st.host_line(0.0, "LISTEN ON");
+            let mut busy_at = None;
+            for (step, chunk) in air.chunks(CHUNK).enumerate() {
+                let now = step as f64 * 0.01;
+                if key_up == Some(step) {
+                    st.host_line(now, "CONNECT LA1AAA LA2BBB");
+                    assert!(st.poll_tx(now).is_some(), "did not key up");
+                    st.tx_done(now);
+                }
+                st.rx_audio(now, chunk);
+                if st.busy() {
+                    busy_at.get_or_insert(step);
+                }
+            }
+            (busy_at, lines(&mut st))
+        };
+        let answered = |lines: &[String]| lines.iter().any(|l| l.starts_with("CONNECTED"));
+        let (busy_at, heard) = hear(None);
+        assert!(answered(&heard), "the call does not decode: {heard:?}");
+        // The last moment at which a new call still goes out over the other's.
+        let busy_at = busy_at.expect("never busy");
+        assert!(busy_at > BURST_AT / CHUNK + 10, "nothing of the burst heard before chunk {busy_at}");
+        let (_, heard) = hear(Some(busy_at));
+        assert!(!answered(&heard), "decoded a call across our own transmission: {heard:?}");
+    }
+
     /// Two stations connect, send data and disconnect, on one sample clock. An answer
     /// (to a ConnectReq, to a burst with data, to a Disc) keys up `turnaround_s` after
     /// the burst it answers was decoded, and a burst is decoded at most ncp/2 before its

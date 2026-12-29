@@ -1,13 +1,19 @@
 //! Two stations that call each other at nearly the same moment (issue #75).
 
+use super::together::trials;
 use super::*;
 
 const CALLS: [&str; 2] = ["LA1AAA", "LA2BBB-1"];
 
-/// A calls B over `a_via` and B calls A over `b_via`, `offset` s apart. `first`: who
-/// calls first, 0 for A, 1 for B.
+/// [`call_both`] with busy heard 0.2 s after key-up.
 fn crossed(mut net: Net, first: usize, offset: f64, a_via: &[&str], b_via: &[&str]) -> Net {
     net.key_up_s = 0.2;
+    call_both(net, first, offset, a_via, b_via)
+}
+
+/// A calls B over `a_via` and B calls A over `b_via`, `offset` s apart. `first`: who
+/// calls first, 0 for A, 1 for B.
+fn call_both(mut net: Net, first: usize, offset: f64, a_via: &[&str], b_via: &[&str]) -> Net {
     let calls = [(A, CALLS[0], CALLS[1], a_via), (net.b(), CALLS[1], CALLS[0], b_via)];
     let call = |net: &mut Net, i: usize| {
         let (at, me, target, via) = calls[i];
@@ -88,16 +94,12 @@ fn a_crossed_call_is_not_answered_while_our_own_request_is_on_the_air() {
     link.set_mycalls(vec![CALLS[1].into()]);
     link.set_listen(true);
     link.connect(0.0, CALLS[1], CALLS[0], &[]).unwrap();
-    let mut now = 0.0;
-    while link.poll(now, false).is_none() {
-        now += DT;
-        assert!(now < 10.0, "no request sent");
-    }
+    link.poll(0.0, false).expect("our request is due at once");
     let request = connect_burst(Kind::ConnectReq, 9, (CALLS[0], CALLS[1]), &[], false, 0);
-    link.on_burst(now + 0.1, &request);
+    link.on_burst(0.1, &request);
     assert!(matches!(link.state, State::Connecting { sending: true, .. }), "answered while sending");
-    link.tx_done(now + 1.85);
-    link.on_burst(now + 1.9, &request);
+    link.tx_done(1.85);
+    link.on_burst(1.9, &request);
     assert!(link.is_connected(), "did not answer after sending");
 }
 
@@ -199,5 +201,45 @@ fn only_the_target_calling_us_on_our_path_is_a_crossed_call() {
         link.on_burst(1.0, &connect_burst(Kind::ConnectReq, 9, (src, dst), theirs, false, route));
         assert_eq!(link.is_connected(), answered, "{case:?}");
         assert!(answered || matches!(link.state, State::Connecting { .. }));
+    }
+}
+
+/// How often crossed calls connect, and how long after the first call both ends are up:
+/// `cargo test --release -p vardefm-link crossed_call_rates -- --ignored --nocapture`.
+#[test]
+#[ignore = "prints figures, checks nothing"]
+fn crossed_call_rates() {
+    let seeds: u32 = std::env::var("SEEDS").map_or(200, |s| s.parse().unwrap());
+    let (d1, d2) = ("LA3DDD", "LA4EEE");
+    let near = [0.0, 0.1, 0.34, 0.6, 0.8, 1.31, 1.8];
+    // Up to just before the first request reaches the other end.
+    let one = [0.0, 1.0, 1.5, 2.0, 2.5, 3.0, 3.5];
+    let two = [0.0, 1.0, 2.0, 3.0, 4.0, 5.0];
+    for (a_via, b_via, offsets) in [(&[][..], &[][..], &near[..]), (&[d1], &[d1], &one), (&[d1, d2], &[d2, d1], &two)] {
+        for key_up_s in [0.2, 0.6] {
+            for &offset in offsets {
+                for first in [0, 1] {
+                    let up: Vec<f64> = trials(seeds, |seed| {
+                        // With no digipeaters this is A and B, hearing each other.
+                        let mut net = Net::chain(seed, 0.0, a_via, LinkConfig::default());
+                        net.nodes[A].node.link.set_listen(true);
+                        net.key_up_s = key_up_s;
+                        let mut net = call_both(net, first, offset, a_via, b_via);
+                        net.run_until(300.0, |n| n.both_connected() || n.both_idle());
+                        net.both_connected().then_some(net.now)
+                    })
+                    .into_iter()
+                    .flatten()
+                    .collect();
+                    let mean = up.iter().fold(0.0, |a, t| a + t) / up.len().max(1) as f64;
+                    println!(
+                        "{} digipeaters, busy after {key_up_s} s, {offset} s apart, {} first: {}/{seeds} connect, {mean:.1} s",
+                        a_via.len(),
+                        CALLS[first],
+                        up.len(),
+                    );
+                }
+            }
+        }
     }
 }

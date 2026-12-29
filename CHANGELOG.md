@@ -143,7 +143,7 @@ calling station may answer a call from the station it calls.
   older versions at the other end; the full effect needs the called station to have
   it, and with a second session on the channel, every station. See
   [docs/PROTOCOL.md](docs/PROTOCOL.md) section 3.2. (#76, thanks @ar3077 and @mustig)
-- **Two stations that call each other at the same time connect.** If each sent its call
+- **Two stations that call each other can connect.** If each sent its call
   before it had decoded the other's, both ignored the other's call until both gave up
   after about 20 s. Now a calling station answers a call from the station it is calling,
   and its own call ends. Its host gets `PENDING` and then `CONNECTED <other> <own>`, with
