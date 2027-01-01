@@ -144,6 +144,43 @@ fn abort_just_after_our_burst(seed: u32, lose_reply: bool) {
     assert_eq!((disconnects(&net, A), disconnects(&net, b)), (1, 1), "{what}");
 }
 
+/// ABORT before A has finished sending. B stays on and answers the whole burst.
+/// Even through a digipeater the Disc belongs in A's slot after that answer.
+#[test]
+fn abort_during_our_burst_waits_for_the_live_peers_answer() {
+    for digis in [&[][..], &["LA3DDD"][..]] {
+        for fraction in [0.0, 0.5, 0.9] {
+            let mut net = quiet_session(205, digis);
+            let b = net.b();
+            net.write(A, &data(5000, 205));
+            net.run_until(30.0, |n| n.nodes[A].tx.is_some());
+            let tx = net.nodes[A].tx.as_ref().unwrap();
+            assert_eq!(tx.2.header.kind, Kind::Data);
+            let at = tx.0 + fraction * (tx.1 - tx.0);
+            net.run_until(10.0, |n| n.now >= at);
+            assert!(net.nodes[A].tx.is_some(), "ABORT must fall inside A's burst");
+            let t0 = net.now;
+            net.abort(A);
+
+            // A also hears the digipeater repeat its own data before B replies.
+            net.expect(30.0, keyed(b, Kind::Data));
+            let reply = net.expect(30.0, heard(A, Kind::Data));
+            net.settle(60.0);
+            let case = format!("via {digis:?}, ABORT at {fraction}");
+            let discs = sent_by(&net, A, Kind::Disc, t0);
+            assert_eq!(discs.len(), 1, "{case}: Discs at {discs:.2?}");
+            let slot = reply.t() + net.nodes[A].node.link.config().turnaround_s;
+            assert!((discs[0].0 - slot).abs() <= 2.0 * DT, "{case}: Disc at {:.2}, slot at {slot:.2}", discs[0].0);
+            for &(from, start, end, _) in &net.sent {
+                if from == b && start >= t0 {
+                    assert!(!overlaps(discs[0], (start, end)), "{case}: Disc overlaps B at {start:.2}");
+                }
+            }
+            assert_eq!((disconnects(&net, A), disconnects(&net, b)), (1, 1), "{case}");
+        }
+    }
+}
+
 #[test]
 fn abort_just_after_our_burst_waits_for_the_peers_answer() {
     abort_just_after_our_burst(203, false);
