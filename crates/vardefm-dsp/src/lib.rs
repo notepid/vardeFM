@@ -6,6 +6,7 @@ pub mod ofdm;
 pub mod params;
 pub mod prng;
 pub mod qam;
+mod resample;
 
 pub use num_complex::Complex32;
 
@@ -23,3 +24,4 @@ pub use ofdm::Estimator;
 pub use ofdm::{Detection, Detector, Frame, Ofdm};
 pub use params::OfdmParams;
 pub use qam::Modulation;
+pub use resample::Resampler;

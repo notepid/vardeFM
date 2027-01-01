@@ -13,6 +13,7 @@ use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 use std::sync::{Arc, Mutex};
+use vardefm_dsp::Resampler;
 
 pub const RATE: u32 = 48_000;
 
@@ -130,34 +131,6 @@ fn choose_config(
     match default {
         Some(d) if rank(d.sample_format()) < 9 => Ok(d),
         _ => Err(err("device offers no usable sample format")),
-    }
-}
-
-/// Streaming cubic (Hermite) resampler.
-struct Resampler {
-    step: f64,
-    pos: f64,
-    hist: [f32; 4],
-}
-
-impl Resampler {
-    fn new(from: u32, to: u32) -> Self {
-        Self { step: from as f64 / to as f64, pos: 0.0, hist: [0.0; 4] }
-    }
-
-    fn push(&mut self, x: f32, out: &mut Vec<f32>) {
-        self.hist = [self.hist[1], self.hist[2], self.hist[3], x];
-        // Interpolate between hist[1] and hist[2].
-        while self.pos < 1.0 {
-            let f = self.pos as f32;
-            let [y0, y1, y2, y3] = self.hist;
-            let c1 = 0.5 * (y2 - y0);
-            let c2 = y0 - 2.5 * y1 + 2.0 * y2 - 0.5 * y3;
-            let c3 = 0.5 * (y3 - y0) + 1.5 * (y1 - y2);
-            out.push(((c3 * f + c2) * f + c1) * f + y1);
-            self.pos += self.step;
-        }
-        self.pos -= 1.0;
     }
 }
 
@@ -602,25 +575,6 @@ mod tests {
         sink.deliver(vec![0.0; 5]);
         assert_eq!(rx.try_recv().unwrap().len(), 5);
         assert_eq!(sink.drops.get(), Drops { chunks: 2, samples: 37 });
-    }
-
-    #[test]
-    fn resampler_keeps_a_tone() {
-        // 1 kHz at 44.1 kHz -> 48 kHz; compare against an ideal 1 kHz at 48 kHz.
-        let mut r = Resampler::new(44_100, 48_000);
-        let mut out = Vec::new();
-        for i in 0..44_100 {
-            r.push((2.0 * std::f32::consts::PI * 1000.0 * i as f32 / 44_100.0).sin(), &mut out);
-        }
-        assert!((out.len() as i64 - 48_000).abs() < 5, "{}", out.len());
-        // Output sample k sits at input time (k * step) - 2 samples (interpolation delay).
-        let mut err = 0f32;
-        for (k, y) in out.iter().enumerate().skip(100).take(40_000) {
-            let t = (k as f64 * 44_100.0 / 48_000.0 - 2.0) / 44_100.0;
-            let ideal = (2.0 * std::f64::consts::PI * 1000.0 * t).sin() as f32;
-            err = err.max((y - ideal).abs());
-        }
-        assert!(err < 0.01, "max error {err}");
     }
 
     #[test]

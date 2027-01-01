@@ -10,6 +10,8 @@ On-air compatible with 0.3.0 to 0.3.3: only timing changed: retries, and replies
 sooner.
 
 ### Added
+- **`vardefm_dsp::Resampler`** lets stations with their own audio input or output
+  use the same cubic resampler as `vardefm-audio`, one sample or one chunk at a time.
 - **`vardefm devices` shows each sound card's id, and `--audio-in` / `--audio-out`
   accept it.** On Linux one card shows up many times under the same name (ALSA's
   `hw`, `plughw`, `dmix`, `front` and more), so a name could not say which one to

@@ -1634,6 +1634,7 @@ name = "vardefm-audio"
 version = "0.3.3"
 dependencies = [
  "cpal",
+ "vardefm-dsp",
 ]
 
 [[package]]
